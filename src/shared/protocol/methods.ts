@@ -10,11 +10,15 @@
  */
 
 import type {
+  APIType,
   APIDefinition,
+  AgyUsageSummary,
   AttachmentSection,
   CarriedInjection,
   Chat,
   ChatAgentConfig,
+  ChatListCursor,
+  ChatListPage,
   Message,
   MessageAttachment,
   MinionChat,
@@ -274,7 +278,15 @@ export interface GremlinMethods {
   deleteProject: { params: { projectId: string }; result: { ok: true }; streams: never };
 
   // ---- chats ----
-  listChats: { params: { projectId: string }; result: Chat[]; streams: never };
+  /**
+   * One page of a project's chats, newest first. `limit` defaults to 100
+   * (capped at 500); `before` is the previous page's `nextCursor`.
+   */
+  listChats: {
+    params: { projectId: string; limit?: number; before?: ChatListCursor };
+    result: ChatListPage;
+    streams: never;
+  };
   getChat: { params: { chatId: string }; result: Chat | null; streams: never };
   saveChat: { params: { chat: Chat }; result: { ok: true }; streams: never };
   /**
@@ -318,6 +330,26 @@ export interface GremlinMethods {
   previewChatSystemPrompt: {
     params: { chatId: string; overrides?: ChatAgentConfig };
     result: { text: string; segments: PromptSegment[] };
+    streams: never;
+  };
+  /**
+   * The provider SDK request the chat's current API definition / model would
+   * get for the context up to and including `uptoMessageId`. `json` is the
+   * SDK call's first argument, pretty-printed; binary fields appear as
+   * `{ "$bytes": "<base64>" }`. Rejects for providers that resume a CLI
+   * session instead of replaying context (claude-agent, agy).
+   */
+  previewChatRequest: {
+    params: { chatId: string; uptoMessageId: string };
+    result: {
+      apiType: APIType;
+      modelId: string;
+      /** SDK entry point the JSON is passed to. */
+      call: string;
+      /** Per-request headers sent beside it. */
+      headers?: Record<string, string>;
+      json: string;
+    };
     streams: never;
   };
   getMessageCount: {
@@ -396,6 +428,12 @@ export interface GremlinMethods {
   deleteModelsCache: {
     params: { apiDefId: string };
     result: { ok: true };
+    streams: never;
+  };
+  /** Fetch account quota usage for an `agy` definition via `agy usage --json`. Server mode only. */
+  getAgyUsage: {
+    params: { apiDefId: string };
+    result: AgyUsageSummary;
     streams: never;
   };
 

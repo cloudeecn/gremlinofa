@@ -108,12 +108,16 @@ export interface ToolResultRenderBlock {
   tokenTotals?: TokenTotals;
 
   /**
-   * claude-agent only: set when the SDK delivered a different payload to the
-   * model than the full `content` shown here — truncated for size, or replaced
-   * with an error. Diagnostic flag; the full result still renders. `detail`
-   * carries the SDK's error string or a short size note.
+   * Providers that own the tool loop (claude-agent, agy): set when the CLI
+   * delivered a different payload to the model than the full `content` shown
+   * here. `truncated`: cut for size. `error`: an error in its place.
+   * `replaced`: a notice in its place (agy saves a large output to a file).
+   * `partial`: a long result went out in parts and the model stopped asking
+   * before the last one (agy's `read_more`).
+   * Diagnostic flag; the full result still renders. `detail` carries the
+   * error string or a short size note.
    */
-  modelDelivery?: { status: 'truncated' | 'error'; detail?: string };
+  modelDelivery?: { status: 'truncated' | 'error' | 'replaced' | 'partial'; detail?: string };
 }
 
 /** Info block for tool context (input description, sub-chat references) */

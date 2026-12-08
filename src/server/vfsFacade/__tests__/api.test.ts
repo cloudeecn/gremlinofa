@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { createVfsApp, config } from '../app.js';
 import { AUTH_FAILURE_LIMIT } from '../middleware.js';
@@ -6,11 +7,11 @@ import type { AddressInfo } from 'net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { _lockMapSize } from '../../vfsEngine/fileLock.js';
 
 let server: Server;
 let baseUrl: string;
 let tmpDir: string;
+let savedConfig: { dataDir: string; authPassword: string; port: number };
 
 const AUTH = 'Basic ' + Buffer.from('testuser:testpass').toString('base64');
 const PROJECT = 'proj1';
@@ -42,6 +43,11 @@ function api(
 
 beforeAll(async () => {
   tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'vfs-test-'));
+  savedConfig = {
+    dataDir: config.dataDir,
+    authPassword: config.authPassword,
+    port: config.port,
+  };
 
   // Override config for tests
   Object.assign(config, {
@@ -61,7 +67,11 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  server?.close();
+  if (server) {
+    server.closeAllConnections();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+  Object.assign(config, savedConfig);
   await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
@@ -143,29 +153,35 @@ describe('Auth', () => {
 });
 
 describe('Auth failure cap', () => {
-  // Its own app, so its counts don't leak into the shared server's tests.
+  // Its own app with a small limit, so we verify the cap without sending 200+
+  // loopback requests and without leaking counts into the shared server.
+  const TEST_AUTH_FAILURE_LIMIT = 3;
   let capServer: Server;
   let capApi: string;
 
   beforeEach(async () => {
-    const app = createVfsApp();
+    const app = createVfsApp({ authFailureLimit: TEST_AUTH_FAILURE_LIMIT });
     capServer = await new Promise<Server>(resolve => {
       const s = app.listen(0, () => resolve(s));
     });
     capApi = `http://127.0.0.1:${(capServer.address() as AddressInfo).port}/api`;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     capServer.closeAllConnections();
-    capServer.close();
+    await new Promise<void>(resolve => capServer.close(() => resolve()));
   });
 
   const wrongAuth = 'Basic ' + Buffer.from('testuser:wrongpass').toString('base64');
   const ls = (auth: string) =>
     fetch(`${capApi}/ls?projectId=${PROJECT}&path=/`, { headers: { Authorization: auth } });
 
+  it('defaults AUTH_FAILURE_LIMIT to 100', () => {
+    expect(AUTH_FAILURE_LIMIT).toBe(100);
+  });
+
   it('refuses a client that sent too many wrong passwords, even with the right one', async () => {
-    for (let attempt = 0; attempt < AUTH_FAILURE_LIMIT; attempt++) {
+    for (let attempt = 0; attempt < TEST_AUTH_FAILURE_LIMIT; attempt++) {
       expect((await ls(wrongAuth)).status).toBe(401);
     }
     const locked = await ls(AUTH);
@@ -176,7 +192,7 @@ describe('Auth failure cap', () => {
 
   it('counts only 401s toward the cap', async () => {
     const missingFile = `${capApi}/read?projectId=${PROJECT}&path=/nope.txt`;
-    for (let attempt = 0; attempt <= AUTH_FAILURE_LIMIT; attempt++) {
+    for (let attempt = 0; attempt <= TEST_AUTH_FAILURE_LIMIT; attempt++) {
       expect((await fetch(missingFile, { headers: { Authorization: AUTH } })).status).toBe(404);
     }
     expect((await ls(wrongAuth)).status).toBe(401);
@@ -323,9 +339,16 @@ describe('Path traversal', () => {
 describe('Symlinks (default follow=off)', () => {
   let outside: string;
 
-  beforeEach(async () => {
+  beforeAll(async () => {
     outside = await fs.mkdtemp(path.join(os.tmpdir(), 'vfs-outside-'));
     await fs.writeFile(path.join(outside, 'secret.txt'), 'secret');
+  });
+
+  afterAll(async () => {
+    await fs.rm(outside, { recursive: true, force: true });
+  });
+
+  beforeEach(async () => {
     // Plant a symlink in the project root pointing outside.
     const projectDir = path.join(tmpDir, 'testuser', PROJECT);
     await fs.mkdir(projectDir, { recursive: true });
@@ -333,8 +356,6 @@ describe('Symlinks (default follow=off)', () => {
     await fs.symlink(path.join(outside, 'secret.txt'), path.join(projectDir, 'link.txt'));
   });
 
-  // Drop the outside dir; the per-test cleanup already wipes the project dir.
-  // (afterEach not defined here — uses outer beforeEach to reset projectDir.)
   it('omits the symlink from ls output', async () => {
     const res = await api('GET', `/ls?projectId=${PROJECT}&path=/`);
     expect(res.status).toBe(200);
@@ -342,7 +363,6 @@ describe('Symlinks (default follow=off)', () => {
     const names = body.entries.map((e: { name: string }) => e.name);
     expect(names).toContain('real.txt');
     expect(names).not.toContain('link.txt');
-    await fs.rm(outside, { recursive: true, force: true });
   });
 
   it('rejects read through the symlink', async () => {
@@ -350,7 +370,6 @@ describe('Symlinks (default follow=off)', () => {
     expect(res.status).toBe(403);
     const body = await res.json();
     expect(body.error).toMatch(/Symlink encountered/);
-    await fs.rm(outside, { recursive: true, force: true });
   });
 });
 

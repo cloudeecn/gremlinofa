@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { WebSocket } from 'ws';
 import { WebSocketTransportServer } from '../websocketTransport';
@@ -10,7 +11,8 @@ import type {
   StreamEventEnvelope,
 } from '../../shared/protocol/protocol';
 
-type ServerMessage = ResponseEnvelope | StreamEventEnvelope | StreamEndEnvelope | ErrorEnvelope;
+type ServerMessage =
+  ResponseEnvelope | StreamEventEnvelope | StreamEndEnvelope | ErrorEnvelope | { kind: 'pong' };
 
 function createMockServer(): GremlinServer {
   return {
@@ -26,6 +28,18 @@ function connectClient(port: number): Promise<WebSocket> {
     ws.on('open', () => resolve(ws));
     ws.on('error', reject);
   });
+}
+
+/** Connect a ws client and also capture the server-side socket once registered. */
+async function connectClientPair(
+  transport: WebSocketTransportServer,
+  port: number
+): Promise<{ ws: WebSocket; serverWs: WebSocket }> {
+  const serverConnected = new Promise<WebSocket>(resolve => {
+    transport.rawServer.once('connection', sock => resolve(sock));
+  });
+  const [ws, serverWs] = await Promise.all([connectClient(port), serverConnected]);
+  return { ws, serverWs };
 }
 
 /** Read the next JSON message from a WebSocket. */
@@ -45,8 +59,11 @@ function nextMessage(ws: WebSocket): Promise<ServerMessage> {
  * (any value) so handleOneShot replies with a response envelope, which marks
  * the session authenticated. Consumes the init response before returning.
  */
-async function connectAndAuth(port: number): Promise<WebSocket> {
-  const ws = await connectClient(port);
+async function connectAndAuth(
+  transport: WebSocketTransportServer,
+  port: number
+): Promise<{ ws: WebSocket; serverWs: WebSocket }> {
+  const { ws, serverWs } = await connectClientPair(transport, port);
   const res = nextMessage(ws);
   ws.send(
     JSON.stringify({
@@ -60,12 +77,13 @@ async function connectAndAuth(port: number): Promise<WebSocket> {
   if (msg.kind !== 'response') {
     throw new Error(`init did not succeed in test setup: ${JSON.stringify(msg)}`);
   }
-  return ws;
+  return { ws, serverWs };
 }
 
 /** Resolve with the close code when the socket closes. */
 function nextClose(ws: WebSocket): Promise<number> {
-  return new Promise(resolve => ws.on('close', code => resolve(code)));
+  if (ws.readyState === WebSocket.CLOSED) return Promise.resolve(1005);
+  return new Promise(resolve => ws.once('close', code => resolve(code)));
 }
 
 /** Collect messages until a stream_end is received. */
@@ -122,12 +140,12 @@ describe('WebSocketTransportServer', () => {
   describe('connection lifecycle', () => {
     it('should track connected clients', async () => {
       expect(transport.connectionCount).toBe(0);
-      const ws = await connectClient(port);
-      // Wait a tick for the server to process the connection
-      await new Promise(r => setTimeout(r, 50));
+      const { ws, serverWs } = await connectClientPair(transport, port);
       expect(transport.connectionCount).toBe(1);
+
+      const serverClosed = nextClose(serverWs);
       ws.close();
-      await new Promise(r => setTimeout(r, 50));
+      await serverClosed;
       expect(transport.connectionCount).toBe(0);
     });
   });
@@ -142,7 +160,7 @@ describe('WebSocketTransportServer', () => {
         projects: [],
       });
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const msgPromise = nextMessage(ws);
 
       ws.send(
@@ -156,7 +174,7 @@ describe('WebSocketTransportServer', () => {
 
       const response = await msgPromise;
       expect(response.kind).toBe('response');
-      expect(response.requestId).toBe('req_1');
+      expect((response as ResponseEnvelope).requestId).toBe('req_1');
       expect((response as ResponseEnvelope).result).toEqual({ projects: [] });
 
       ws.close();
@@ -172,7 +190,7 @@ describe('WebSocketTransportServer', () => {
         }
       );
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const msgPromise = nextMessage(ws);
 
       ws.send(
@@ -202,7 +220,7 @@ describe('WebSocketTransportServer', () => {
         }
       );
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const msgPromise = nextMessage(ws);
       ws.send(
         JSON.stringify({ kind: 'request', requestId: 'req_3', method: 'listProjects', params: {} })
@@ -229,7 +247,7 @@ describe('WebSocketTransportServer', () => {
       }
       (mockServer.handleStream as ReturnType<typeof vi.fn>).mockReturnValue(fakeStream());
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const messagesPromise = collectStream(ws);
 
       ws.send(
@@ -263,7 +281,7 @@ describe('WebSocketTransportServer', () => {
       }
       (mockServer.handleStream as ReturnType<typeof vi.fn>).mockReturnValue(failingStream());
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const messagesPromise = collectStream(ws);
 
       ws.send(
@@ -295,20 +313,26 @@ describe('WebSocketTransportServer', () => {
 
   describe('stream cancellation', () => {
     it('should abort stream on stream_cancel message', async () => {
-      let aborted = false;
-      async function* slowStream() {
-        yield { type: 'loop_started', loopId: 'loop_1' };
-        // Wait long enough for the cancel to arrive
-        await new Promise(r => setTimeout(r, 500));
-        if (!aborted) yield { type: 'message_created', message: { id: 'm2' } };
-      }
-      (mockServer.handleStream as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        aborted = false;
-        return slowStream();
-      });
+      let releaseSecond!: () => void;
+      let generatorClosed = false;
+      let completedNormally = false;
 
-      const ws = await connectAndAuth(port);
-      const messagesPromise = collectStream(ws);
+      async function* gatedStream() {
+        try {
+          yield { type: 'loop_started', loopId: 'loop_1' };
+          await new Promise<void>(resolve => {
+            releaseSecond = resolve;
+          });
+          yield { type: 'message_created', message: { id: 'm2' } };
+          completedNormally = true;
+        } finally {
+          generatorClosed = true;
+        }
+      }
+      (mockServer.handleStream as ReturnType<typeof vi.fn>).mockImplementation(() => gatedStream());
+
+      const { ws, serverWs } = await connectAndAuth(transport, port);
+      const firstEventPromise = nextMessage(ws);
 
       ws.send(
         JSON.stringify({
@@ -319,13 +343,27 @@ describe('WebSocketTransportServer', () => {
         })
       );
 
-      // Wait for the first event, then cancel
-      await new Promise(r => setTimeout(r, 100));
-      ws.send(JSON.stringify({ kind: 'stream_cancel', requestId: 'req_5' }));
+      const firstEvent = await firstEventPromise;
+      expect(firstEvent.kind).toBe('stream_event');
 
-      const messages = await messagesPromise;
-      const endMsg = messages.find(m => m.kind === 'stream_end') as StreamEndEnvelope;
+      const remainingPromise = collectStream(ws);
+      // Wait for the server's message handler to process stream_cancel before
+      // releasing the generator's next yield.
+      const cancelProcessed = new Promise<void>(resolve => {
+        serverWs.once('message', () => resolve());
+      });
+      ws.send(JSON.stringify({ kind: 'stream_cancel', requestId: 'req_5' }));
+      await cancelProcessed;
+
+      releaseSecond();
+
+      const remaining = await remainingPromise;
+      expect(remaining).toHaveLength(1);
+      const endMsg = remaining[0] as StreamEndEnvelope;
+      expect(endMsg.kind).toBe('stream_end');
       expect(endMsg.status).toBe('aborted');
+      expect(generatorClosed).toBe(true);
+      expect(completedNormally).toBe(false);
 
       ws.close();
     });
@@ -425,7 +463,7 @@ describe('WebSocketTransportServer', () => {
     it('allows a data RPC after a successful init', async () => {
       (mockServer.handleRequest as ReturnType<typeof vi.fn>).mockResolvedValue({ projects: [] });
 
-      const ws = await connectAndAuth(port);
+      const { ws } = await connectAndAuth(transport, port);
       const msgPromise = nextMessage(ws);
 
       ws.send(
@@ -451,21 +489,30 @@ describe('WebSocketTransportServer', () => {
 
   describe('disconnect cleanup', () => {
     it('should abort active streams when client disconnects', async () => {
-      let streamAborted = false;
-      async function* longStream() {
-        yield { type: 'loop_started', loopId: 'loop_1' };
-        // Simulate a stream that checks abort in a poll loop
-        for (let i = 0; i < 100; i++) {
-          await new Promise(r => setTimeout(r, 20));
-        }
-        streamAborted = false;
-      }
-      (mockServer.handleStream as ReturnType<typeof vi.fn>).mockImplementation(() => {
-        streamAborted = false;
-        return longStream();
+      let releaseNext!: () => void;
+      let generatorClosed = false;
+      let completedNormally = false;
+      let resolveClosed!: () => void;
+      const closedPromise = new Promise<void>(resolve => {
+        resolveClosed = resolve;
       });
 
-      const ws = await connectAndAuth(port);
+      async function* longStream() {
+        try {
+          yield { type: 'loop_started', loopId: 'loop_1' };
+          await new Promise<void>(resolve => {
+            releaseNext = resolve;
+          });
+          yield { type: 'message_created', message: { id: 'm2' } };
+          completedNormally = true;
+        } finally {
+          generatorClosed = true;
+          resolveClosed();
+        }
+      }
+      (mockServer.handleStream as ReturnType<typeof vi.fn>).mockImplementation(() => longStream());
+
+      const { ws, serverWs } = await connectAndAuth(transport, port);
 
       ws.send(
         JSON.stringify({
@@ -480,13 +527,20 @@ describe('WebSocketTransportServer', () => {
       await nextMessage(ws);
       expect(transport.connectionCount).toBe(1);
 
-      // Disconnect the client — the server should abort the stream
+      // Disconnect the client — the server aborts active streams on close
+      const serverClosed = nextClose(serverWs);
       ws.close();
-      await new Promise(r => setTimeout(r, 200));
+      await serverClosed;
 
       expect(transport.connectionCount).toBe(0);
-      // The stream should not have completed — it was aborted
-      expect(streamAborted).toBe(false);
+
+      // Release the blocked generator — runStream sees the aborted controller
+      // and breaks out of `for await`, invoking the generator's finally block.
+      releaseNext();
+      await closedPromise;
+
+      expect(generatorClosed).toBe(true);
+      expect(completedNormally).toBe(false);
     });
   });
 
@@ -496,10 +550,15 @@ describe('WebSocketTransportServer', () => {
 
   describe('malformed messages', () => {
     it('should ignore malformed JSON', async () => {
-      const ws = await connectClient(port);
-      // Should not crash the server
+      const { ws } = await connectClientPair(transport, port);
+      const pongPromise = nextMessage(ws);
+
+      // Send malformed JSON followed by a ping — receiving pong proves the
+      // server ignored the bad frame and kept the socket healthy.
       ws.send('not json at all');
-      await new Promise(r => setTimeout(r, 100));
+      ws.send(JSON.stringify({ kind: 'ping' }));
+
+      expect(await pongPromise).toEqual({ kind: 'pong' });
       expect(transport.connectionCount).toBe(1);
       ws.close();
     });
@@ -511,16 +570,17 @@ describe('WebSocketTransportServer', () => {
 
   describe('close', () => {
     it('should disconnect all clients on close', async () => {
-      const ws1 = await connectClient(port);
-      const ws2 = await connectClient(port);
-      await new Promise(r => setTimeout(r, 50));
+      const { ws: ws1 } = await connectClientPair(transport, port);
+      const { ws: ws2 } = await connectClientPair(transport, port);
       expect(transport.connectionCount).toBe(2);
+
+      const closed1 = nextClose(ws1);
+      const closed2 = nextClose(ws2);
 
       // Close the transport (afterEach will skip the second close)
       await transport.close();
 
-      // Both clients should be disconnected
-      await new Promise(r => setTimeout(r, 100));
+      await Promise.all([closed1, closed2]);
       expect(ws1.readyState).toBe(WebSocket.CLOSED);
       expect(ws2.readyState).toBe(WebSocket.CLOSED);
     });

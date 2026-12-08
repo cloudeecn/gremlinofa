@@ -64,7 +64,8 @@ function createTransportFromConfig(config: StorageConfig): Transport {
     return new WorkerTransport(worker);
   } catch (err) {
     throw new Error(
-      `gremlinClient failed to spawn Web Worker: ${err instanceof Error ? err.message : String(err)}`
+      `gremlinClient failed to spawn Web Worker: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
     );
   }
 }

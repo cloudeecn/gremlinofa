@@ -43,8 +43,8 @@ function isAuthFailure(err: ProtocolError): boolean {
   return err.code === 'CEK_MISMATCH' || err.code === 'CEK_REQUIRED';
 }
 
-const INITIAL_BACKOFF_MS = 1_000;
-const MAX_BACKOFF_MS = 30_000;
+export const INITIAL_BACKOFF_MS = 1_000;
+export const MAX_BACKOFF_MS = 30_000;
 const HEARTBEAT_INTERVAL_MS = 2_000;
 // Generous timeouts: the server runs synchronous better-sqlite3 work during
 // imports and can legitimately stall past 5s without the socket being dead.
@@ -52,8 +52,17 @@ const HEARTBEAT_TIMEOUT_MS = 15_000;
 /** Show "stale" banner when no pong for this long — warns user before full disconnect. */
 const STALE_THRESHOLD_MS = 8_000;
 
+export interface WebSocketTransportOptions {
+  /** Initial reconnect backoff delay in ms (default: `INITIAL_BACKOFF_MS`). */
+  reconnectDelayMs?: number;
+  /** Maximum reconnect backoff delay in ms (default: `MAX_BACKOFF_MS`). */
+  maxReconnectDelayMs?: number;
+}
+
 export class WebSocketTransport implements Transport {
   private readonly url: string;
+  private readonly initialBackoffMs: number;
+  private readonly maxBackoffMs: number;
   private ws: WebSocket | null = null;
   private requestCounter = 0;
   private readonly pendingRequests = new Map<string, PendingRequest>();
@@ -77,7 +86,8 @@ export class WebSocketTransport implements Transport {
   private authFailed = false;
 
   /** Current backoff delay for reconnect. */
-  private backoffMs = INITIAL_BACKOFF_MS;
+  private backoffMs: number;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Heartbeat timer ids. */
   private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
@@ -108,8 +118,11 @@ export class WebSocketTransport implements Transport {
   /** Bound visibility handler — stored for cleanup in `dispose()`. */
   private handleVisibilityChange: (() => void) | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, options: WebSocketTransportOptions = {}) {
     this.url = url;
+    this.initialBackoffMs = options.reconnectDelayMs ?? INITIAL_BACKOFF_MS;
+    this.maxBackoffMs = options.maxReconnectDelayMs ?? MAX_BACKOFF_MS;
+    this.backoffMs = this.initialBackoffMs;
     this.connectPromise = this.createConnectGate();
     this.initPromise = this.createInitGate();
     this.connect();
@@ -119,7 +132,7 @@ export class WebSocketTransport implements Transport {
         if (document.visibilityState !== 'visible') return;
         if (this._connectionState === 'disconnected' || this._connectionState === 'reconnecting') {
           // Already handling reconnect — reset backoff so it retries fast
-          this.backoffMs = INITIAL_BACKOFF_MS;
+          this.backoffMs = this.initialBackoffMs;
           return;
         }
         // Tab just became visible — check for time leaps (app switch / sleep).
@@ -344,7 +357,7 @@ export class WebSocketTransport implements Transport {
     this.ws = ws;
 
     ws.addEventListener('open', () => {
-      this.backoffMs = INITIAL_BACKOFF_MS;
+      this.backoffMs = this.initialBackoffMs;
       this.setConnectionState('connected');
 
       const isReconnect = this.firstConnected;
@@ -417,8 +430,19 @@ export class WebSocketTransport implements Transport {
     this.setConnectionState('reconnecting');
 
     const delay = this.backoffMs;
-    this.backoffMs = Math.min(this.backoffMs * 2, MAX_BACKOFF_MS);
-    setTimeout(() => this.connect(), delay);
+    this.backoffMs = Math.min(this.backoffMs * 2, this.maxBackoffMs);
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect();
+    }, delay);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
   }
 
   /**
@@ -507,6 +531,7 @@ export class WebSocketTransport implements Transport {
   private enterAuthFailed(err: Error): void {
     if (this.authFailed) return;
     this.authFailed = true;
+    this.clearReconnectTimer();
     this.setConnectionState('auth_failed');
 
     if (this.rejectInit) {
@@ -631,6 +656,7 @@ export class WebSocketTransport implements Transport {
   /** Tear down the transport; suppresses reconnect and settles pendings. */
   dispose(): void {
     this.disposed = true;
+    this.clearReconnectTimer();
     this.stopHeartbeat();
     this.ws?.close();
     this.ws = null;

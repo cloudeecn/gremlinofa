@@ -152,7 +152,8 @@ export class StreamingContentAssembler {
         break;
 
       case 'token_usage':
-        // Ignore token_usage - not for rendering
+      case 'agy_session':
+        // Bookkeeping chunks - not for rendering
         break;
 
       case 'tool_use':
@@ -537,7 +538,7 @@ export class StreamingContentAssembler {
    */
   private handleToolResultAnnotation(
     toolUseId: string,
-    modelDelivery: { status: 'truncated' | 'error'; detail?: string }
+    modelDelivery: { status: 'truncated' | 'error' | 'replaced' | 'partial'; detail?: string }
   ): void {
     const block = this.toolResultMap.get(toolUseId);
     if (block) {

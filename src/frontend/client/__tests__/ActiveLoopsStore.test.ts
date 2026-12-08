@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { ActiveLoopsStore } from '../ActiveLoopsStore';
 import type { GremlinClient } from '../GremlinClient';
@@ -101,7 +102,11 @@ function makeStreamFactory() {
   return { factory, streams, addStream };
 }
 
-const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+const flush = async () => {
+  for (let i = 0; i < 12; i++) {
+    await Promise.resolve();
+  }
+};
 
 function makeLoop(overrides: Partial<ActiveLoop> = {}): ActiveLoop {
   return {
@@ -156,7 +161,7 @@ describe('ActiveLoopsStore', () => {
         },
       ],
     });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
 
     expect(listener).toHaveBeenCalled();
     expect(store.getSnapshot()).toHaveLength(1);
@@ -171,7 +176,7 @@ describe('ActiveLoopsStore', () => {
     const unsubscribe = store.subscribe(listener);
 
     push({ type: 'snapshot', loops: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
 
     push({
       type: 'started',
@@ -184,16 +189,16 @@ describe('ActiveLoopsStore', () => {
         modelId: 'm1',
       },
     });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()).toHaveLength(1);
     expect(store.getSnapshot()[0].status).toBe('running');
 
     push({ type: 'updated', loopId: 'loop_1', status: 'aborting' });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()[0].status).toBe('aborting');
 
     push({ type: 'ended', loopId: 'loop_1', status: 'aborted' });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()).toHaveLength(0);
 
     unsubscribe();
@@ -215,17 +220,17 @@ describe('ActiveLoopsStore', () => {
         modelId: 'm1',
       },
     });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()[0].softStopRequested).toBeUndefined();
 
     // Soft-stop delta sets the flag.
     push({ type: 'updated', loopId: 'loop_1', status: 'running', softStopRequested: true });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()[0].softStopRequested).toBe(true);
 
     // A later status-only delta (e.g. hard abort) must not clear the request.
     push({ type: 'updated', loopId: 'loop_1', status: 'aborting' });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
     expect(store.getSnapshot()[0].status).toBe('aborting');
     expect(store.getSnapshot()[0].softStopRequested).toBe(true);
 
@@ -237,7 +242,7 @@ describe('ActiveLoopsStore', () => {
     const listener = vi.fn();
     const unsubscribe = store.subscribe(listener);
     push({ type: 'snapshot', loops: [] });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flush();
 
     const client = (store as unknown as { client: { abortLoop: ReturnType<typeof vi.fn> } }).client;
     await store.abort('loop_99');
@@ -585,13 +590,13 @@ describe('ActiveLoopsStore', () => {
           },
         ],
       });
-      await new Promise(r => setTimeout(r, 0));
+      await flush();
       expect(reconnectStore.getSnapshot()).toHaveLength(1);
       expect(reconnectStore.getSnapshot()[0].loopId).toBe('loop_1');
 
       // Simulate disconnect — stream_end with error
       stream1.disconnect();
-      await new Promise(r => setTimeout(r, 0));
+      await flush();
       expect(reconnectStore.getSnapshot()).toHaveLength(0);
 
       // Fire reconnect callback (simulates WebSocket reconnecting)
@@ -612,7 +617,7 @@ describe('ActiveLoopsStore', () => {
           },
         ],
       });
-      await new Promise(r => setTimeout(r, 0));
+      await flush();
       expect(reconnectStore.getSnapshot()).toHaveLength(1);
       expect(reconnectStore.getSnapshot()[0].loopId).toBe('loop_2');
 
@@ -691,7 +696,7 @@ describe('ActiveLoopsStore', () => {
       reconnectStore.subscribe(vi.fn());
 
       stream1.push({ type: 'snapshot', loops: [] });
-      await new Promise(r => setTimeout(r, 0));
+      await flush();
 
       reconnectStore.dispose();
 

@@ -1,11 +1,12 @@
+// @vitest-environment node
 /**
  * Unit tests for IndexedDBAdapter
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { IDBFactory, IDBKeyRange, IDBObjectStore } from 'fake-indexeddb';
 import { IndexedDBAdapter } from '../IndexedDBAdapter';
-import { Tables } from '../../../shared/services/storage/StorageAdapter';
+import { Tables, type QueryFilters } from '../../../shared/services/storage/StorageAdapter';
 
 // Set up fake-indexeddb globally
 beforeEach(() => {
@@ -31,6 +32,90 @@ describe('IndexedDBAdapter', () => {
   beforeEach(async () => {
     adapter = new IndexedDBAdapter();
     await adapter.initialize();
+  });
+
+  describe('paged query', () => {
+    // Seven chats in p1; c3, c4 and c5 share one timestamp.
+    const timestamps: Record<string, string> = {
+      c1: '2024-01-01T00:00:00.000Z',
+      c2: '2024-01-02T00:00:00.000Z',
+      c3: '2024-01-03T00:00:00.000Z',
+      c4: '2024-01-03T00:00:00.000Z',
+      c5: '2024-01-03T00:00:00.000Z',
+      c6: '2024-01-04T00:00:00.000Z',
+      c7: '2024-01-05T00:00:00.000Z',
+    };
+    const newestFirst = ['c7', 'c6', 'c5', 'c4', 'c3', 'c2', 'c1'];
+
+    beforeEach(async () => {
+      // Insertion order differs from page order
+      for (const id of ['c4', 'c1', 'c7', 'c3', 'c6', 'c5', 'c2']) {
+        await adapter.save(Tables.CHATS, id, `blob_${id}`, {
+          parentId: 'p1',
+          timestamp: timestamps[id],
+        });
+      }
+      await adapter.save(Tables.CHATS, 'other', 'blob_other', {
+        parentId: 'p2',
+        timestamp: '2024-01-06T00:00:00.000Z',
+      });
+    });
+
+    async function readAllPages(pageSize: number, filters: QueryFilters = { parentId: 'p1' }) {
+      const ids: string[] = [];
+      let before: { timestamp: string; id: string } | undefined;
+      for (;;) {
+        const page = await adapter.query(Tables.CHATS, { ...filters, limit: pageSize, before });
+        expect(page.length).toBeLessThanOrEqual(pageSize);
+        ids.push(...page.map(row => row.id!));
+        if (page.length < pageSize) return ids;
+        const last = page[page.length - 1];
+        before = { timestamp: last.timestamp!, id: last.id! };
+      }
+    }
+
+    it('returns the newest page with id and timestamp', async () => {
+      const page = await adapter.query(Tables.CHATS, { parentId: 'p1', limit: 2 });
+      expect(page).toEqual([
+        {
+          id: 'c7',
+          timestamp: timestamps.c7,
+          encryptedData: 'blob_c7',
+          unencryptedData: undefined,
+        },
+        {
+          id: 'c6',
+          timestamp: timestamps.c6,
+          encryptedData: 'blob_c6',
+          unencryptedData: undefined,
+        },
+      ]);
+    });
+
+    it('covers every row once across pages, including timestamp ties', async () => {
+      for (const pageSize of [1, 2, 3, 4, 7, 50]) {
+        expect(await readAllPages(pageSize)).toEqual(newestFirst);
+      }
+    });
+
+    it('pages a whole table when no parentId is given', async () => {
+      expect(await readAllPages(3, {})).toEqual(['other', ...newestFirst]);
+    });
+
+    it('leaves id and timestamp off unpaged rows', async () => {
+      const rows = await adapter.query(Tables.CHATS, { parentId: 'p2' });
+      expect(rows).toEqual([{ encryptedData: 'blob_other', unencryptedData: undefined }]);
+    });
+
+    it('rejects ascending pages, bad limits and a cursor without a limit', async () => {
+      await expect(
+        adapter.query(Tables.CHATS, { limit: 2, orderDirection: 'asc' })
+      ).rejects.toThrow(/newest first/);
+      await expect(adapter.query(Tables.CHATS, { limit: 0 })).rejects.toThrow(/positive integer/);
+      await expect(
+        adapter.query(Tables.CHATS, { before: { timestamp: timestamps.c3, id: 'c3' } })
+      ).rejects.toThrow(/requires `limit`/);
+    });
   });
 
   describe('exportPaginated', () => {
@@ -494,6 +579,90 @@ describe('IndexedDBAdapter', () => {
       for (const table of allTables) {
         const page = await adapter.exportPaginated(table);
         expect(page.rows, `table ${table} should be empty`).toEqual([]);
+      }
+    });
+  });
+
+  // A request can succeed and its transaction still abort (quota at commit).
+  // The write is rolled back then, so the adapter must not report success.
+  describe('transaction aborted after its requests succeeded', () => {
+    const meta = { timestamp: '2024-01-01T00:00:00Z' };
+
+    /** Abort the transaction as soon as the first `method` request succeeds. */
+    function abortAfterFirst(method: 'put' | 'delete' | 'clear') {
+      const original = IDBObjectStore.prototype[method] as (
+        this: IDBObjectStore,
+        ...args: unknown[]
+      ) => IDBRequest;
+      let armed = true;
+      vi.spyOn(IDBObjectStore.prototype, method).mockImplementation(function (
+        this: IDBObjectStore,
+        ...args: unknown[]
+      ) {
+        const request = original.apply(this, args);
+        if (armed) {
+          armed = false;
+          request.addEventListener('success', () => request.transaction?.abort());
+        }
+        return request;
+      });
+    }
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('save rejects and stores nothing', async () => {
+      abortAfterFirst('put');
+
+      await expect(adapter.save(Tables.CHATS, 'c1', 'payload', meta)).rejects.toThrow(
+        'Failed to save record: c1'
+      );
+      expect(await adapter.get(Tables.CHATS, 'c1')).toBeNull();
+    });
+
+    it('delete rejects and keeps the row', async () => {
+      await adapter.save(Tables.CHATS, 'c1', 'payload', meta);
+      abortAfterFirst('delete');
+
+      await expect(adapter.delete(Tables.CHATS, 'c1')).rejects.toThrow(
+        'Failed to delete record: c1'
+      );
+      expect(await adapter.get(Tables.CHATS, 'c1')).not.toBeNull();
+    });
+
+    it('deleteMany rejects and keeps every row', async () => {
+      for (const id of ['c1', 'c2', 'c3']) {
+        await adapter.save(Tables.CHATS, id, 'payload', { ...meta, parentId: 'p1' });
+      }
+      abortAfterFirst('delete');
+
+      await expect(adapter.deleteMany(Tables.CHATS, { parentId: 'p1' })).rejects.toThrow(
+        'Failed to delete records in chats'
+      );
+      expect(await adapter.count(Tables.CHATS, { parentId: 'p1' })).toBe(3);
+    });
+
+    it.each([false, true])('batchSave rejects and stores nothing (skipExisting %s)', async skip => {
+      abortAfterFirst('put');
+      const rows = ['c1', 'c2', 'c3'].map(id => ({ id, encryptedData: 'payload' }));
+
+      await expect(adapter.batchSave(Tables.CHATS, rows, skip)).rejects.toThrow(
+        'Failed to batch save to chats'
+      );
+      expect(await adapter.count(Tables.CHATS)).toBe(0);
+    });
+
+    it('clearAll rejects and leaves every table intact', async () => {
+      const allTables = Object.values(Tables);
+      for (const table of allTables) {
+        await adapter.save(table, `row_${table}`, 'payload', meta);
+      }
+      abortAfterFirst('clear');
+
+      await expect(adapter.clearAll()).rejects.toThrow('Failed to clear storage');
+      for (const table of allTables) {
+        expect(await adapter.count(table), `table ${table}`).toBe(1);
       }
     });
   });

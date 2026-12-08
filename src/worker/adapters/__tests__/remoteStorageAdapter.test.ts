@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Unit tests for RemoteStorageAdapter
  */
@@ -16,11 +17,12 @@ describe('RemoteStorageAdapter', () => {
 
   beforeEach(() => {
     mockFetch = vi.fn();
-    global.fetch = mockFetch;
+    vi.stubGlobal('fetch', mockFetch);
     adapter = new RemoteStorageAdapter(mockBaseUrl, mockUserId, mockPassword);
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -277,6 +279,58 @@ describe('RemoteStorageAdapter', () => {
         `${mockBaseUrl}/api/messages?parentId=chat-1&orderBy=timestamp&orderDirection=desc`,
         expect.any(Object)
       );
+    });
+  });
+
+  describe('paged query', () => {
+    it('sends limit and the cursor, and returns id and timestamp', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () =>
+          Promise.resolve([
+            { id: 'c2', timestamp: '2024-01-02T00:00:00.000Z', encryptedData: 'd' },
+          ]),
+      });
+
+      const rows = await adapter.query('chats', {
+        parentId: 'proj-123',
+        limit: 100,
+        before: { timestamp: '2024-01-03T00:00:00.000Z', id: 'c3' },
+      });
+
+      expect(mockFetch).toHaveBeenCalledWith(
+        `${mockBaseUrl}/api/chats?parentId=proj-123&limit=100&beforeTimestamp=2024-01-03T00%3A00%3A00.000Z&beforeId=c3`,
+        expect.any(Object)
+      );
+      expect(rows).toEqual([
+        {
+          id: 'c2',
+          timestamp: '2024-01-02T00:00:00.000Z',
+          encryptedData: 'd',
+          unencryptedData: undefined,
+        },
+      ]);
+    });
+
+    it('passes through rows without ids from a backend that predates paging', async () => {
+      mockFetch.mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve([{ encryptedData: 'd1' }, { encryptedData: 'd2' }]),
+      });
+
+      const rows = await adapter.query('chats', { parentId: 'proj-123', limit: 1 });
+
+      expect(rows).toEqual([
+        { encryptedData: 'd1', unencryptedData: undefined },
+        { encryptedData: 'd2', unencryptedData: undefined },
+      ]);
+    });
+
+    it('rejects an ascending page before sending anything', async () => {
+      await expect(adapter.query('chats', { limit: 10, orderDirection: 'asc' })).rejects.toThrow(
+        /newest first/
+      );
+      expect(mockFetch).not.toHaveBeenCalled();
     });
   });
 

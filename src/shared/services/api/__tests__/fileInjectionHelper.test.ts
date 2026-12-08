@@ -35,8 +35,9 @@ describe('effectiveInjectionMode', () => {
     expect(effectiveInjectionMode('as-file', 'claude-agent')).toBe('separate-block');
   });
 
-  it('downgrades mock-tool-call to separate-block for claude-agent only', () => {
+  it('downgrades mock-tool-call to separate-block for providers that own the history', () => {
     expect(effectiveInjectionMode('mock-tool-call', 'claude-agent')).toBe('separate-block');
+    expect(effectiveInjectionMode('mock-tool-call', 'agy')).toBe('separate-block');
     expect(effectiveInjectionMode('mock-tool-call', 'anthropic')).toBe('mock-tool-call');
     expect(effectiveInjectionMode('mock-tool-call', 'google')).toBe('mock-tool-call');
   });

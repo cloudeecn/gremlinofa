@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   ResponsesStreamAccumulator,
   buildStreamResultFromAccumulator,
+  mapOpenAICacheDiagnostics,
 } from '../responsesStreamAccumulator';
 import type { ResponsesSSEEvent } from '../responsesStreamMapper';
 
@@ -320,7 +321,32 @@ describe('ResponsesStreamAccumulator', () => {
       input: 100,
       output: 50,
       cachedInput: 30,
+      cacheWrite: 0,
       reasoning: 10,
+    });
+  });
+
+  it('reports cache writes apart from uncached input', () => {
+    const acc = new ResponsesStreamAccumulator();
+
+    acc.pushEvent(
+      ev('response.completed', {
+        response: {
+          usage: {
+            input_tokens: 5024,
+            output_tokens: 101,
+            input_tokens_details: { cached_tokens: 4453, cache_write_tokens: 105 },
+            output_tokens_details: { reasoning_tokens: 41 },
+          },
+        },
+      })
+    );
+
+    expect(buildStreamResultFromAccumulator(acc)).toMatchObject({
+      inputTokens: 466,
+      cacheReadTokens: 4453,
+      cacheCreationTokens: 105,
+      outputTokens: 60,
     });
   });
 
@@ -496,6 +522,57 @@ describe('buildStreamResultFromAccumulator', () => {
       expect(() => buildStreamResultFromAccumulator(acc)).toThrow(
         'Response failed: rate_limit_exceeded: slow down'
       );
+    });
+  });
+
+  describe('providerResponseId and prompt_cache_diagnostics', () => {
+    it('captures response id and maps prompt_cache_diagnostics from response.completed', () => {
+      const acc = new ResponsesStreamAccumulator();
+      acc.pushEvent(ev('response.created', { response: { id: 'resp_created_1' } }));
+      acc.pushEvent(
+        ev('response.completed', {
+          response: {
+            id: 'resp_final_1',
+            status: 'completed',
+            prompt_cache_diagnostics: {
+              type: 'cache_miss',
+              reason: 'tools_changed',
+              cache_missed_tokens: 3200,
+              comparison_reusable_tokens: 4000,
+            },
+          },
+        })
+      );
+
+      const result = buildStreamResultFromAccumulator(acc, 'resp_prev_0');
+      expect(result.providerResponseId).toBe('resp_final_1');
+      expect(result.cacheDiagnostics).toEqual({
+        status: 'miss',
+        reason: 'tools_changed',
+        missedTokens: 3200,
+        comparisonReusableTokens: 4000,
+        comparedToId: 'resp_prev_0',
+      });
+    });
+
+    it('mapOpenAICacheDiagnostics handles hit, not_found, unavailable, and undefined', () => {
+      expect(mapOpenAICacheDiagnostics(undefined, 'resp_0')).toBeUndefined();
+      expect(mapOpenAICacheDiagnostics({ type: 'cache_hit' }, 'resp_0')).toEqual({
+        status: 'hit',
+        comparedToId: 'resp_0',
+      });
+      expect(
+        mapOpenAICacheDiagnostics({ type: 'comparison_response_not_found' }, 'resp_0')
+      ).toEqual({
+        status: 'not_found',
+        reason: 'comparison_response_not_found',
+        comparedToId: 'resp_0',
+      });
+      expect(mapOpenAICacheDiagnostics({ type: 'unavailable' }, 'resp_0')).toEqual({
+        status: 'unavailable',
+        reason: 'unavailable',
+        comparedToId: 'resp_0',
+      });
     });
   });
 });

@@ -59,6 +59,8 @@ export default function MinionChatView({
   // ⏪/🔀, matching how ChatView treats claude-agent. Assistant/tool ⏪ rollback
   // stays (it persists the SDK resumeAt server-side).
   const isClaudeAgent = !!minionChat?.claudeAgentSessionId;
+  // agy minions are append-only: agy holds the conversation and can't rewind it.
+  const isAgy = !!minionChat?.agySessionId;
 
   const handleBack = () => {
     if (onClose) {
@@ -218,9 +220,9 @@ export default function MinionChatView({
       {/* Message List */}
       <MessageList
         messages={messages}
-        onAction={isRemote ? undefined : handleAction}
+        onAction={isRemote || isAgy ? undefined : handleAction}
         actions={MINION_ACTIONS}
-        onDeleteMessage={isClaudeAgent || isRemote ? undefined : handleDeleteMessage}
+        onDeleteMessage={isClaudeAgent || isRemote || isAgy ? undefined : handleDeleteMessage}
         isLoading={false}
         snapshotLoading={isLoading}
         streamingGroups={NO_STREAMING_GROUPS}

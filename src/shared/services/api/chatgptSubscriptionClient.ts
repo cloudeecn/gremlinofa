@@ -78,6 +78,14 @@ export class ChatgptSubscriptionClient extends ResponsesClient {
     return false;
   }
 
+  /**
+   * The ChatGPT/Codex backend does not support `prompt_cache_options` or
+   * explicit `prompt_cache_breakpoint` fields (gpt-5.6+ Platform API only).
+   */
+  protected override supportsPromptCacheOptions(): boolean {
+    return false;
+  }
+
   protected override async createClient(apiDefinition: APIDefinition): Promise<OpenAI> {
     const tokens = await ensureFreshTokens(apiDefinition.id, this.deps.storage);
     // The base URL is fixed for this backend; any stray `baseUrl` on the

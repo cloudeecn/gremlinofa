@@ -187,6 +187,13 @@ export async function cloneMinionChatToChat(
     );
   }
 
+  const agySourceSessionId = minionChat.agySessionId;
+  if (agySourceSessionId) {
+    notes.push(
+      'agy session carried over — the clone will fork off it on its first message (requires agy 1.5.23+ in server mode).'
+    );
+  }
+
   // Walk backwards for the last assistant's recorded usage, same as `cloneChat`.
   let contextWindowUsage = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -197,11 +204,12 @@ export async function cloneMinionChatToChat(
     }
   }
 
-  // Skipped for claude-agent: the SDK owns the turn and closes its own bridged
-  // tool calls, our stored tail is only a mirror, and a synthetic empty-text
-  // user message would become `extractLastUserMessage`'s pick on a bare
-  // continue and throw "no user content to send".
-  const openToolUses = hasClaudeAgentLineage ? [] : unresolvedTailToolUses(messages);
+  // Skipped for claude-agent and agy: the CLI owns the turn and closes its own
+  // bridged tool calls, our stored tail is only a mirror, and a synthetic
+  // empty-text user message would become `extractLastUserMessage`'s pick on a
+  // bare continue and throw "no user content to send".
+  const openToolUses =
+    hasClaudeAgentLineage || agySourceSessionId ? [] : unresolvedTailToolUses(messages);
   if (openToolUses.length > 0) {
     notes.push(
       openToolUses.some(b => b.name === 'return')
@@ -220,6 +228,7 @@ export async function cloneMinionChatToChat(
     lastModifiedAt: now,
     apiDefinitionId: minionChat.apiDefinitionId ?? null,
     modelId: minionChat.modelId ?? null,
+    ...(agySourceSessionId ? { agyForkFromSessionId: agySourceSessionId } : {}),
     agentConfig,
     clonedFromMinionChatId: minionChat.id,
     clonedFromChatId: minionChat.parentChatId,

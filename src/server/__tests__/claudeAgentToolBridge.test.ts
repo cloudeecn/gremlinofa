@@ -38,7 +38,7 @@ function tokenTotals(cost: number): TokenTotals {
 
 const echoTool: ClientSideTool = {
   name: 'echo',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   description: 'Echo the message back',
   inputSchema: ECHO_SCHEMA,
   iconOutput: '🔁',
@@ -50,7 +50,7 @@ const echoTool: ClientSideTool = {
 
 const errorTool: ClientSideTool = {
   name: 'boom',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   description: 'Always errors',
   inputSchema: { type: 'object', properties: {}, required: [] },
   execute: async () => ({ content: 'kaboom', isError: true }),
@@ -58,7 +58,7 @@ const errorTool: ClientSideTool = {
 
 const metaTool: ClientSideTool = {
   name: 'meta',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   description: 'Sets chat metadata',
   inputSchema: { type: 'object', properties: {}, required: [] },
   execute: async () => ({
@@ -79,7 +79,7 @@ const hiddenTool: ClientSideTool = {
 // stop the SDK turn, so it forwards the value on the onReturnValue side channel.
 const returnish: ClientSideTool = {
   name: 'returnish',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   description: 'Returns a value',
   inputSchema: {
     type: 'object',
@@ -97,7 +97,7 @@ const returnish: ClientSideTool = {
 // channel; `null` must survive (it means "deactivate").
 const hookish: ClientSideTool = {
   name: 'hookish',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   description: '(De)activates a DUMMY hook',
   inputSchema: {
     type: 'object',
@@ -250,7 +250,7 @@ describe('claudeAgentToolBridge', () => {
       const entered: string[] = [];
       const tool: ClientSideTool = {
         name: 'gate',
-        claudeAgentBridgeable: true,
+        hostBridgeable: true,
         description: 'blocks until released',
         inputSchema: {
           type: 'object',
@@ -271,7 +271,7 @@ describe('claudeAgentToolBridge', () => {
       const launches: Array<{ group: string; at: number }> = [];
       const tool: ClientSideTool = {
         name: 'slowpoke',
-        claudeAgentBridgeable: true,
+        hostBridgeable: true,
         parallelThrottleMs: 40,
         getParallelThrottleGroup: input => String(input.group),
         description: 'staggered',

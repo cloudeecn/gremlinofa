@@ -101,10 +101,10 @@ function retryAfterSeconds(req: Request): number {
  * in flight count too: the limit has to stay well above a client's
  * concurrency. Mount it ahead of basicAuth.
  */
-export function createAuthFailureLimiter(): RequestHandler {
+export function createAuthFailureLimiter(limit = AUTH_FAILURE_LIMIT): RequestHandler {
   return rateLimit({
     windowMs: AUTH_FAILURE_WINDOW_MS,
-    limit: AUTH_FAILURE_LIMIT,
+    limit,
     skipSuccessfulRequests: true,
     requestWasSuccessful: (_req, res) => res.statusCode !== 401,
     standardHeaders: false,

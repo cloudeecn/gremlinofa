@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import Sidebar from '../Sidebar';
@@ -12,29 +12,37 @@ vi.mock('../../hooks/useApp', () => ({
 vi.mock('../../hooks/useAlert', () => ({ useAlert: () => ({ showAlert: vi.fn() }) }));
 vi.mock('../activeLoops/RunningLoopsSection', () => ({ default: () => null }));
 
-function renderSidebar(onClose?: () => void) {
+function renderSidebar(Component: typeof Sidebar = Sidebar, onClose?: () => void) {
   return render(
     <MemoryRouter>
-      <Sidebar onClose={onClose} />
+      <Component onClose={onClose} />
     </MemoryRouter>
   );
 }
 
 describe('Sidebar', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
   afterEach(() => {
     vi.unstubAllGlobals();
   });
 
   it('probes /dev/ once per page load, across remounts', async () => {
+    // Isolate module-level devBuildProbe cache so test order / shared workers cannot poison it.
+    vi.resetModules();
+    const { default: FreshSidebar } = await import('../Sidebar');
     const fetchMock = vi.fn(async () => ({ ok: true }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const first = renderSidebar();
-    expect(await screen.findByText('🔧 Dev Mode')).toBeInTheDocument();
+    const first = renderSidebar(FreshSidebar);
+    await act(async () => {});
+    expect(screen.getByText('🔧 Dev Mode')).toBeInTheDocument();
     first.unmount();
 
     // Collapse/expand or a drawer reopen remounts the Sidebar
-    renderSidebar();
+    renderSidebar(FreshSidebar);
     expect(screen.getByText('🔧 Dev Mode')).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock).toHaveBeenCalledWith('/dev/', { method: 'HEAD' });
@@ -71,7 +79,7 @@ describe('Sidebar', () => {
     );
     mockSaveProject.mockResolvedValue(undefined);
     const onClose = vi.fn();
-    renderSidebar(onClose);
+    renderSidebar(Sidebar, onClose);
 
     fireEvent.click(screen.getByRole('button', { name: '+ New Project' }));
     fireEvent.change(screen.getByPlaceholderText('Project name'), {

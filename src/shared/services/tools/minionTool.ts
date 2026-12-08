@@ -39,6 +39,7 @@ import type {
 } from '../../protocol/types/content';
 import type { ActiveLoop, LoopId } from '../../protocol/protocol';
 import { isModelReference, isModelReferenceArray, isRemoteMinionChat } from '../../protocol/types';
+import { canUseAgy, ownsToolLoop } from '../../protocol/apiDefinition';
 import { splitInjectedFileBlocks } from '../../protocol/carriedInjection';
 import {
   generateChecksummedId,
@@ -2171,6 +2172,19 @@ async function* executeMinionInner(
         minionChat.pruneThinkingBeforeApiCall = minionInput.pruneThinkingBeforeApiCall;
     }
 
+    // agy holds the conversation and cannot rewind it, so nothing here may
+    // drop stored messages: an explicit rollback is refused, and autoRollback
+    // does nothing (the next message lands after the failed run).
+    const isAgyChat = !!minionChat.agySessionId;
+    if (isAgyChat && (continueToken !== undefined || action === 'retry')) {
+      return {
+        content: truncateError(
+          `Error: Minion chat ${chatId} runs on agy, whose conversation can't be rolled back. Send a new message with the bare minionChatId. Resend to reattempt.`
+        ),
+        isError: true,
+      };
+    }
+
     if (continueToken !== undefined) {
       // The token stands in for retry and autoRollback: drop what follows its
       // message, whatever the savepoint says.
@@ -2239,7 +2253,7 @@ async function* executeMinionInner(
       pendingRollback = rollback;
       // Everything after this sees the chat as the rollback will leave it.
       existingMessages = rollback.kept;
-    } else if (autoRollbackEnabled && minionChat.savepoint !== undefined) {
+    } else if (autoRollbackEnabled && minionChat.savepoint !== undefined && !isAgyChat) {
       // A continuation after a failed run drops that run first.
       const rollback = planRollback(
         existingMessages,
@@ -2440,6 +2454,16 @@ async function* executeMinionInner(
     };
   }
 
+  if (apiDef.apiType === 'agy' && !canUseAgy(minionChat, existingMessages)) {
+    const reason = minionChat.agySessionId
+      ? 'This agy minion chat has replies from another provider that agy never saw, so switching back to agy would drop them.'
+      : 'This minion chat already has replies from another provider, and agy cannot continue a conversation it did not start.';
+    return {
+      content: truncateError(`Error: ${reason} Pick another model or start a new minion chat.`),
+      isError: true,
+    };
+  }
+
   const model = await storage.getModel(
     effectiveModelRef.apiDefinitionId,
     effectiveModelRef.modelId
@@ -2464,6 +2488,7 @@ async function* executeMinionInner(
   // return call stores a value (via the bridge side-channel) and the SDK keeps
   // running until it stops on its own.
   const isClaudeAgent = apiDef.apiType === 'claude-agent';
+  const providerOwnsToolLoop = ownsToolLoop(apiDef.apiType);
   if (isClaudeAgent) {
     const unsupportedInputs: string[] = [];
     if (typeof minionInput.temperature === 'number') unsupportedInputs.push('temperature');
@@ -2928,10 +2953,11 @@ async function* executeMinionInner(
     .join('\n\n');
 
   // Build effective tool options — inject returnMode and deferReturn into return tool's options
-  // so its description function reflects the current mode. claude-agent forces
-  // free-run: the bridged return tool can't break the SDK's turn, so its result
-  // is stored and delivered when the turn ends — the only honest description.
-  const deferReturnMode: 'no' | 'auto-ack' | 'free-run' | undefined = isClaudeAgent
+  // so its description function reflects the current mode. Providers that own
+  // the tool loop (claude-agent, agy) force free-run: the bridged return tool
+  // can't break the CLI's turn, so its result is stored and delivered when the
+  // turn ends — the only honest description.
+  const deferReturnMode: 'no' | 'auto-ack' | 'free-run' | undefined = providerOwnsToolLoop
     ? 'free-run'
     : typeof minionToolOptions.deferReturn === 'string'
       ? (minionToolOptions.deferReturn as 'no' | 'auto-ack' | 'free-run')
@@ -3025,6 +3051,8 @@ async function* executeMinionInner(
     toolOptions: effectiveToolOptions,
     disableStream: project.disableStream ?? false,
     useAnthropicOneHourCache: project.useAnthropicOneHourCache ?? false,
+    useGptPromptCacheBreakpoints: project.useGptPromptCacheBreakpoints ?? false,
+    gptCacheTtl: project.gptCacheTtl,
     // Thread the project setting (minion sub-loops otherwise never inherit it)
     // plus the minion-level override, so the child's own fs/memory reads resolve
     // the same precedence — a per-read withLineNumbers still wins over both.
@@ -3143,6 +3171,7 @@ async function* executeMinionInner(
     claudeAgentSessionId: minionChat.claudeAgentSessionId,
     claudeAgentResumeAt: minionChat.claudeAgentResumeAt,
     claudeAgentForkSession: shouldForkSession(minionChat),
+    agySessionId: minionChat.agySessionId,
   };
 
   // Delta-encoding emitter state. The minion ships `tool_groups_delta`
@@ -3288,6 +3317,13 @@ async function* executeMinionInner(
               break;
             }
 
+            case 'agy_turn':
+              if (minionChat.agySessionId !== event.sessionId) {
+                minionChat.agySessionId = event.sessionId;
+                await storage.saveMinionChat(minionChat);
+              }
+              break;
+
             case 'streaming_end':
             case 'first_chunk':
             case 'pending_tool_result':
@@ -3368,12 +3404,13 @@ async function* executeMinionInner(
       }
 
       // Auto-enforce retry: if return wasn't called and retries remain, send reminder and re-run.
-      // Skipped for claude-agent — the SDK owns the loop, so return is free-run
-      // best-effort and there's no clean "re-run with a reminder" boundary.
+      // Skipped when the provider's CLI owns the loop (claude-agent, agy):
+      // return is free-run best-effort there and there's no clean "re-run with
+      // a reminder" boundary.
       // Skipped for a truncated run too: the abnormal-stop gate below reports it.
       if (
         returnMode === 'auto-enforced' &&
-        !isClaudeAgent &&
+        !providerOwnsToolLoop &&
         !usedReturnTool &&
         NORMAL_STOP_REASONS.has(finalStopReason(lastFinalResult.messages)) &&
         autoEnforceAttempts < AUTO_ENFORCE_MAX_RETRIES
@@ -4291,7 +4328,7 @@ export const minionTool: ClientSideTool = {
   name: 'minion',
   displayName: 'Minion',
   displaySubtitle: 'Delegate tasks to a sub-agent',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   complex: true,
   parallelThrottleMs: 2000,
   // Scope the 2s stagger to one upstream API definition: parallel minions on the

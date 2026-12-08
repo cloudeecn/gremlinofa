@@ -1,46 +1,9 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+import { describe, it, expect, beforeEach, type Mock } from 'vitest';
 import { sketchbookTool } from '../sketchbookTool';
 import type { ToolContext, ToolOptions, ToolResult } from '../../../protocol/types';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
+import { createMockVfsAdapter } from '../../vfs/__tests__/_vfsTestHelpers';
 import { stubBackendDeps } from './testStubs';
-
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
 
 let mockAdapter: VfsAdapter;
 
@@ -69,7 +32,7 @@ async function executeSketchbook(
         projectId: 'test-project',
         chatId: 'chat-123',
         vfsAdapter: mockAdapter,
-        createVfsAdapter: () => createMockAdapter(),
+        createVfsAdapter: () => createMockVfsAdapter(),
         signal: new AbortController().signal,
         ...stubBackendDeps,
       }
@@ -79,7 +42,7 @@ async function executeSketchbook(
 
 describe('sketchbookTool', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   describe('tool definition', () => {
@@ -151,7 +114,7 @@ describe('sketchbookTool', () => {
       const result = await executeSketchbook('note', {
         projectId: 'test-project',
         vfsAdapter: mockAdapter,
-        createVfsAdapter: () => createMockAdapter(),
+        createVfsAdapter: () => createMockVfsAdapter(),
         signal: new AbortController().signal,
         ...stubBackendDeps,
       });
@@ -162,7 +125,7 @@ describe('sketchbookTool', () => {
     });
 
     it('forwards namespace via adapter', async () => {
-      const nsAdapter = createMockAdapter();
+      const nsAdapter = createMockVfsAdapter();
       (nsAdapter.exists as Mock).mockResolvedValue(true);
       (nsAdapter.readFile as Mock).mockResolvedValue('old');
       (nsAdapter.writeFile as Mock).mockResolvedValue(undefined);
@@ -172,7 +135,7 @@ describe('sketchbookTool', () => {
         chatId: 'chat-123',
         namespace: '/minions/analyst',
         vfsAdapter: nsAdapter,
-        createVfsAdapter: () => createMockAdapter(),
+        createVfsAdapter: () => createMockVfsAdapter(),
         signal: new AbortController().signal,
         ...stubBackendDeps,
       });
@@ -253,7 +216,7 @@ describe('sketchbookTool', () => {
           projectId: 'test-project',
           chatId: 'chat-123',
           vfsAdapter: mockAdapter,
-          createVfsAdapter: () => createMockAdapter(),
+          createVfsAdapter: () => createMockVfsAdapter(),
           signal: new AbortController().signal,
           ...stubBackendDeps,
         },
@@ -271,7 +234,7 @@ describe('sketchbookTool', () => {
     it('does not require projectId when noStore is true', async () => {
       const result = await executeSketchbook(
         'notes',
-        { vfsAdapter: mockAdapter, createVfsAdapter: () => createMockAdapter() } as ToolContext,
+        { vfsAdapter: mockAdapter, createVfsAdapter: () => createMockVfsAdapter() } as ToolContext,
         { noStore: true }
       );
 
@@ -288,7 +251,7 @@ describe('sketchbookTool', () => {
           projectId: 'test-project',
           chatId: 'chat-123',
           vfsAdapter: mockAdapter,
-          createVfsAdapter: () => createMockAdapter(),
+          createVfsAdapter: () => createMockVfsAdapter(),
           signal: new AbortController().signal,
           ...stubBackendDeps,
         },

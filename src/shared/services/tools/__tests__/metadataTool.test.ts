@@ -14,7 +14,7 @@ const mockAdapterFactory = (_ns?: string) => mockAdapter;
 // instead of mocking the singleton module. metadataTool now reads
 // `context.storage`, so the stub here is what the tool actually exercises.
 const mockStorage = {
-  getChats: vi.fn(),
+  getChatsPage: vi.fn(),
   getProject: vi.fn(),
 } as unknown as UnifiedStorage;
 
@@ -75,7 +75,7 @@ describe('metadataTool', () => {
     });
 
     it('is bridgeable into claude-agent mode', () => {
-      expect(metadataTool.claudeAgentBridgeable).toBe(true);
+      expect(metadataTool.hostBridgeable).toBe(true);
     });
 
     it('has input schema with required command field', () => {
@@ -200,7 +200,12 @@ describe('metadataTool', () => {
       chats: Chat[],
       timestampMode?: 'utc' | 'local' | 'relative' | 'disabled'
     ) {
-      (mockStorage.getChats as ReturnType<typeof vi.fn>).mockResolvedValue(chats);
+      // Storage pages newest first; the tool asks for one page of `count`.
+      (mockStorage.getChatsPage as ReturnType<typeof vi.fn>).mockImplementation(
+        async (_projectId: string, page: { limit: number }) => ({
+          chats: chats.slice(0, page.limit),
+        })
+      );
       (mockStorage.getProject as ReturnType<typeof vi.fn>).mockResolvedValue(
         timestampMode !== undefined ? { metadataTimestampMode: timestampMode } : {}
       );
@@ -276,6 +281,7 @@ describe('metadataTool', () => {
 
       const result = await executeMetadata({ command: 'list_recent_chats', count: 100 });
       expect(result.content).toContain('Recent chats (50)');
+      expect(mockStorage.getChatsPage).toHaveBeenLastCalledWith(expect.any(String), { limit: 50 });
     });
 
     it('clamps count to min 1', async () => {

@@ -20,7 +20,7 @@ import { ProtocolError } from '../../protocol/protocolError';
 import { decompressString } from '../compression/compressionService';
 import type { EncryptionCore } from '../encryption/encryptionCore';
 import { withKeyedLock } from './recordLock';
-import { type StorageAdapter, type TableName, Tables } from './StorageAdapter';
+import { type QueryCursor, type StorageAdapter, type TableName, Tables } from './StorageAdapter';
 
 export class CekOracleMismatchError extends Error {
   constructor() {
@@ -451,6 +451,48 @@ export class UnifiedStorage {
     return chats;
   }
 
+  /**
+   * One page of a project's chats, newest first. Use this for anything a user
+   * waits on: cost follows the page size, not the project's chat count.
+   * `nextCursor` is absent on the last page, and when the adapter returned rows
+   * without ids (a storage-backend that predates paging answers with every
+   * row, which is the whole list).
+   */
+  async getChatsPage(
+    projectId: string,
+    page: { limit: number; before?: QueryCursor }
+  ): Promise<{ chats: Chat[]; nextCursor?: QueryCursor }> {
+    const records = await this.adapter.query(Tables.CHATS, {
+      parentId: projectId,
+      limit: page.limit,
+      before: page.before,
+    });
+
+    const decrypted = await Promise.all(
+      records.map(async record => {
+        try {
+          const chat = await this.decrypt<Chat>(record.encryptedData);
+          return {
+            ...chat,
+            createdAt: new Date(chat.createdAt),
+            lastModifiedAt: new Date(chat.lastModifiedAt),
+          };
+        } catch (error) {
+          console.error('Failed to decrypt chat:', error);
+          return null;
+        }
+      })
+    );
+
+    const last = records.at(-1);
+    const nextCursor =
+      records.length === page.limit && last?.id !== undefined && last.timestamp !== undefined
+        ? { timestamp: last.timestamp, id: last.id }
+        : undefined;
+
+    return { chats: decrypted.filter(chat => chat !== null), nextCursor };
+  }
+
   async getChat(id: string): Promise<Chat | null> {
     const record = await this.adapter.get(Tables.CHATS, id);
     if (!record) return null;
@@ -588,6 +630,28 @@ export class UnifiedStorage {
       }
     }
 
+    const agySourceSessionId = sourceChat.agySessionId ?? sourceChat.agyForkFromSessionId;
+    const isTipClone = !upToMessageId || messagesToCopy.length === messages.length;
+    const agyFields: Partial<Chat> = agySourceSessionId
+      ? isTipClone
+        ? {
+            // Tip clone: lazily fork agy's session via ACP `session/fork` on
+            // the clone's first turn instead of copying the live session id.
+            agySessionId: undefined,
+            agyForkFromSessionId: agySourceSessionId,
+          }
+        : {
+            // Mid-history fork: messages were dropped and agy cannot rewind its
+            // session to an earlier turn, so the fork keeps the transcript but
+            // cannot run on agy.
+            agySessionId: undefined,
+            agyForkFromSessionId: undefined,
+            agyUnavailable: true,
+            apiDefinitionId: null,
+            modelId: null,
+          }
+      : {};
+
     // Create new chat with copied totals and recalculated context window
     const newChat: Chat = {
       ...sourceChat,
@@ -625,6 +689,7 @@ export class UnifiedStorage {
             },
           }
         : undefined,
+      ...agyFields,
     };
 
     await this.saveChat(newChat);

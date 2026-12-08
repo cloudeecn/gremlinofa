@@ -17,6 +17,7 @@
  */
 
 import type OpenAI from 'openai';
+import type { CacheDiagnostics } from '../../protocol/types';
 import type { StreamResult } from './baseClient';
 import {
   responsesStopReason,
@@ -26,10 +27,56 @@ import {
 
 type OutputItem = OpenAI.Responses.ResponseInputItem;
 
+export type RawOpenAICacheDiagnostics =
+  | OpenAI.Responses.Response.CacheMiss
+  | OpenAI.Responses.Response.CacheHit
+  | OpenAI.Responses.Response.ComparisonResponseNotFound
+  | OpenAI.Responses.Response.Unavailable;
+
+/**
+ * Map OpenAI Responses `prompt_cache_diagnostics` into provider-agnostic `CacheDiagnostics`.
+ */
+export function mapOpenAICacheDiagnostics(
+  raw: RawOpenAICacheDiagnostics | null | undefined,
+  comparedToId: string | undefined
+): CacheDiagnostics | undefined {
+  if (!raw) return undefined;
+  switch (raw.type) {
+    case 'cache_hit':
+      return {
+        status: 'hit',
+        ...(comparedToId && { comparedToId }),
+      };
+    case 'cache_miss':
+      return {
+        status: 'miss',
+        reason: raw.reason,
+        missedTokens: raw.cache_missed_tokens,
+        ...(raw.comparison_reusable_tokens !== undefined && {
+          comparisonReusableTokens: raw.comparison_reusable_tokens,
+        }),
+        ...(comparedToId && { comparedToId }),
+      };
+    case 'comparison_response_not_found':
+      return {
+        status: 'not_found',
+        reason: raw.type,
+        ...(comparedToId && { comparedToId }),
+      };
+    case 'unavailable':
+      return {
+        status: 'unavailable',
+        reason: raw.type,
+        ...(comparedToId && { comparedToId }),
+      };
+  }
+}
+
 interface AccumulatorTokens {
   input: number;
   output: number;
   cachedInput: number;
+  cacheWrite: number;
   reasoning: number;
 }
 
@@ -43,6 +90,10 @@ export interface AccumulatorFinalState {
   tokens: AccumulatorTokens;
   /** The model id the provider reported, when it named one. */
   servedModel?: string;
+  /** Provider-assigned response id (`resp_...`). */
+  responseId?: string;
+  /** Raw `prompt_cache_diagnostics` payload from the terminal response, if any. */
+  rawCacheDiagnostics?: RawOpenAICacheDiagnostics;
   /** The terminal event's response; undefined when the stream never finished. */
   terminalResponse?: Record<string, unknown>;
 }
@@ -59,11 +110,14 @@ export class ResponsesStreamAccumulator {
   private textContent: string = '';
   private thinkingContent: string = '';
   private servedModel: string | undefined;
+  private responseId: string | undefined;
+  private rawCacheDiagnostics: RawOpenAICacheDiagnostics | undefined;
   private terminalResponse: Record<string, unknown> | undefined;
   private tokens: AccumulatorTokens = {
     input: 0,
     output: 0,
     cachedInput: 0,
+    cacheWrite: 0,
     reasoning: 0,
   };
 
@@ -77,6 +131,9 @@ export class ResponsesStreamAccumulator {
       case 'response.created': {
         // Some providers pre-populate the output array on the response object.
         const response = data.response as Record<string, unknown> | undefined;
+        if (typeof response?.id === 'string' && response.id) {
+          this.responseId = response.id;
+        }
         const output = response?.output as MutableItem[] | undefined;
         if (Array.isArray(output)) {
           for (let i = 0; i < output.length; i++) {
@@ -186,8 +243,17 @@ export class ResponsesStreamAccumulator {
       case 'response.failed': {
         this.terminalResponse = terminalResponseOf(event);
         const response = data.response as Record<string, unknown> | undefined;
+        if (typeof response?.id === 'string' && response.id) {
+          this.responseId = response.id;
+        }
         if (typeof response?.model === 'string') {
           this.servedModel = response.model;
+        }
+        if (
+          response?.prompt_cache_diagnostics &&
+          typeof response.prompt_cache_diagnostics === 'object'
+        ) {
+          this.rawCacheDiagnostics = response.prompt_cache_diagnostics as RawOpenAICacheDiagnostics;
         }
         const usage = response?.usage as Record<string, unknown> | undefined;
         if (usage) {
@@ -199,6 +265,7 @@ export class ResponsesStreamAccumulator {
             input: inputTokens,
             output: outputTokens,
             cachedInput: (inputDetails?.cached_tokens as number) || 0,
+            cacheWrite: (inputDetails?.cache_write_tokens as number) || 0,
             reasoning: (outputDetails?.reasoning_tokens as number) || 0,
           };
         }
@@ -240,6 +307,8 @@ export class ResponsesStreamAccumulator {
       webSearchCount,
       tokens: this.tokens,
       servedModel: this.servedModel,
+      responseId: this.responseId,
+      rawCacheDiagnostics: this.rawCacheDiagnostics,
       terminalResponse: this.terminalResponse,
     };
   }
@@ -339,10 +408,12 @@ export class ResponsesStreamAccumulator {
  * throw from `responsesStopReason` when the response failed or never finished.
  */
 export function buildStreamResultFromAccumulator(
-  accumulator: ResponsesStreamAccumulator
+  accumulator: ResponsesStreamAccumulator,
+  comparedToId?: string
 ): StreamResult<OutputItem[]> {
   const state = accumulator.finalize();
   const { tokens } = state;
+  const cacheDiagnostics = mapOpenAICacheDiagnostics(state.rawCacheDiagnostics, comparedToId);
 
   return {
     textContent: state.textContent,
@@ -350,11 +421,14 @@ export function buildStreamResultFromAccumulator(
     hasCoT: state.hasCoT,
     fullContent: state.fullContent,
     stopReason: responsesStopReason(state.terminalResponse, state.hasFunctionCall),
-    inputTokens: tokens.input - tokens.cachedInput,
+    inputTokens: Math.max(0, tokens.input - tokens.cachedInput - tokens.cacheWrite),
     outputTokens: tokens.output - tokens.reasoning,
     cacheReadTokens: tokens.cachedInput,
+    cacheCreationTokens: tokens.cacheWrite > 0 ? tokens.cacheWrite : undefined,
     reasoningTokens: tokens.reasoning > 0 ? tokens.reasoning : undefined,
     webSearchCount: state.webSearchCount > 0 ? state.webSearchCount : undefined,
     servedModel: state.servedModel,
+    providerResponseId: state.responseId,
+    cacheDiagnostics,
   };
 }

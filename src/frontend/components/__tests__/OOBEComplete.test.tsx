@@ -1,29 +1,29 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { OOBEComplete } from '../OOBEComplete';
 
 describe('OOBEComplete', () => {
   const mockCEK = 'ABCDEF1234567890ABCDEF1234567890ABCDEF12345678==';
 
-  // Mock clipboard API
   const mockClipboard = {
     writeText: vi.fn().mockResolvedValue(undefined),
   };
 
-  // Mock location.reload
   const mockReload = vi.fn();
+
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const originalLocation = Object.getOwnPropertyDescriptor(window, 'location');
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClipboard.writeText.mockResolvedValue(undefined);
 
-    // Setup clipboard mock
     Object.defineProperty(navigator, 'clipboard', {
       value: mockClipboard,
       writable: true,
       configurable: true,
     });
 
-    // Setup location mock
     Object.defineProperty(window, 'location', {
       value: { reload: mockReload },
       writable: true,
@@ -31,66 +31,48 @@ describe('OOBEComplete', () => {
     });
   });
 
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+
+    if (originalLocation) {
+      Object.defineProperty(window, 'location', originalLocation);
+    }
+  });
+
   describe('rendering - fresh mode', () => {
-    it('should render success header for fresh mode', () => {
+    it('renders fresh-mode header, CEK, warnings, local storage info, actions, and footer', () => {
       render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
 
       expect(screen.getByText('Setup Complete!')).toBeInTheDocument();
       expect(screen.getByText('Your workspace is ready to use')).toBeInTheDocument();
-    });
-
-    it('should display the CEK', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
-      expect(screen.getByText(mockCEK)).toBeInTheDocument();
-    });
-
-    it('should display encryption key section title', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
       expect(screen.getByText('Your Encryption Key')).toBeInTheDocument();
-    });
-
-    it('should display warning about saving the key', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
+      expect(screen.getByText(mockCEK)).toBeInTheDocument();
       expect(screen.getByText('Save this key somewhere safe!')).toBeInTheDocument();
       expect(
         screen.getByText(/You'll need it to restore your data on another device/)
       ).toBeInTheDocument();
-    });
-
-    it('should display local storage info for indexeddb', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
       expect(screen.getByText('Storage: IndexedDB (Local)')).toBeInTheDocument();
       expect(screen.getByText('Data stored locally in your browser')).toBeInTheDocument();
-    });
-
-    it('should display remote storage info for remote', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="remote" />);
-
-      expect(screen.getByText('Storage: Remote Storage')).toBeInTheDocument();
-      expect(screen.getByText('Data synced via remote storage backend')).toBeInTheDocument();
-    });
-
-    it('should display server backend info for server', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="server" />);
-
-      expect(screen.getByText('Storage: Remote Backend')).toBeInTheDocument();
-      expect(screen.getByText('Server owns storage and runs the backend')).toBeInTheDocument();
-    });
-
-    it('should display Launch App button', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
+      expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: /Launch App/i })).toBeInTheDocument();
+      expect(screen.queryByText('Import Summary')).not.toBeInTheDocument();
+      expect(
+        screen.getByText('The app will reload to initialize all services')
+      ).toBeInTheDocument();
     });
 
-    it('should not display import stats for fresh mode', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
+    it.each([
+      ['remote' as const, 'Storage: Remote Storage', 'Data synced via remote storage backend'],
+      ['server' as const, 'Storage: Remote Backend', 'Server owns storage and runs the backend'],
+    ])('displays storage info for %s storageType', (storageType, heading, description) => {
+      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType={storageType} />);
 
-      expect(screen.queryByText('Import Summary')).not.toBeInTheDocument();
+      expect(screen.getByText(heading)).toBeInTheDocument();
+      expect(screen.getByText(description)).toBeInTheDocument();
     });
   });
 
@@ -101,7 +83,7 @@ describe('OOBEComplete', () => {
       errors: [],
     };
 
-    it('should render success header for import mode', () => {
+    it('renders import header, summary, skipped count, and hides error row when none', () => {
       render(
         <OOBEComplete
           mode="import"
@@ -113,50 +95,13 @@ describe('OOBEComplete', () => {
 
       expect(screen.getByText('Setup Complete!')).toBeInTheDocument();
       expect(screen.getByText('Your data has been imported successfully')).toBeInTheDocument();
-    });
-
-    it('should display import summary', () => {
-      render(
-        <OOBEComplete
-          mode="import"
-          cek={mockCEK}
-          storageType="indexeddb"
-          importStats={importStats}
-        />
-      );
-
       expect(screen.getByText('Import Summary')).toBeInTheDocument();
       expect(screen.getByText('✓ 42 records imported')).toBeInTheDocument();
-    });
-
-    it('should display skipped count when present', () => {
-      render(
-        <OOBEComplete
-          mode="import"
-          cek={mockCEK}
-          storageType="indexeddb"
-          importStats={importStats}
-        />
-      );
-
       expect(screen.getByText('⏭ 3 duplicates skipped')).toBeInTheDocument();
+      expect(screen.queryByText(/errors occurred/)).not.toBeInTheDocument();
     });
 
-    it('should not display skipped count when zero', () => {
-      const statsNoSkipped = { imported: 10, skipped: 0, errors: [] };
-      render(
-        <OOBEComplete
-          mode="import"
-          cek={mockCEK}
-          storageType="indexeddb"
-          importStats={statsNoSkipped}
-        />
-      );
-
-      expect(screen.queryByText(/duplicates skipped/)).not.toBeInTheDocument();
-    });
-
-    it('should display error count when present', () => {
+    it('hides skipped count when zero and displays error count when present', () => {
       const statsWithErrors = {
         imported: 10,
         skipped: 0,
@@ -171,102 +116,56 @@ describe('OOBEComplete', () => {
         />
       );
 
+      expect(screen.queryByText(/duplicates skipped/)).not.toBeInTheDocument();
       expect(screen.getByText('⚠ 2 errors occurred')).toBeInTheDocument();
-    });
-
-    it('should not display error count when no errors', () => {
-      render(
-        <OOBEComplete
-          mode="import"
-          cek={mockCEK}
-          storageType="indexeddb"
-          importStats={importStats}
-        />
-      );
-
-      expect(screen.queryByText(/errors occurred/)).not.toBeInTheDocument();
     });
   });
 
   describe('copy functionality', () => {
-    it('should have a Copy button', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
+    it('copies CEK to clipboard, shows "✓ Copied", and reverts to "Copy" after 2000ms', async () => {
+      vi.useFakeTimers();
+      try {
+        render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
 
-      expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
-    });
+        const copyButton = screen.getByRole('button', { name: 'Copy' });
+        await act(async () => {
+          fireEvent.click(copyButton);
+        });
 
-    it('should copy CEK to clipboard when Copy button is clicked', async () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
-      const copyButton = screen.getByRole('button', { name: 'Copy' });
-      fireEvent.click(copyButton);
-
-      expect(mockClipboard.writeText).toHaveBeenCalledWith(mockCEK);
-    });
-
-    it('should show "✓ Copied" after successful copy', async () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
-      const copyButton = screen.getByRole('button', { name: 'Copy' });
-      fireEvent.click(copyButton);
-
-      await waitFor(() => {
+        expect(mockClipboard.writeText).toHaveBeenCalledWith(mockCEK);
         expect(screen.getByRole('button', { name: '✓ Copied' })).toBeInTheDocument();
-      });
-    });
 
-    it('should revert to "Copy" after timeout', async () => {
-      // This test verifies the copy button reverts its text after a timeout
-      // Using real timers with a shorter wait since fake timers have issues with React state
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
+        act(() => {
+          vi.advanceTimersByTime(2000);
+        });
 
-      const copyButton = screen.getByRole('button', { name: 'Copy' });
-      fireEvent.click(copyButton);
-
-      // Wait for copied state
-      await waitFor(() => {
-        expect(screen.getByRole('button', { name: '✓ Copied' })).toBeInTheDocument();
-      });
-
-      // Wait for the reset (2000ms timeout in component)
-      await waitFor(
-        () => {
-          expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
-        },
-        { timeout: 3000 }
-      );
+        expect(screen.getByRole('button', { name: 'Copy' })).toBeInTheDocument();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('says so and selects the key when the copy fails', async () => {
       mockClipboard.writeText.mockRejectedValueOnce(new Error('Clipboard error'));
 
       render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-      fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+      });
 
-      expect(await screen.findByRole('alert')).toHaveTextContent(/Couldn.t copy automatically/);
+      expect(screen.getByRole('alert')).toHaveTextContent(/Couldn.t copy automatically/);
       expect(screen.queryByRole('button', { name: '✓ Copied' })).not.toBeInTheDocument();
       expect(window.getSelection()?.toString()).toBe(mockCEK);
     });
   });
 
   describe('launch app functionality', () => {
-    it('should reload the page when Launch App is clicked', () => {
+    it('reloads the page when Launch App is clicked', () => {
       render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
 
-      const launchButton = screen.getByRole('button', { name: /Launch App/i });
-      fireEvent.click(launchButton);
+      fireEvent.click(screen.getByRole('button', { name: /Launch App/i }));
 
       expect(mockReload).toHaveBeenCalled();
-    });
-  });
-
-  describe('footer', () => {
-    it('should display footer note about reload', () => {
-      render(<OOBEComplete mode="fresh" cek={mockCEK} storageType="indexeddb" />);
-
-      expect(
-        screen.getByText('The app will reload to initialize all services')
-      ).toBeInTheDocument();
     });
   });
 });

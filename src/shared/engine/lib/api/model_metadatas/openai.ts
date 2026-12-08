@@ -6,15 +6,46 @@ import type { ModelKnowledge } from '../../../../protocol/types';
 export const OPENAI_MODELS: ModelKnowledge[] = [
   // === GPT-6 series (Astra / Sol / Terra / Luna) ===
   {
-    // Astra is the flagship; the low-specificity `gpt-6` fuzz match makes it
-    // the profile future gpt-6* ids inherit until they get their own entries.
+    // GPT-6.2 Astra (2026-11-17) is the flagship; the low-specificity `gpt-6`
+    // fuzz match makes it the profile future gpt-6* ids inherit until they get
+    // their own entries. Rejects `none`; `xhigh` / `max` are assumed from the
+    // rest of GPT-6 (the 6.2 pages don't list effort values). The prefix also
+    // covers `gpt-6.2-astra-law`, same price. No Flex tier on 6.2.
     matches: [
-      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-6-astra'] },
-      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6-astra' }] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-6.2-astra'] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6.2-astra' }] },
       {
         apiType: ['chatgpt', 'responses_api'],
         modelIdFuzz: [{ modelIdPrefix: 'gpt-6', unreliable: true }], // fuzz match all future gpt-6*
       },
+    ],
+    inputPrice: 8.0,
+    outputPrice: 40.0,
+    cacheReadPrice: 0.4,
+    cacheWritePrice: 10.0,
+    contextPricingTiers: [
+      {
+        thresholdTokens: 272000,
+        inputPrice: 16.0,
+        cacheReadPrice: 0.8,
+        cacheWritePrice: 20.0,
+        outputPrice: 60.0,
+      },
+    ],
+    contextWindow: 1050000,
+    maxOutputTokens: 128000,
+    reasoningMode: 'always',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    webSearchPrice: 0.01,
+    supportsVerbosity: true,
+    reasoningHistoryParam: 'reasoning_context',
+  },
+  {
+    // GPT-6 Astra; `gpt-6-astra-law` and `gpt-6-rosalind` bill at the same price.
+    matches: [
+      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-6-astra'] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6-astra' }] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6-rosalind' }] },
     ],
     inputPrice: 10.0,
     outputPrice: 50.0,
@@ -38,15 +69,25 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     reasoningHistoryParam: 'reasoning_context',
   },
   {
-    // GPT-6.1 Sol: Sol pricing with a 5% cache rate, but `none` / `minimal` are
-    // gone and Chat Completions has no tool calling. The `gpt-6.1` + `-sol`
-    // fuzz outranks the `gpt-6` + `-sol` one below.
+    // GPT-6.1 Sol and GPT-6.2 Sol (2026-11-17), same price and limits: Sol
+    // pricing with a 5% cache rate, but `none` / `minimal` are gone and Chat
+    // Completions has no tool calling. The `gpt-6.x` + `-sol` fuzzes outrank
+    // the `gpt-6` + `-sol` one below. 6.2 Sol has no Flex tier, and its
+    // `xhigh` / `max` are assumed from 6.1 (its pages don't list effort values).
     matches: [
-      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-6.1-sol'] },
+      {
+        apiType: ['chatgpt', 'responses_api'],
+        modelIdExact: ['gpt-6.1-sol', 'gpt-6.2-sol'],
+      },
       { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6.1-sol' }] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6.2-sol' }] },
       {
         apiType: ['chatgpt', 'responses_api'],
         modelIdFuzz: [{ modelIdPrefix: 'gpt-6.1', modelIdPostfix: '-sol' }],
+      },
+      {
+        apiType: ['chatgpt', 'responses_api'],
+        modelIdFuzz: [{ modelIdPrefix: 'gpt-6.2', modelIdPostfix: '-sol' }],
       },
     ],
     inputPrice: 2.0,
@@ -163,6 +204,67 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+  },
+
+  // === Trusted-access models (Daybreak cyber, Rosalind life sciences) ===
+  // Reasoning mode and effort values are unpublished, so neither is set.
+  {
+    matches: [
+      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-6-cyber'] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-6-cyber' }] },
+    ],
+    inputPrice: 20.0,
+    outputPrice: 100.0,
+    cacheReadPrice: 2.0,
+    cacheWritePrice: 25.0,
+    // OpenAI lists no long-context cache write; 2x like the rest of GPT-6.
+    contextPricingTiers: [
+      {
+        thresholdTokens: 272000,
+        inputPrice: 40.0,
+        cacheReadPrice: 4.0,
+        cacheWritePrice: 50.0,
+        outputPrice: 150.0,
+      },
+    ],
+    contextWindow: 1050000,
+    maxOutputTokens: 128000,
+    webSearchPrice: 0.01,
+    reasoningHistoryParam: 'reasoning_context',
+  },
+  {
+    // Responses API only. Input tops out at 272K, so there is no long tier.
+    matches: [
+      { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-5.6-cyber'] },
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-5.6-cyber' }] },
+    ],
+    inputPrice: 12.5,
+    outputPrice: 75.0,
+    cacheReadPrice: 1.25,
+    cacheWritePrice: 15.625,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
+    webSearchPrice: 0.01,
+    reasoningHistoryParam: 'reasoning_context',
+  },
+  {
+    // Shuts down 2027-02-01. No model page; price only.
+    matches: [
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-5.5-cyber' }] },
+    ],
+    inputPrice: 12.5,
+    outputPrice: 75.0,
+    cacheReadPrice: 1.25,
+  },
+  {
+    // `gpt-rosalind-research` / `gpt-rosalind-discovery`. No model page; price
+    // only. (`gpt-6-rosalind` bills as GPT-6 Astra and has its own entry.)
+    matches: [
+      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-rosalind' }] },
+    ],
+    inputPrice: 5.0,
+    outputPrice: 25.0,
+    cacheReadPrice: 0.5,
   },
 
   // ChatGPT Instant as a moving alias. No Batch; effort values unpublished.
@@ -481,7 +583,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 1.75,
     outputPrice: 14.0,
     cacheReadPrice: 0.175,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'optional',
     supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
@@ -535,7 +638,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     ],
     inputPrice: 21.0,
     outputPrice: 168.0,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
@@ -551,7 +655,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 1.25,
     outputPrice: 10.0,
     cacheReadPrice: 0.125,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'optional',
     supportedReasoningEfforts: ['none', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
@@ -635,7 +740,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 1.25,
     outputPrice: 10.0,
     cacheReadPrice: 0.125,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
@@ -653,7 +759,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 0.25,
     outputPrice: 2.0,
     cacheReadPrice: 0.025,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
@@ -671,7 +778,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 0.05,
     outputPrice: 0.4,
     cacheReadPrice: 0.005,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
@@ -724,7 +832,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     ],
     inputPrice: 15.0,
     outputPrice: 120.0,
-    contextWindow: 128000,
+    contextWindow: 400000,
+    maxOutputTokens: 272000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['high'],
     webSearchPrice: 0.01,
@@ -757,10 +866,20 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['gpt-4.1'] },
       { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-4.1' }] },
-      // The `gpt-4` catch-all ranks on its own length; sharing a match with
-      // `gpt-4.1` lent it that longer prefix's rank and beat `gpt-4o`.
-      { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-4' }] },
     ],
+    inputPrice: 2.0,
+    outputPrice: 8.0,
+    cacheReadPrice: 0.5,
+    contextWindow: 1047576,
+    maxOutputTokens: 32768,
+    reasoningMode: 'none',
+    webSearchPrice: 0.01,
+  },
+  {
+    // `gpt-4` catch-all for older ids, at GPT-4.1 prices but without its 1M
+    // window. Its own entry and match, so it ranks on its own prefix length
+    // and stays below `gpt-4o`.
+    matches: [{ apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'gpt-4' }] }],
     inputPrice: 2.0,
     outputPrice: 8.0,
     cacheReadPrice: 0.5,
@@ -785,7 +904,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 0.4,
     outputPrice: 1.6,
     cacheReadPrice: 0.1,
-    contextWindow: 128000,
+    contextWindow: 1047576,
+    maxOutputTokens: 32768,
     reasoningMode: 'none',
     webSearchPrice: 0.01,
   },
@@ -864,7 +984,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 4.0,
     outputPrice: 16.0,
     cacheReadPrice: 0.4,
-    contextWindow: 128000,
+    contextWindow: 32000,
+    maxOutputTokens: 4096,
     reasoningMode: 'none',
   },
   {
@@ -878,7 +999,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 0.6,
     outputPrice: 2.4,
     cacheReadPrice: 0.06,
-    contextWindow: 128000,
+    contextWindow: 32000,
+    maxOutputTokens: 4096,
     reasoningMode: 'none',
   },
   {
@@ -1014,7 +1136,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 2.0,
     outputPrice: 8.0,
     cacheReadPrice: 0.5,
-    contextWindow: 128000,
+    contextWindow: 200000,
+    maxOutputTokens: 100000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,
@@ -1029,7 +1152,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     ],
     inputPrice: 20.0,
     outputPrice: 80.0,
-    contextWindow: 128000,
+    contextWindow: 200000,
+    maxOutputTokens: 100000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,

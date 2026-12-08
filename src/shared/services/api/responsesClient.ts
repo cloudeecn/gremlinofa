@@ -3,20 +3,26 @@ import { getProxyConfig } from './proxyConfig';
 import type {
   APIDefinition,
   APIType,
+  GptCacheTtl,
   Message,
+  MessageAttachment,
   Model,
   ReasoningEffort,
   ReasoningHistoryParam,
+  ReasoningSummary,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
+import { audioFormatForOpenAI, defaultAttachmentFilename } from '../../protocol/attachments';
 import {
   effortBesideToggle,
   effortWhenOff,
+  mapOpenAIReasoningSummary,
   mapReasoningEffort,
 } from '../../engine/lib/reasoningEffort';
 import { resolveReasoningDialect, wantsReasoningHistory } from '../../engine/lib/reasoningDialect';
 import {
+  type BuiltRequest,
   parseToolArguments,
   type APIClient,
   type StreamChunk,
@@ -41,9 +47,15 @@ import {
 import {
   ResponsesStreamAccumulator,
   buildStreamResultFromAccumulator,
+  mapOpenAICacheDiagnostics,
 } from './responsesStreamAccumulator';
-import { findCheckpointIndex, findThinkingBoundaryN, tidyAgnosticMessage } from './contextTidy';
-import { probePrefixDivergence } from './promptCacheDebug';
+import {
+  findCheckpointIndex,
+  findThinkingBoundaryN,
+  hasNonTextContent,
+  tidyAgnosticMessage,
+} from './contextTidy';
+import { findPreviousProviderResponseId, probePrefixDivergence } from './promptCacheDebug';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
 import {
   populateFromOpenRouterModel,
@@ -59,6 +71,34 @@ const REPLAY_PLACEHOLDER = {
   summary: [],
   content: [{ type: 'reasoning_text', text: ' ' }],
 } as unknown as OpenAI.Responses.ResponseInputItem;
+
+function buildResponsesAttachmentPart(
+  attachment: MessageAttachment
+): OpenAI.Responses.ResponseInputContent {
+  if (attachment.type === 'image') {
+    return {
+      type: 'input_image',
+      image_url: `data:${attachment.mimeType};base64,${attachment.data}`,
+    } as OpenAI.Responses.ResponseInputImage;
+  }
+
+  if (attachment.type === 'audio') {
+    // ResponseInputAudio is declared separately from ResponseInputContent in responses.d.ts.
+    return {
+      type: 'input_audio',
+      input_audio: {
+        data: attachment.data,
+        format: audioFormatForOpenAI(attachment.mimeType, attachment.filename),
+      },
+    } as unknown as OpenAI.Responses.ResponseInputContent;
+  }
+
+  return {
+    type: 'input_file',
+    filename: defaultAttachmentFilename(attachment),
+    file_data: `data:${attachment.mimeType};base64,${attachment.data}`,
+  };
+}
 
 /**
  * Combined message tidy: checkpoint filtering, thinking pruning, empty text removal.
@@ -110,7 +150,7 @@ function tidyMessages(
         const hasText = msg.content.content.trim().length > 0;
         const hasTools =
           (msg.content.toolCalls?.length ?? 0) + (msg.content.toolResults?.length ?? 0) > 0;
-        if (hasText || hasTools) result.push(msg);
+        if (hasText || hasTools || hasNonTextContent(msg)) result.push(msg);
       } else {
         result.push(msg);
       }
@@ -170,6 +210,153 @@ function tidyMessages(
   }
 
   return result;
+}
+
+/**
+ * Explicit prompt-cache breakpoint marker for OpenAI Responses input items.
+ * Omitting `ttl` inherits the request's `prompt_cache_options.ttl`.
+ */
+const EXPLICIT_CACHE_BREAKPOINT = { mode: 'explicit' as const };
+
+function isResponsesBreakpointEligiblePart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') return false;
+  const p = part as { type?: string; text?: string };
+  if (p.type === 'input_text') return Boolean(p.text?.trim());
+  return p.type === 'input_image' || p.type === 'input_file';
+}
+
+function arrayHasBreakpoint(parts: ReadonlyArray<unknown>): boolean {
+  return parts.some(
+    p =>
+      typeof p === 'object' &&
+      p !== null &&
+      'prompt_cache_breakpoint' in p &&
+      Boolean((p as { prompt_cache_breakpoint?: unknown }).prompt_cache_breakpoint)
+  );
+}
+
+/**
+ * Attach `prompt_cache_breakpoint: { mode: 'explicit' }` to the last eligible
+ * content part of a Responses input item without mutating stored history items.
+ * Eligible items: `system`/`user` messages (`input_text`/`input_image`/`input_file`)
+ * and `function_call_output` (wrapping string `output` into a content part array).
+ * Assistant messages, `reasoning`, and `function_call` items cannot carry breakpoints.
+ * Returns `false` if already marked or ineligible.
+ */
+export function placeResponsesCacheBreakpointOnItem(
+  input: OpenAI.Responses.ResponseInputItem[],
+  index: number
+): boolean {
+  const item = input[index];
+  if (!item || typeof item !== 'object') return false;
+
+  // `function_call_output`: accepts `output: string | Array<input_text | input_image | input_file>`
+  if ('type' in item && item.type === 'function_call_output') {
+    const fco = item as OpenAI.Responses.ResponseInputItem.FunctionCallOutput;
+    if (typeof fco.output === 'string') {
+      if (!fco.output.trim()) return false;
+      input[index] = {
+        ...fco,
+        output: [
+          {
+            type: 'input_text' as const,
+            text: fco.output,
+            prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+          },
+        ],
+      };
+      return true;
+    }
+    if (Array.isArray(fco.output)) {
+      if (arrayHasBreakpoint(fco.output)) return false;
+      for (let j = fco.output.length - 1; j >= 0; j--) {
+        if (!isResponsesBreakpointEligiblePart(fco.output[j])) continue;
+        const clonedOutput = fco.output.slice();
+        clonedOutput[j] = {
+          ...clonedOutput[j],
+          prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+        };
+        input[index] = { ...fco, output: clonedOutput };
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // `system` / `user` messages (never `assistant` — `output_text` rejects breakpoints)
+  if ('role' in item && (item.role === 'system' || item.role === 'user')) {
+    const msgItem = item as { role: 'system' | 'user'; content: unknown };
+    if (typeof msgItem.content === 'string') {
+      if (!msgItem.content.trim()) return false;
+      input[index] = {
+        ...item,
+        content: [
+          {
+            type: 'input_text' as const,
+            text: msgItem.content,
+            prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+          },
+        ],
+      } as OpenAI.Responses.ResponseInputItem;
+      return true;
+    }
+    if (Array.isArray(msgItem.content)) {
+      if (arrayHasBreakpoint(msgItem.content)) return false;
+      for (let j = msgItem.content.length - 1; j >= 0; j--) {
+        if (!isResponsesBreakpointEligiblePart(msgItem.content[j])) continue;
+        const clonedContent = msgItem.content.slice();
+        clonedContent[j] = {
+          ...(clonedContent[j] as Record<string, unknown>),
+          prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+        };
+        input[index] = { ...item, content: clonedContent } as OpenAI.Responses.ResponseInputItem;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function placeResponsesBreakpointBackwards(
+  input: OpenAI.Responses.ResponseInputItem[],
+  fromIdx: number,
+  minIdx: number
+): number {
+  for (let i = fromIdx; i >= minIdx; i--) {
+    if (placeResponsesCacheBreakpointOnItem(input, i)) return i;
+  }
+  return -1;
+}
+
+interface ResponsesSendOptions {
+  temperature?: number;
+  maxTokens: number;
+  enableReasoning: boolean;
+  reasoningBudgetTokens: number;
+  thinkingKeepTurns?: number;
+  pruneThinkingKeepTurns?: number;
+  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  reasoningSummary?: ReasoningSummary;
+  verbosity?: 'low' | 'medium' | 'high';
+  systemPrompt?: string;
+  preFillResponse?: string;
+  webSearchEnabled?: boolean;
+  enabledTools?: string[];
+  toolOptions?: Record<string, ToolOptions>;
+  disableStream?: boolean;
+  useGptPromptCacheBreakpoints?: boolean;
+  gptCacheTtl?: GptCacheTtl;
+  nudgeThinking?: string;
+  signal: AbortSignal;
+  checkpointMessageId?: string;
+  tidyToolNames?: Set<string>;
+  cacheRoutingKey?: string;
+  flexTierEnabled?: boolean;
+}
+
+interface ResponsesBuiltRequest extends BuiltRequest {
+  params: OpenAI.Responses.ResponseCreateParams;
 }
 
 export class ResponsesClient implements APIClient {
@@ -233,8 +420,27 @@ export class ResponsesClient implements APIClient {
     return { type: model?.webSearchTool ?? 'web_search' };
   }
 
+  /**
+   * Whether to ask for the pages each search found (`web_search_call.action.sources`).
+   * Only OpenAI's own endpoint is known to accept the value; an unknown
+   * `include` entry can 400 on a compatible vendor.
+   */
+  protected supportsSearchSources(apiDefinition: APIDefinition): boolean {
+    if (!apiDefinition.baseUrl) return true;
+    try {
+      return new URL(apiDefinition.baseUrl).hostname === 'api.openai.com';
+    } catch {
+      return false;
+    }
+  }
+
   /** Whether this backend accepts `stream: false`, i.e. can honour the project's disable-streaming toggle. */
   protected supportsNonStreaming(): boolean {
+    return true;
+  }
+
+  /** Whether this backend accepts `prompt_cache_options` and `prompt_cache_breakpoint`. */
+  protected supportsPromptCacheOptions(): boolean {
     return true;
   }
 
@@ -307,289 +513,398 @@ export class ResponsesClient implements APIClient {
     return false;
   }
 
+  /**
+   * The `client.responses.*` params plus the per-request headers. Never builds
+   * the SDK client, so a subclass's credential refresh stays out of it.
+   */
+  async buildRequest(
+    messages: Message<OpenAI.Responses.ResponseInputItem[]>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: ResponsesSendOptions
+  ): Promise<ResponsesBuiltRequest> {
+    // Model metadata drives reasoning, verbosity and the web-search tool shape
+    const model = await this.deps.storage.getModel(apiDefinition.id, modelId);
+    // Fresh lookup, not the cached model: the cache is a discovery-time
+    // snapshot and predates these fields.
+    const knowledge = getModelMetadataFor(apiDefinition, modelId);
+    const mandatesReplay = knowledge.mandatesReasoningReplay === true;
+
+    // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
+    const tidiedMessages = tidyMessages(
+      messages,
+      options.checkpointMessageId,
+      options.tidyToolNames,
+      apiDefinition.advancedSettings?.pruneThinking ?? false,
+      apiDefinition.advancedSettings?.pruneEmptyText ?? false,
+      options.pruneThinkingKeepTurns,
+      this.ownFamily,
+      mandatesReplay
+    );
+
+    // Build input array using ResponseInputItem format
+    const input: OpenAI.Responses.ResponseInputItem[] = [];
+
+    // Add system prompt if provided
+    const hasSystemPrompt = Boolean(options.systemPrompt);
+    if (options.systemPrompt) {
+      input.push({
+        role: 'system',
+        content: [
+          {
+            type: 'input_text',
+            text: options.systemPrompt,
+          },
+        ],
+      });
+    }
+
+    // Track the slice of `input` produced by each tidied message so explicit
+    // GPT prompt-cache breakpoints mirror Anthropic's 4-slot layout accurately.
+    const messageRanges: Array<{ start: number; end: number; isRealUser: boolean }> = [];
+
+    // Add conversation messages
+    tidiedMessages.forEach(msg => {
+      const start = input.length;
+      let isRealUser = false;
+      if (msg.role === 'user') {
+        // Legacy stored messages: fullContent has function_call_output items
+        if (
+          msg.content.modelFamily === this.ownFamily &&
+          msg.content.fullContent &&
+          Array.isArray(msg.content.fullContent)
+        ) {
+          const fullContentArr = msg.content.fullContent;
+          const hasFunctionCallOutput = fullContentArr.some(
+            item => item.type === 'function_call_output'
+          );
+          if (hasFunctionCallOutput) {
+            for (const item of fullContentArr) {
+              if (item.type === 'function_call_output') {
+                input.push(item);
+              }
+            }
+            messageRanges.push({ start, end: input.length, isRealUser: false });
+            return;
+          }
+        }
+
+        // New messages and cross-model: use toolResults
+        if (msg.content.toolResults?.length) {
+          for (const tr of msg.content.toolResults) {
+            input.push({
+              type: 'function_call_output',
+              call_id: tr.tool_use_id,
+              output: tr.content,
+            } as OpenAI.Responses.ResponseInputItem);
+          }
+          messageRanges.push({ start, end: input.length, isRealUser: false });
+          return;
+        }
+
+        isRealUser = true;
+        const contentItems: OpenAI.Responses.ResponseInputContent[] = [];
+
+        if (msg.attachments && msg.attachments.length > 0) {
+          for (const attachment of msg.attachments) {
+            contentItems.push(buildResponsesAttachmentPart(attachment));
+          }
+        }
+
+        // Add injected file blocks based on injection mode. `injectedFiles`
+        // goes before the text item, `injectedFilesAfter` after it.
+        const pushInjectedFiles = (files?: InjectedFile[]) => {
+          if (!files?.length || !msg.content.injectionMode) return;
+          const mode = effectiveInjectionMode(msg.content.injectionMode, this.ownFamily);
+          if (mode === 'as-file') {
+            for (const file of files) {
+              contentItems.push({
+                type: 'input_file',
+                file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
+                filename: file.path,
+              } as OpenAI.Responses.ResponseInputContent);
+            }
+          } else if (mode === 'separate-block') {
+            for (const file of files) {
+              contentItems.push({
+                type: 'input_text',
+                text: buildSeparateBlockText(file),
+              });
+            }
+          }
+        };
+        pushInjectedFiles(msg.content.injectedFiles);
+
+        // Add text content (only if non-empty — an inject-only minion
+        // message has files but no text)
+        if (msg.content.content.trim()) {
+          contentItems.push({
+            type: 'input_text',
+            text: msg.content.content,
+          });
+        }
+
+        pushInjectedFiles(msg.content.injectedFilesAfter);
+
+        // A message with nothing at all still goes out as one empty text
+        // item rather than an empty content array.
+        if (contentItems.length === 0) {
+          contentItems.push({ type: 'input_text', text: msg.content.content });
+        }
+
+        input.push({
+          role: 'user',
+          content: contentItems,
+        });
+      } else if (msg.role === 'assistant') {
+        if (
+          msg.content.modelFamily === this.ownFamily &&
+          msg.content.fullContent &&
+          Array.isArray(msg.content.fullContent)
+        ) {
+          // Include ALL stored items (message, function_call, reasoning, etc.)
+          // Don't filter - API needs full context including encrypted reasoning.
+          // Items are copied before reshaping: they are the stored history.
+          const storedItems = msg.content.fullContent as OpenAI.Responses.ResponseInputItem[];
+          // Placeholders lead the turn, where the vendor's own reasoning item sits
+          if (
+            mandatesReplay &&
+            !storedItems.some(item => item.type === 'reasoning') &&
+            storedItems.some(item => item.type === 'function_call')
+          ) {
+            input.push(REPLAY_PLACEHOLDER);
+          }
+          for (const item of storedItems) {
+            if ('parsed_arguments' in item) {
+              const { parsed_arguments: _parsed, ...rest } = item;
+              input.push(rest as OpenAI.Responses.ResponseInputItem);
+            } else if (item.type === 'reasoning' && !item.summary) {
+              // OpenAI 400s on a reasoning item without `summary`. Every probed
+              // vendor emits one; this covers the rest.
+              input.push({ ...item, summary: [] });
+            } else {
+              input.push(item);
+            }
+          }
+        } else if (msg.content.toolCalls?.length) {
+          // Cross-model reconstruction: text message + function_call items
+          if (mandatesReplay) input.push(REPLAY_PLACEHOLDER);
+          if (msg.content.content.trim()) {
+            input.push({
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: msg.content.content }],
+            } as OpenAI.Responses.ResponseInputItem);
+          }
+          for (const tc of msg.content.toolCalls) {
+            input.push({
+              type: 'function_call',
+              call_id: tc.id,
+              name: tc.name,
+              arguments: JSON.stringify(tc.input),
+            } as OpenAI.Responses.ResponseInputItem);
+          }
+        } else {
+          input.push({
+            role: 'assistant',
+            content: msg.content.content,
+          });
+        }
+      }
+      messageRanges.push({ start, end: input.length, isRealUser });
+    });
+
+    // Optional explicit 4-slot prompt-cache breakpoints (gpt-5.6+), mirroring
+    // AnthropicClient's layout:
+    //   1. system prompt
+    //   2. checkpoint anchor (one before tidy boundary; restricts 3 & 4 after it)
+    //   3. previous real user message (skips function_call_output tool results)
+    //   4. tail (before the nudge-mutated latest user message when nudgeThinking is on)
+    let placedBreakpoints = 0;
+    if (options.useGptPromptCacheBreakpoints && this.supportsPromptCacheOptions()) {
+      const convStartIdx = hasSystemPrompt ? 1 : 0;
+
+      // Slot 1: system prompt
+      if (hasSystemPrompt && placeResponsesCacheBreakpointOnItem(input, 0)) {
+        placedBreakpoints++;
+      }
+
+      // Slot 2: checkpoint anchor
+      let anchorEndMsgIdx = 0;
+      let anchorEndInputIdx = convStartIdx;
+      if (options.checkpointMessageId) {
+        const boundaryIdx = tidiedMessages.findIndex(m => m.id === options.checkpointMessageId);
+        const anchorIdx = boundaryIdx - 1;
+        if (anchorIdx >= 0 && anchorIdx < messageRanges.length) {
+          const anchorEnd = messageRanges[anchorIdx].end;
+          if (placeResponsesBreakpointBackwards(input, anchorEnd - 1, convStartIdx) >= 0) {
+            placedBreakpoints++;
+            anchorEndMsgIdx = anchorIdx + 1;
+            anchorEndInputIdx = anchorEnd;
+          }
+        }
+      }
+
+      // Slot 3: previous real user message at or after anchor
+      let latestRealUserIdx = -1;
+      for (let i = messageRanges.length - 1; i >= anchorEndMsgIdx; i--) {
+        if (messageRanges[i].isRealUser) {
+          latestRealUserIdx = i;
+          break;
+        }
+      }
+      if (latestRealUserIdx > anchorEndMsgIdx) {
+        for (let i = latestRealUserIdx - 1; i >= anchorEndMsgIdx; i--) {
+          if (messageRanges[i].isRealUser) {
+            const range = messageRanges[i];
+            if (placeResponsesBreakpointBackwards(input, range.end - 1, range.start) >= 0) {
+              placedBreakpoints++;
+            }
+            break;
+          }
+        }
+      }
+
+      // Slot 4: tail (shift off the nudge-mutated latest user message when active)
+      if (options.nudgeThinking) {
+        let lastUserMsgIdx = -1;
+        for (let i = tidiedMessages.length - 1; i >= anchorEndMsgIdx; i--) {
+          if (tidiedMessages[i].role === 'user') {
+            lastUserMsgIdx = i;
+            break;
+          }
+        }
+        if (lastUserMsgIdx >= 0) {
+          const beforeNudged = messageRanges[lastUserMsgIdx].start - 1;
+          if (placeResponsesBreakpointBackwards(input, beforeNudged, anchorEndInputIdx) >= 0) {
+            placedBreakpoints++;
+          }
+        }
+      } else {
+        if (placeResponsesBreakpointBackwards(input, input.length - 1, anchorEndInputIdx) >= 0) {
+          placedBreakpoints++;
+        }
+      }
+    }
+
+    // Add pre-fill response if provided
+    if (options.preFillResponse) {
+      input.push({
+        role: 'assistant',
+        content: [
+          {
+            type: 'input_text',
+            text: options.preFillResponse,
+          },
+        ],
+      });
+    }
+
+    const tools: OpenAI.Responses.Tool[] = options.webSearchEnabled
+      ? [this.buildWebSearchTool(model)]
+      : [];
+
+    // Add client-side tool definitions
+    const clientToolDefs = this.getClientSideTools(
+      options.enabledTools || [],
+      options.toolOptions || {}
+    );
+    tools.push(...clientToolDefs);
+
+    // Prepare API request parameters
+    const requestParams: OpenAI.Responses.ResponseCreateParams = {
+      model: modelId,
+      input: input,
+      max_output_tokens: options.maxTokens,
+      store: false, // Keep chat history in the app
+      ...(options.cacheRoutingKey && { prompt_cache_key: options.cacheRoutingKey }),
+      ...(options.flexTierEnabled && { service_tier: 'flex' as const }),
+    };
+
+    if (this.supportsPromptCacheOptions()) {
+      const promptCacheOptions: OpenAI.Responses.ResponseCreateParams.PromptCacheOptions = {};
+      if (placedBreakpoints > 0) {
+        promptCacheOptions.mode = 'explicit';
+      }
+      if (options.gptCacheTtl) {
+        promptCacheOptions.ttl = options.gptCacheTtl;
+      }
+      if (apiDefinition.advancedSettings?.enableCacheDiagnostics) {
+        const prevResponseId = findPreviousProviderResponseId(messages, this.ownFamily);
+        if (prevResponseId) {
+          promptCacheOptions.comparison_response_id = prevResponseId;
+        }
+      }
+      if (Object.keys(promptCacheOptions).length > 0) {
+        requestParams.prompt_cache_options = promptCacheOptions;
+      }
+    }
+
+    this.applyReasoning(
+      requestParams,
+      options,
+      model,
+      apiDefinition,
+      knowledge.reasoningHistoryParam
+    );
+
+    // Sent whatever the toggle says: an always-reasoning model reasons anyway,
+    // and the blob is what the next turn replays. Every probed vendor accepts
+    // it, OpenAI's non-reasoning models included.
+    const include: OpenAI.Responses.ResponseIncludable[] = [];
+    if (model?.reasoningMode !== 'none') {
+      include.push('reasoning.encrypted_content');
+    }
+    if (options.webSearchEnabled && this.supportsSearchSources(apiDefinition)) {
+      include.push('web_search_call.action.sources');
+    }
+    if (include.length > 0) {
+      requestParams.include = include;
+    }
+
+    // Verbosity is GPT-5-era only — older models reject the param, so it
+    // rides on the per-model flag rather than the project setting alone.
+    if (options.verbosity && model?.supportsVerbosity) {
+      requestParams.text = { verbosity: options.verbosity };
+    }
+
+    // Add tools if present
+    if (tools.length > 0) {
+      requestParams.tools = tools;
+    }
+
+    this.finalizeRequestParams(requestParams, options, model);
+
+    const streaming = !options.disableStream || !this.supportsNonStreaming();
+    return {
+      call:
+        streaming && !this.useStreamAccumulator(apiDefinition)
+          ? 'client.responses.stream'
+          : 'client.responses.create',
+      params: { ...requestParams, stream: streaming },
+      headers: this.requestHeaders(options),
+    };
+  }
+
   async *sendMessageStream(
     messages: Message<OpenAI.Responses.ResponseInputItem[]>[],
     modelId: string,
     apiDefinition: APIDefinition,
-    options: {
-      temperature?: number;
-      maxTokens: number;
-      enableReasoning: boolean;
-      reasoningBudgetTokens: number;
-      thinkingKeepTurns?: number;
-      pruneThinkingKeepTurns?: number;
-      reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
-      verbosity?: 'low' | 'medium' | 'high';
-      systemPrompt?: string;
-      preFillResponse?: string;
-      webSearchEnabled?: boolean;
-      enabledTools?: string[];
-      toolOptions?: Record<string, ToolOptions>;
-      disableStream?: boolean;
-      signal: AbortSignal;
-      checkpointMessageId?: string;
-      tidyToolNames?: Set<string>;
-      cacheRoutingKey?: string;
-      flexTierEnabled?: boolean;
-    }
+    options: ResponsesSendOptions
   ): AsyncGenerator<StreamChunk, StreamResult<OpenAI.Responses.ResponseInputItem[]>, unknown> {
     let requestParams: OpenAI.Responses.ResponseCreateParams = {};
     try {
       const client = await this.createClient(apiDefinition);
 
-      // Model metadata drives reasoning, verbosity and the web-search tool shape
-      const model = await this.deps.storage.getModel(apiDefinition.id, modelId);
-      // Fresh lookup, not the cached model: the cache is a discovery-time
-      // snapshot and predates these fields.
-      const knowledge = getModelMetadataFor(apiDefinition, modelId);
-      const mandatesReplay = knowledge.mandatesReasoningReplay === true;
-
-      // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
-      const tidiedMessages = tidyMessages(
-        messages,
-        options.checkpointMessageId,
-        options.tidyToolNames,
-        apiDefinition.advancedSettings?.pruneThinking ?? false,
-        apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-        options.pruneThinkingKeepTurns,
-        this.ownFamily,
-        mandatesReplay
-      );
-
-      // Build input array using ResponseInputItem format
-      const input: OpenAI.Responses.ResponseInputItem[] = [];
-
-      // Add system prompt if provided
-      if (options.systemPrompt) {
-        input.push({
-          role: 'system',
-          content: [
-            {
-              type: 'input_text',
-              text: options.systemPrompt,
-            },
-          ],
-        });
-      }
-
-      // Add conversation messages
-      tidiedMessages.forEach(msg => {
-        if (msg.role === 'user') {
-          // Legacy stored messages: fullContent has function_call_output items
-          if (
-            msg.content.modelFamily === this.ownFamily &&
-            msg.content.fullContent &&
-            Array.isArray(msg.content.fullContent)
-          ) {
-            const fullContentArr = msg.content.fullContent;
-            const hasFunctionCallOutput = fullContentArr.some(
-              item => item.type === 'function_call_output'
-            );
-            if (hasFunctionCallOutput) {
-              for (const item of fullContentArr) {
-                if (item.type === 'function_call_output') {
-                  input.push(item);
-                }
-              }
-              return;
-            }
-          }
-
-          // New messages and cross-model: use toolResults
-          if (msg.content.toolResults?.length) {
-            for (const tr of msg.content.toolResults) {
-              input.push({
-                type: 'function_call_output',
-                call_id: tr.tool_use_id,
-                output: tr.content,
-              } as OpenAI.Responses.ResponseInputItem);
-            }
-            return;
-          }
-
-          const contentItems: OpenAI.Responses.ResponseInputContent[] = [];
-
-          // Add images first if attachments present
-          if (msg.attachments && msg.attachments.length > 0) {
-            for (const attachment of msg.attachments) {
-              contentItems.push({
-                type: 'input_image',
-                image_url: `data:${attachment.mimeType};base64,${attachment.data}`,
-              } as OpenAI.Responses.ResponseInputImage);
-            }
-          }
-
-          // Add injected file blocks based on injection mode. `injectedFiles`
-          // goes before the text item, `injectedFilesAfter` after it.
-          const pushInjectedFiles = (files?: InjectedFile[]) => {
-            if (!files?.length || !msg.content.injectionMode) return;
-            const mode = effectiveInjectionMode(msg.content.injectionMode, this.ownFamily);
-            if (mode === 'as-file') {
-              for (const file of files) {
-                contentItems.push({
-                  type: 'input_file',
-                  file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
-                  filename: file.path,
-                } as OpenAI.Responses.ResponseInputContent);
-              }
-            } else if (mode === 'separate-block') {
-              for (const file of files) {
-                contentItems.push({
-                  type: 'input_text',
-                  text: buildSeparateBlockText(file),
-                });
-              }
-            }
-          };
-          pushInjectedFiles(msg.content.injectedFiles);
-
-          // Add text content (only if non-empty — an inject-only minion
-          // message has files but no text)
-          if (msg.content.content.trim()) {
-            contentItems.push({
-              type: 'input_text',
-              text: msg.content.content,
-            });
-          }
-
-          pushInjectedFiles(msg.content.injectedFilesAfter);
-
-          // A message with nothing at all still goes out as one empty text
-          // item rather than an empty content array.
-          if (contentItems.length === 0) {
-            contentItems.push({ type: 'input_text', text: msg.content.content });
-          }
-
-          input.push({
-            role: 'user',
-            content: contentItems,
-          });
-        } else if (msg.role === 'assistant') {
-          if (
-            msg.content.modelFamily === this.ownFamily &&
-            msg.content.fullContent &&
-            Array.isArray(msg.content.fullContent)
-          ) {
-            // Include ALL stored items (message, function_call, reasoning, etc.)
-            // Don't filter - API needs full context including encrypted reasoning.
-            // Items are copied before reshaping: they are the stored history.
-            const storedItems = msg.content.fullContent as OpenAI.Responses.ResponseInputItem[];
-            // Placeholders lead the turn, where the vendor's own reasoning item sits
-            if (
-              mandatesReplay &&
-              !storedItems.some(item => item.type === 'reasoning') &&
-              storedItems.some(item => item.type === 'function_call')
-            ) {
-              input.push(REPLAY_PLACEHOLDER);
-            }
-            for (const item of storedItems) {
-              if ('parsed_arguments' in item) {
-                const { parsed_arguments: _parsed, ...rest } = item;
-                input.push(rest as OpenAI.Responses.ResponseInputItem);
-              } else if (item.type === 'reasoning' && !item.summary) {
-                // OpenAI 400s on a reasoning item without `summary`. Every probed
-                // vendor emits one; this covers the rest.
-                input.push({ ...item, summary: [] });
-              } else {
-                input.push(item);
-              }
-            }
-          } else if (msg.content.toolCalls?.length) {
-            // Cross-model reconstruction: text message + function_call items
-            if (mandatesReplay) input.push(REPLAY_PLACEHOLDER);
-            if (msg.content.content.trim()) {
-              input.push({
-                type: 'message',
-                role: 'assistant',
-                content: [{ type: 'output_text', text: msg.content.content }],
-              } as OpenAI.Responses.ResponseInputItem);
-            }
-            for (const tc of msg.content.toolCalls) {
-              input.push({
-                type: 'function_call',
-                call_id: tc.id,
-                name: tc.name,
-                arguments: JSON.stringify(tc.input),
-              } as OpenAI.Responses.ResponseInputItem);
-            }
-          } else {
-            input.push({
-              role: 'assistant',
-              content: msg.content.content,
-            });
-          }
-        }
-      });
-
-      // Add pre-fill response if provided
-      if (options.preFillResponse) {
-        input.push({
-          role: 'assistant',
-          content: [
-            {
-              type: 'input_text',
-              text: options.preFillResponse,
-            },
-          ],
-        });
-      }
-
-      const tools: OpenAI.Responses.Tool[] = options.webSearchEnabled
-        ? [this.buildWebSearchTool(model)]
-        : [];
-
-      // Add client-side tool definitions
-      const clientToolDefs = this.getClientSideTools(
-        options.enabledTools || [],
-        options.toolOptions || {}
-      );
-      tools.push(...clientToolDefs);
-
-      // Prepare API request parameters
-      requestParams = {
-        model: modelId,
-        input: input,
-        max_output_tokens: options.maxTokens,
-        store: false, // Keep chat history in the app
-        ...(options.cacheRoutingKey && { prompt_cache_key: options.cacheRoutingKey }),
-        ...(options.flexTierEnabled && { service_tier: 'flex' as const }),
-      };
-
-      this.applyReasoning(
-        requestParams,
-        options,
-        model,
-        apiDefinition,
-        knowledge.reasoningHistoryParam
-      );
-
-      // Sent whatever the toggle says: an always-reasoning model reasons anyway,
-      // and the blob is what the next turn replays. Every probed vendor accepts
-      // it, OpenAI's non-reasoning models included.
-      if (model?.reasoningMode !== 'none') {
-        requestParams.include = ['reasoning.encrypted_content'];
-      }
-
-      // Verbosity is GPT-5-era only — older models reject the param, so it
-      // rides on the per-model flag rather than the project setting alone.
-      if (options.verbosity && model?.supportsVerbosity) {
-        requestParams.text = { verbosity: options.verbosity };
-      }
-
-      // Add tools if present
-      if (tools.length > 0) {
-        requestParams.tools = tools;
-      }
-
-      this.finalizeRequestParams(requestParams, options, model);
+      const built = await this.buildRequest(messages, modelId, apiDefinition, options);
+      requestParams = built.params;
+      const comparedToId = built.params.prompt_cache_options?.comparison_response_id ?? undefined;
 
       // One options object for every request path so headers can't drift
       // between them.
-      const extraHeaders = this.requestHeaders(options);
       const requestOptions = {
         signal: options.signal,
-        ...(extraHeaders && { headers: extraHeaders }),
+        ...(built.headers && { headers: built.headers }),
       };
 
       probePrefixDivergence(apiDefinition.apiType, options.cacheRoutingKey, requestParams);
@@ -633,7 +948,7 @@ export class ResponsesClient implements APIClient {
             }
           }
 
-          return buildStreamResultFromAccumulator(accumulator);
+          return buildStreamResultFromAccumulator(accumulator, comparedToId);
         }
 
         // === finalResponse path (default) ===
@@ -664,7 +979,7 @@ export class ResponsesClient implements APIClient {
         if (!terminal) throw new Error(STREAM_CUT_MESSAGE);
 
         const snapshot = await stream.finalResponse();
-        if (terminal.status === 'completed') return this.processResponse(snapshot);
+        if (terminal.status === 'completed') return this.processResponse(snapshot, comparedToId);
 
         // The SDK adopts the terminal response only on `response.completed`;
         // after `response.incomplete` / `response.failed` its snapshot is
@@ -676,7 +991,7 @@ export class ResponsesClient implements APIClient {
         } else {
           response.output = snapshot.output;
         }
-        return this.processResponse(response);
+        return this.processResponse(response, comparedToId);
       } else {
         // NON-STREAMING PATH - convert output to chunks
         const response = await client.responses.create(
@@ -699,7 +1014,7 @@ export class ResponsesClient implements APIClient {
         }
 
         // Process and return response
-        return this.processResponse(response);
+        return this.processResponse(response, comparedToId);
       }
     } catch (error: unknown) {
       // Handle errors - extract message, status, and stack
@@ -710,7 +1025,12 @@ export class ResponsesClient implements APIClient {
       if (error && typeof error === 'object') {
         if ('status' in error) {
           errorStatus = Number(error.status);
-          if (errorStatus === 401) {
+          const missingScope =
+            'message' in error && /insufficient permissions/i.test(String(error.message));
+          if (errorStatus === 401 && missingScope) {
+            // A valid key without this endpoint's scope. The provider's message
+            // names the scope, so it goes out as-is through `API Error:` below.
+          } else if (errorStatus === 401) {
             errorMessage = 'Invalid API key. Please check your API key in settings.';
           } else if (errorStatus === 429) {
             errorMessage = 'Rate limit exceeded. Please try again later.';
@@ -748,7 +1068,8 @@ export class ResponsesClient implements APIClient {
    * Process a Response object and extract content and token usage
    */
   private processResponse(
-    response: OpenAI.Responses.Response
+    response: OpenAI.Responses.Response,
+    comparedToId?: string
   ): StreamResult<OpenAI.Responses.ResponseInputItem[]> {
     // Extract text content from output
     let textContent = response.output_text;
@@ -820,7 +1141,16 @@ export class ResponsesClient implements APIClient {
     const inputTokens = usage?.input_tokens || 0;
     const outputTokens = usage?.output_tokens || 0;
     const cachedTokens = usage?.input_tokens_details?.cached_tokens || 0;
+    // Not in the SDK's usage type yet. `input_tokens` counts these too.
+    const cacheWriteTokens =
+      (usage?.input_tokens_details as { cache_write_tokens?: number } | undefined)
+        ?.cache_write_tokens || 0;
     const reasoningTokens = usage?.output_tokens_details?.reasoning_tokens || 0;
+
+    const cacheDiagnostics = mapOpenAICacheDiagnostics(
+      response.prompt_cache_diagnostics,
+      comparedToId
+    );
 
     return {
       textContent,
@@ -829,9 +1159,12 @@ export class ResponsesClient implements APIClient {
       fullContent,
       stopReason: responsesStopReason(response, hasFunctionCall),
       servedModel: response.model,
-      inputTokens: inputTokens - cachedTokens,
+      providerResponseId: response.id || undefined,
+      cacheDiagnostics,
+      inputTokens: Math.max(0, inputTokens - cachedTokens - cacheWriteTokens),
       outputTokens: outputTokens - reasoningTokens,
       cacheReadTokens: cachedTokens,
+      cacheCreationTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
       reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
       webSearchCount: webSearchCount > 0 ? webSearchCount : undefined,
     };
@@ -843,7 +1176,7 @@ export class ResponsesClient implements APIClient {
       temperature?: number;
       enableReasoning?: boolean;
       reasoningEffort?: ReasoningEffort;
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
+      reasoningSummary?: ReasoningSummary;
       thinkingKeepTurns?: number;
     },
     model?: Model,
@@ -851,7 +1184,7 @@ export class ResponsesClient implements APIClient {
     historyParam?: ReasoningHistoryParam
   ) {
     const effort = options.reasoningEffort;
-    const summary = options.reasoningSummary;
+    const summary = mapOpenAIReasoningSummary(options.reasoningSummary);
 
     if (options.temperature) requestParams.temperature = options.temperature;
 

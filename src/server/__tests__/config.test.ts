@@ -14,6 +14,9 @@ describe('loadServerConfig', () => {
     delete process.env.VFS_FOLLOW_SYMLINKS;
     delete process.env.VFS_EXTRA_ROOTS;
     delete process.env.CLAUDE_AGENT_SESSION_DIR;
+    delete process.env.AGY_SESSION_DIR;
+    delete process.env.AGY_IDLE_TIMEOUT_MS;
+    delete process.env.AGY_MAX_PROCESSES;
   });
 
   afterEach(() => {
@@ -34,6 +37,9 @@ describe('loadServerConfig', () => {
         projectAllowedRoots: new Map(),
       },
       claudeAgentSessionDir: './data/claude-agent-sessions',
+      agySessionDir: './data/agy-sessions',
+      agyIdleTimeoutMs: 3_600_000,
+      agyMaxProcesses: 8,
     });
   });
 
@@ -60,6 +66,32 @@ describe('loadServerConfig', () => {
     const config = loadServerConfig();
     expect(config.claudeAgentSessionDir).toBe('/var/lib/gremlinofa/claude-agent');
   });
+
+  it('reads the agy session dir, idle timeout, and max processes', () => {
+    process.env.STORAGE_PATH = '/srv/data/gremlin.db';
+    expect(loadServerConfig().agySessionDir).toBe('/srv/data/agy-sessions');
+
+    process.env.AGY_SESSION_DIR = '/var/lib/agy';
+    process.env.AGY_IDLE_TIMEOUT_MS = '600000';
+    process.env.AGY_MAX_PROCESSES = '4';
+    const config = loadServerConfig();
+    expect(config.agySessionDir).toBe('/var/lib/agy');
+    expect(config.agyIdleTimeoutMs).toBe(600_000);
+    expect(config.agyMaxProcesses).toBe(4);
+  });
+
+  it('should throw on an invalid AGY_IDLE_TIMEOUT_MS', () => {
+    process.env.AGY_IDLE_TIMEOUT_MS = 'soon';
+    expect(() => loadServerConfig()).toThrow('Invalid AGY_IDLE_TIMEOUT_MS');
+  });
+
+  it.each(['0', '-2', '1.5', 'abc', '8px', ''])(
+    'should throw on an invalid AGY_MAX_PROCESSES (%s)',
+    bad => {
+      process.env.AGY_MAX_PROCESSES = bad;
+      expect(() => loadServerConfig()).toThrow('Invalid AGY_MAX_PROCESSES');
+    }
+  );
 
   it('should throw on invalid PORT', () => {
     process.env.PORT = 'abc';

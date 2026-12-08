@@ -46,7 +46,6 @@ export default defineConfig(({ command }) => {
         '@shared': path.resolve(__dirname, 'src/shared'),
         '@frontend': path.resolve(__dirname, 'src/frontend'),
         '@worker': path.resolve(__dirname, 'src/worker'),
-        '@server': path.resolve(__dirname, 'src/server'),
       },
     },
     build: {

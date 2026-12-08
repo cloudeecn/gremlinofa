@@ -9,10 +9,23 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
-import type { APIDefinition, Chat, ChatAgentConfig, Model, Project } from '../../protocol/types';
+import type {
+  APIDefinition,
+  APIType,
+  Chat,
+  ChatAgentConfig,
+  Message,
+  Model,
+  Project,
+} from '../../protocol/types';
 import type { VfsAdapter } from '../../services/vfs/vfsAdapter';
 import type { BackendDeps } from '../backendDeps';
-import { buildAgenticLoopOptionsForContext, type ChatLoopContext } from '../buildLoopOptions';
+import {
+  buildAgenticLoopOptionsForContext,
+  loadChatLoopContext,
+  type ChatLoopContext,
+} from '../buildLoopOptions';
+import type { UnifiedStorage } from '../../services/storage/unifiedStorage';
 
 const VFS_FILES: Record<string, string> = {
   '/minions/_global.md': 'GLOBAL',
@@ -105,6 +118,26 @@ describe('no chat agent config', () => {
     // is never entered, so not even the adapter gets constructed.
     const { readFile } = await build();
     expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it('threads useGptPromptCacheBreakpoints and gptCacheTtl from the project', async () => {
+    const { deps } = makeDeps();
+    const ctx = makeCtx();
+    const options = await buildAgenticLoopOptionsForContext(
+      deps,
+      {
+        ...ctx,
+        project: {
+          ...project,
+          useGptPromptCacheBreakpoints: true,
+          gptCacheTtl: '12h',
+        },
+      },
+      new AbortController().signal,
+      'loop_gpt_cache'
+    );
+    expect(options.useGptPromptCacheBreakpoints).toBe(true);
+    expect(options.gptCacheTtl).toBe('12h');
   });
 });
 
@@ -209,5 +242,120 @@ describe('tools', () => {
     // The ids stay on the record, so re-enabling the tool restores them.
     expect(options.checkpointMessageIds).toBeUndefined();
     expect(ctx.chat.checkpointMessageIds).toEqual(['msg_1']);
+  });
+});
+
+describe('agy', () => {
+  const agyDef = { id: 'api_1', apiType: 'agy' } as unknown as APIDefinition;
+  const userMessage: Message<unknown> = {
+    id: 'u1',
+    role: 'user',
+    content: { type: 'text', content: 'hi' },
+    timestamp: new Date(0),
+  };
+  const assistantMessage = (modelFamily?: APIType): Message<unknown> => ({
+    id: `a_${modelFamily ?? 'none'}`,
+    role: 'assistant',
+    content: { type: 'text', content: 'reply', modelFamily },
+    timestamp: new Date(1),
+  });
+
+  it('advertises the chat tools with their prompts, and threads the session and fork ids', async () => {
+    const { deps, getSystemPrompts } = makeDeps();
+    const ctx = makeCtx();
+    ctx.apiDef = agyDef;
+    ctx.chat.agySessionId = 'agy-sess';
+    ctx.chat.agyForkFromSessionId = 'agy-parent';
+    const options = await buildAgenticLoopOptionsForContext(
+      deps,
+      ctx,
+      new AbortController().signal,
+      'loop_1'
+    );
+    expect(options.enabledTools).toEqual(['memory', 'filesystem']);
+    expect(getSystemPrompts).toHaveBeenCalledWith(
+      'agy',
+      ['memory', 'filesystem'],
+      expect.anything(),
+      {}
+    );
+    expect(options.agySessionId).toBe('agy-sess');
+    expect(options.agyForkFromSessionId).toBe('agy-parent');
+  });
+
+  const storageFor = (chat: Partial<Chat>, def: APIDefinition, messages: Message<unknown>[] = []) =>
+    ({
+      getChat: async () => ({ ...makeCtx().chat, ...chat }),
+      getProject: async () => project,
+      getAPIDefinition: async () => def,
+      getModel: async () => model,
+      getMessages: async () => messages,
+    }) as unknown as UnifiedStorage;
+
+  it('refuses to run agy on a chat forked mid-history from an agy conversation', async () => {
+    await expect(
+      loadChatLoopContext(storageFor({ agyUnavailable: true }, agyDef), 'c1')
+    ).rejects.toMatchObject({ code: 'INVALID_PARAMS', message: expect.stringMatching(/agy/) });
+  });
+
+  it('lets a mid-history fork run on any other provider, and agy run its own chats', async () => {
+    await expect(
+      loadChatLoopContext(storageFor({ agyUnavailable: true }, apiDef), 'c1')
+    ).resolves.toMatchObject({ apiDef });
+    await expect(
+      loadChatLoopContext(
+        storageFor({ agySessionId: 'agy-sess' }, agyDef, [userMessage, assistantMessage('agy')]),
+        'c1'
+      )
+    ).resolves.toMatchObject({ apiDef: agyDef });
+  });
+
+  it('allows a brand-new agy chat even when its first user message is already stored', async () => {
+    await expect(loadChatLoopContext(storageFor({}, agyDef, []), 'c1')).resolves.toMatchObject({
+      apiDef: agyDef,
+    });
+    await expect(
+      loadChatLoopContext(storageFor({}, agyDef, [userMessage]), 'c1')
+    ).resolves.toMatchObject({ apiDef: agyDef });
+  });
+
+  it('allows a lazy-forked agy chat carrying agyForkFromSessionId', async () => {
+    await expect(
+      loadChatLoopContext(
+        storageFor({ agyForkFromSessionId: 'agy-parent' }, agyDef, [
+          userMessage,
+          assistantMessage('agy'),
+        ]),
+        'c1'
+      )
+    ).resolves.toMatchObject({ apiDef: agyDef });
+  });
+
+  it('refuses starting agy on a chat with prior non-agy assistant messages', async () => {
+    await expect(
+      loadChatLoopContext(
+        storageFor({}, agyDef, [userMessage, assistantMessage('anthropic')]),
+        'c1'
+      )
+    ).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      message: expect.stringMatching(/another provider/),
+    });
+  });
+
+  it('refuses switching back to agy after another provider replied on an agy chat', async () => {
+    const mixed = [userMessage, assistantMessage('agy'), userMessage, assistantMessage('chatgpt')];
+    await expect(
+      loadChatLoopContext(storageFor({ agySessionId: 'agy-sess' }, agyDef, mixed), 'c1')
+    ).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      message: expect.stringMatching(/switching back to agy/),
+    });
+    await expect(
+      loadChatLoopContext(storageFor({ agyForkFromSessionId: 'agy-parent' }, agyDef, mixed), 'c1')
+    ).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+      message: expect.stringMatching(/switching back to agy/),
+    });
   });
 });

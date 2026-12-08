@@ -173,29 +173,42 @@ export function queryRecords(
   tableName: string,
   filters?: QueryFilters
 ): RecordResponse[] {
-  // Build query dynamically based on filters
-  let sql = 'SELECT encryptedData, unencryptedData FROM records WHERE userId = ? AND tableName = ?';
-  const params: (string | null)[] = [userId, tableName];
+  const paged = filters?.limit !== undefined;
+  let sql = `SELECT ${paged ? 'id, timestamp, ' : ''}encryptedData, unencryptedData FROM records WHERE userId = ? AND tableName = ?`;
+  const params: (string | number | null)[] = [userId, tableName];
 
   if (filters?.parentId) {
     sql += ' AND parentId = ?';
     params.push(filters.parentId);
   }
 
-  // Order by
-  const orderCol = filters?.orderBy === 'createdAt' ? 'timestamp' : 'timestamp';
-  const orderDir = filters?.orderDirection === 'asc' ? 'ASC' : 'DESC';
-  sql += ` ORDER BY ${orderCol} ${orderDir}`;
+  if (paged) {
+    if (filters.before) {
+      sql += ' AND (timestamp, id) < (?, ?)';
+      params.push(filters.before.timestamp, filters.before.id);
+    }
+    // idx_user_table_parent_ts yields timestamp order; SQLite only sorts runs
+    // of equal timestamps for the id tiebreak and stops at LIMIT.
+    sql += ' ORDER BY timestamp DESC, id DESC LIMIT ?';
+    params.push(filters.limit!);
+  } else {
+    const orderDir = filters?.orderDirection === 'asc' ? 'ASC' : 'DESC';
+    sql += ` ORDER BY timestamp ${orderDir}`;
+  }
 
   const rows = db.prepare(sql).all(...params) as Pick<
     StoredRecord,
-    'encryptedData' | 'unencryptedData'
+    'id' | 'timestamp' | 'encryptedData' | 'unencryptedData'
   >[];
 
   return rows.map(row => {
     const result: RecordResponse = { encryptedData: row.encryptedData };
     if (row.unencryptedData) {
       result.unencryptedData = row.unencryptedData;
+    }
+    if (paged) {
+      result.id = row.id;
+      if (row.timestamp) result.timestamp = row.timestamp;
     }
     return result;
   });

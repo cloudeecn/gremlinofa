@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import type { APIDefinition } from '../../../../shared/protocol/types';
 import {
@@ -6,6 +7,7 @@ import {
   buildAdvancedSettings,
   effectiveReasoningDialect,
   formToApiDefinition,
+  typeSpecificAdvancedFields,
   type ApiDefinitionFormState,
 } from '../apiDefinitionFormState';
 
@@ -51,7 +53,9 @@ describe('buildAdvancedSettings', () => {
     nudgeThinking: true,
     mandateCoT: true,
     treatEmptyOutputAsError: true,
+    useServerSideFallbacks: true,
     treatFallbackAsError: true,
+    enableCacheDiagnostics: true,
     useStreamAccumulator: true,
     flexTierSupported: true,
   };
@@ -80,11 +84,47 @@ describe('buildAdvancedSettings', () => {
     );
   });
 
-  it('keeps the stream accumulator for the Responses API but not the OpenRouter dialect', () => {
+  it('drops the flags agy hides, including pruning, genuine-anthropic and flex tier', () => {
+    expect(typeSpecificAdvancedFields('agy')).toEqual({
+      reasoningDialects: [],
+      pruneThinking: false,
+      pruneEmptyText: false,
+      enforceGenuineAnthropic: false,
+      useServerSideFallbacks: false,
+      treatFallbackAsError: false,
+      enableCacheDiagnostics: false,
+      useStreamAccumulator: false,
+      flexTierSupported: false,
+    });
+    expect(buildAdvancedSettings({ ...everyFlagOn, apiType: 'agy' })).toEqual({
+      isSubscription: true,
+      nudgeThinking: true,
+      mandateCoT: true,
+      treatEmptyOutputAsError: true,
+    });
+  });
+
+  it('clears stale hidden flags when an existing agy definition is saved again', () => {
+    const form = apiDefinitionToForm(
+      makeDefinition({
+        apiType: 'agy',
+        advancedSettings: {
+          pruneThinking: true,
+          pruneEmptyText: true,
+          enforceGenuineAnthropic: true,
+          flexTierSupported: true,
+        },
+      })
+    );
+    expect(buildAdvancedSettings(form)).toBeUndefined();
+  });
+
+  it('keeps stream accumulator and cache diagnostics for the Responses API, not OpenRouter dialect', () => {
     expect(buildAdvancedSettings({ ...everyFlagOn, apiType: 'responses_api' })).toEqual({
       ...sharedFlags,
       enforceGenuineAnthropic: true,
       reasoningDialectOverride: true,
+      enableCacheDiagnostics: true,
       useStreamAccumulator: true,
       flexTierSupported: true,
     });
@@ -97,7 +137,18 @@ describe('buildAdvancedSettings', () => {
     ).toEqual({ reasoningDialect: 'thinking-object' });
   });
 
-  it('keeps treat-fallback-as-error only for claude-agent', () => {
+  it('keeps server-side fallbacks, treat-fallback-as-error, and cache diagnostics for anthropic', () => {
+    expect(buildAdvancedSettings({ ...everyFlagOn, apiType: 'anthropic' })).toEqual({
+      ...sharedFlags,
+      enforceGenuineAnthropic: true,
+      useServerSideFallbacks: true,
+      treatFallbackAsError: true,
+      enableCacheDiagnostics: true,
+      flexTierSupported: true,
+    });
+  });
+
+  it('keeps treat-fallback-as-error for claude-agent without server-side fallbacks or diagnostics', () => {
     expect(buildAdvancedSettings({ ...everyFlagOn, apiType: 'claude-agent' })).toEqual({
       ...sharedFlags,
       enforceGenuineAnthropic: true,
@@ -270,6 +321,14 @@ describe('formToApiDefinition', () => {
       binaryPath: '/usr/local/bin/claude',
       extraArgs: '--verbose',
     });
+    expect(saveAs('agy')).toMatchObject({
+      baseUrl: '',
+      modelsEndpoint: undefined,
+      proxyUrl: undefined,
+      proxyAuthToken: undefined,
+      binaryPath: '/usr/local/bin/claude',
+      extraArgs: '--verbose',
+    });
     expect(saveAs('bedrock')).toMatchObject({
       baseUrl: 'https://api.example.com',
       modelsEndpoint: 'https://api.example.com/models',
@@ -291,5 +350,13 @@ describe('formToApiDefinition', () => {
       { id: 'api_agent', now }
     );
     expect(saved).toMatchObject({ apiKey: 'sk-ant-oat01-x', isLocal: false });
+  });
+
+  it('drops a key typed under another type for agy, which has no key field', () => {
+    const saved = formToApiDefinition(
+      { ...EMPTY_API_DEFINITION_FORM, apiType: 'agy', name: 'agy', apiKey: 'sk-x', isLocal: true },
+      { id: 'api_agy', now }
+    );
+    expect(saved).toMatchObject({ apiKey: '', isLocal: false });
   });
 });

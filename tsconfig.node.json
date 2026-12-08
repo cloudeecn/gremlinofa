@@ -1,7 +1,9 @@
 {
   "compilerOptions": {
+    "incremental": true,
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.node.tsbuildinfo",
     "target": "ES2023",
+    "useDefineForClassFields": true,
     "lib": ["ES2023"],
     "module": "ESNext",
     "types": ["node"],
@@ -22,5 +24,6 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true
   },
-  "include": ["vite.config.ts", "vitest.config.ts", "scripts/*.ts"]
+  "include": ["vite.config.ts", "vitest.config.ts", "scripts/**/*.ts"],
+  "exclude": ["scripts/**/__tests__", "scripts/**/*.test.ts", "scripts/**/*.test.tsx"]
 }

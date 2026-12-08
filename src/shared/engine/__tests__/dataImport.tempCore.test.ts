@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Phase 1.5 invariant: `importDataFromFile` builds a *disposable* source
  * `EncryptionCore` from the supplied CEK, decrypts each row through it,

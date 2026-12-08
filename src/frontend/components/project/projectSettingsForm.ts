@@ -7,6 +7,7 @@
  */
 
 import type {
+  GptCacheTtl,
   Project,
   ToolOptionDefinition,
   ToolOptions,
@@ -47,6 +48,8 @@ export interface ProjectSettingsForm {
   toolOptions: Record<string, ToolOptions>;
   disableStream: boolean;
   useAnthropicOneHourCache: boolean;
+  useGptPromptCacheBreakpoints: boolean;
+  gptCacheTtl: GptCacheTtl | undefined;
   noLineNumbers: boolean;
   cacheRoutingScope: 'project' | 'chat';
   flexTierEnabled: boolean;
@@ -88,6 +91,8 @@ export function projectToForm(project: Project): ProjectSettingsForm {
     toolOptions: project.toolOptions ?? {},
     disableStream: project.disableStream || false,
     useAnthropicOneHourCache: project.useAnthropicOneHourCache || false,
+    useGptPromptCacheBreakpoints: project.useGptPromptCacheBreakpoints || false,
+    gptCacheTtl: project.gptCacheTtl,
     noLineNumbers: project.noLineNumbers || false,
     cacheRoutingScope: project.cacheRoutingScope ?? 'project',
     flexTierEnabled: project.flexTierEnabled || false,
@@ -141,6 +146,8 @@ export function formToProjectPatch(
     toolOptions: Object.keys(form.toolOptions).length > 0 ? form.toolOptions : undefined,
     disableStream: form.disableStream || undefined,
     useAnthropicOneHourCache: form.useAnthropicOneHourCache || undefined,
+    useGptPromptCacheBreakpoints: form.useGptPromptCacheBreakpoints || undefined,
+    gptCacheTtl: form.gptCacheTtl,
     noLineNumbers: form.noLineNumbers || undefined,
     cacheRoutingScope: form.cacheRoutingScope === 'chat' ? 'chat' : undefined,
     flexTierEnabled: form.flexTierEnabled || undefined,

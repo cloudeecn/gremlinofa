@@ -158,12 +158,28 @@ export function createMockAdapter() {
         records = records.filter((r: any) => r.parentId === options.parentId);
       }
 
-      if (options.beforeTimestamp) {
-        const beforeDate = new Date(options.beforeTimestamp);
-        records = records.filter((r: any) => {
-          if (!r.timestamp) return false;
-          return new Date(r.timestamp) < beforeDate;
-        });
+      // Paged queries follow the real adapters: (timestamp DESC, id DESC),
+      // rows carry id + timestamp.
+      if (options.limit) {
+        const key = (r: any) => [r.timestamp ?? '', r.id];
+        const pageOrder = (a: any, b: any) => {
+          const [aTime, aId] = key(a);
+          const [bTime, bId] = key(b);
+          if (aTime !== bTime) return aTime < bTime ? 1 : -1;
+          return aId === bId ? 0 : aId < bId ? 1 : -1;
+        };
+        records.sort(pageOrder);
+        if (options.before) {
+          records = records.filter((r: any) => pageOrder(options.before, r) < 0);
+        }
+        return Promise.resolve(
+          records.slice(0, options.limit).map((r: any) => ({
+            id: r.id,
+            timestamp: r.timestamp,
+            encryptedData: r.encryptedData,
+            unencryptedData: r.unencryptedData,
+          }))
+        );
       }
 
       if (options.orderDirection === 'asc') {
@@ -178,10 +194,6 @@ export function createMockAdapter() {
           const bTime = b.timestamp ? new Date(b.timestamp).getTime() : 0;
           return bTime - aTime;
         });
-      }
-
-      if (options.limit) {
-        records = records.slice(0, options.limit);
       }
 
       return Promise.resolve(

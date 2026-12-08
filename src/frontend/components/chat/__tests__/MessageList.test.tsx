@@ -1,5 +1,5 @@
 import { act, createRef } from 'react';
-import { render, screen, waitFor, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import MessageList from '../MessageList';
 import type { MessageListHandle } from '../types';
@@ -21,6 +21,10 @@ let mockObserver: {
   unobserve: ReturnType<typeof vi.fn>;
   disconnect: ReturnType<typeof vi.fn>;
 };
+
+const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'scrollTo');
+const originalIntersectionObserver = global.IntersectionObserver;
+const originalResizeObserver = global.ResizeObserver;
 
 beforeEach(() => {
   // jsdom has no Element.scrollTo
@@ -54,6 +58,14 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
+  if (originalScrollTo) {
+    Object.defineProperty(HTMLElement.prototype, 'scrollTo', originalScrollTo);
+  } else {
+    delete (HTMLElement.prototype as { scrollTo?: unknown }).scrollTo;
+  }
+  global.IntersectionObserver = originalIntersectionObserver;
+  global.ResizeObserver = originalResizeObserver;
   vi.clearAllMocks();
 });
 
@@ -69,7 +81,7 @@ vi.mock('../ChatScrubber', () => ({
 }));
 
 vi.mock('../MessageBubble', () => ({
-  default: ({ message, isHidden, getHeight }: any) => {
+  default: ({ message, isHidden, getHeight, onAction }: any) => {
     bubbleRenders.count++;
     return (
       <div
@@ -78,6 +90,13 @@ vi.mock('../MessageBubble', () => ({
         data-cached-height={getHeight(message.id)}
       >
         Message: {message.id}
+        <button
+          type="button"
+          data-testid={`trigger-action-${message.id}`}
+          onClick={() => onAction('copy', message.id)}
+        >
+          Action
+        </button>
       </div>
     );
   },
@@ -132,12 +151,21 @@ describe('MessageList', () => {
     },
   ];
 
+  const setScrollMetrics = (
+    scrollContainer: HTMLElement,
+    metrics: Partial<Record<'scrollTop' | 'scrollHeight' | 'clientHeight', number>>
+  ) => {
+    for (const [key, value] of Object.entries(metrics)) {
+      Object.defineProperty(scrollContainer, key, { value, writable: true, configurable: true });
+    }
+  };
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   describe('Basic Functionality', () => {
-    it('should render all messages from messages prop', () => {
+    it('renders all messages with unique ids and forwards message props to MessageBubble', () => {
       const messages = [createMessage('msg-1'), createMessage('msg-2'), createMessage('msg-3')];
 
       render(
@@ -151,12 +179,12 @@ describe('MessageList', () => {
         />
       );
 
-      expect(screen.getByTestId('message-bubble-msg-1')).toBeInTheDocument();
-      expect(screen.getByTestId('message-bubble-msg-2')).toBeInTheDocument();
-      expect(screen.getByTestId('message-bubble-msg-3')).toBeInTheDocument();
+      expect(screen.getByTestId('message-bubble-msg-1')).toHaveTextContent('Message: msg-1');
+      expect(screen.getByTestId('message-bubble-msg-2')).toHaveTextContent('Message: msg-2');
+      expect(screen.getByTestId('message-bubble-msg-3')).toHaveTextContent('Message: msg-3');
     });
 
-    it('should pass message prop to each MessageBubble', () => {
+    it('forwards onAction callback from MessageBubble to caller', () => {
       const messages = [createMessage('msg-1'), createMessage('msg-2')];
 
       render(
@@ -170,52 +198,13 @@ describe('MessageList', () => {
         />
       );
 
-      const bubble1 = screen.getByTestId('message-bubble-msg-1');
-      const bubble2 = screen.getByTestId('message-bubble-msg-2');
+      fireEvent.click(screen.getByTestId('trigger-action-msg-2'));
 
-      expect(bubble1).toHaveTextContent('Message: msg-1');
-      expect(bubble2).toHaveTextContent('Message: msg-2');
+      expect(mockOnAction).toHaveBeenCalledTimes(1);
+      expect(mockOnAction).toHaveBeenCalledWith('copy', 'msg-2');
     });
 
-    it('should pass onAction callback to MessageBubble', () => {
-      const messages = [createMessage('msg-1')];
-
-      render(
-        <MessageList
-          messages={messages}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      // The mock component doesn't trigger actions, but we can verify the prop is passed
-      expect(screen.getByTestId('message-bubble-msg-1')).toBeInTheDocument();
-    });
-
-    it('should create unique key for each MessageBubble (message.id)', () => {
-      const messages = [createMessage('msg-1'), createMessage('msg-2'), createMessage('msg-3')];
-
-      const { container } = render(
-        <MessageList
-          messages={messages}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      // Each message should have a unique testid
-      expect(container.querySelector('[data-testid="message-bubble-msg-1"]')).toBeInTheDocument();
-      expect(container.querySelector('[data-testid="message-bubble-msg-2"]')).toBeInTheDocument();
-      expect(container.querySelector('[data-testid="message-bubble-msg-3"]')).toBeInTheDocument();
-    });
-
-    it('should show bouncing dots loading indicator when isLoading=true and no streaming groups', () => {
+    it('shows bouncing dots loading indicator when isLoading=true and no streaming groups', () => {
       const { container } = render(
         <MessageList
           messages={[]}
@@ -227,49 +216,11 @@ describe('MessageList', () => {
         />
       );
 
-      // Check for bouncing dots (bouncing-dot class) - there are 3 dots
       const bouncingDots = container.querySelectorAll('.bouncing-dot');
       expect(bouncingDots.length).toBe(3);
     });
 
-    it('should not show loading indicator when streaming groups exist', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={true}
-          streamingGroups={createStreamingGroups('Streaming content...')}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      // Should show StreamingMessage, not loading indicator
-      expect(screen.getByTestId('streaming-message')).toBeInTheDocument();
-
-      // Should not have loading dots
-      const animateBounceElements = container.querySelectorAll('.animate-bounce');
-      expect(animateBounceElements.length).toBe(0);
-    });
-
-    it('should show StreamingMessage when streamingGroups has content', () => {
-      render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={true}
-          streamingGroups={createStreamingGroups('Streaming content...')}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const streamingMessage = screen.getByTestId('streaming-message');
-      expect(streamingMessage).toBeInTheDocument();
-      expect(streamingMessage).toHaveAttribute('data-groups-count', '1');
-    });
-
-    it('should pass correct props to StreamingMessage', () => {
+    it('renders StreamingMessage with its groups and hides loading dots when streamingGroups exist', () => {
       const groups: RenderingBlockGroup[] = [
         {
           category: 'backstage',
@@ -281,7 +232,7 @@ describe('MessageList', () => {
         },
       ];
 
-      render(
+      const { container } = render(
         <MessageList
           messages={[]}
           onAction={mockOnAction}
@@ -293,13 +244,15 @@ describe('MessageList', () => {
       );
 
       const streamingMessage = screen.getByTestId('streaming-message');
+      expect(streamingMessage).toBeInTheDocument();
       expect(streamingMessage).toHaveAttribute('data-groups-count', '2');
+      expect(container.querySelectorAll('.bouncing-dot').length).toBe(0);
     });
   });
 
   describe('Auto-Scroll Behavior', () => {
-    it('should auto-scroll to bottom when new message added', async () => {
-      const { rerender } = render(
+    it('auto-scrolls to bottom when a new message is added', () => {
+      const { container, rerender } = render(
         <MessageList
           messages={[createMessage('msg-1')]}
           onAction={mockOnAction}
@@ -309,8 +262,9 @@ describe('MessageList', () => {
           currentModelId={null}
         />
       );
+      const scrollContainer = container.querySelector('.overflow-y-auto') as HTMLElement;
+      setScrollMetrics(scrollContainer, { scrollTop: 100, scrollHeight: 800, clientHeight: 500 });
 
-      // Add a new message
       rerender(
         <MessageList
           messages={[createMessage('msg-1'), createMessage('msg-2')]}
@@ -322,13 +276,12 @@ describe('MessageList', () => {
         />
       );
 
-      await waitFor(() => {
-        expect(screen.getByTestId('message-bubble-msg-2')).toBeInTheDocument();
-      });
+      expect(screen.getByTestId('message-bubble-msg-2')).toBeInTheDocument();
+      expect(scrollContainer.scrollTop).toBe(800);
     });
 
-    it('should auto-scroll during streaming content updates', async () => {
-      const { rerender } = render(
+    it('auto-scrolls during streaming content updates', () => {
+      const { container, rerender } = render(
         <MessageList
           messages={[]}
           onAction={mockOnAction}
@@ -338,6 +291,8 @@ describe('MessageList', () => {
           currentModelId={null}
         />
       );
+      const scrollContainer = container.querySelector('.overflow-y-auto') as HTMLElement;
+      setScrollMetrics(scrollContainer, { scrollTop: 100, scrollHeight: 900, clientHeight: 500 });
 
       rerender(
         <MessageList
@@ -350,9 +305,8 @@ describe('MessageList', () => {
         />
       );
 
-      await waitFor(() => {
-        expect(screen.getByTestId('streaming-message')).toBeInTheDocument();
-      });
+      expect(screen.getByTestId('streaming-message')).toBeInTheDocument();
+      expect(scrollContainer.scrollTop).toBe(900);
     });
 
     it('should not disable auto-scroll when DOM grows (scrollHeight increases, scrollTop unchanged)', () => {
@@ -370,31 +324,14 @@ describe('MessageList', () => {
       );
 
       const scrollContainer = container.querySelector('.overflow-y-auto') as HTMLElement;
-
-      // Start near bottom — auto-scroll is active
-      Object.defineProperty(scrollContainer, 'scrollTop', {
-        value: 500,
-        writable: true,
-        configurable: true,
-      });
-      Object.defineProperty(scrollContainer, 'scrollHeight', {
-        value: 1000,
-        writable: true,
-        configurable: true,
-      });
-      Object.defineProperty(scrollContainer, 'clientHeight', {
-        value: 500,
-        writable: true,
-        configurable: true,
-      });
+      setScrollMetrics(scrollContainer, { scrollTop: 500, scrollHeight: 1000, clientHeight: 500 });
 
       // Initial scroll to establish prevScrollTop
       fireEvent.scroll(scrollContainer);
       vi.advanceTimersByTime(250);
 
       // Simulate DOM growth: scrollHeight jumps but scrollTop stays the same
-      // This makes isNearBottom false (1500 - 500 - 500 = 500 > 100)
-      Object.defineProperty(scrollContainer, 'scrollHeight', { value: 1500, configurable: true });
+      setScrollMetrics(scrollContainer, { scrollHeight: 1500 });
 
       fireEvent.scroll(scrollContainer);
       vi.advanceTimersByTime(250);
@@ -411,10 +348,7 @@ describe('MessageList', () => {
         />
       );
 
-      // If auto-scroll stayed active, scrollTop gets set to scrollHeight
       expect(scrollContainer.scrollTop).toBe(scrollContainer.scrollHeight);
-
-      vi.useRealTimers();
     });
 
     it('should disable auto-scroll when user scrolls up away from bottom', () => {
@@ -432,29 +366,13 @@ describe('MessageList', () => {
       );
 
       const scrollContainer = container.querySelector('.overflow-y-auto') as HTMLElement;
-
-      // Start at bottom
-      Object.defineProperty(scrollContainer, 'scrollTop', {
-        value: 500,
-        writable: true,
-        configurable: true,
-      });
-      Object.defineProperty(scrollContainer, 'scrollHeight', {
-        value: 1000,
-        writable: true,
-        configurable: true,
-      });
-      Object.defineProperty(scrollContainer, 'clientHeight', {
-        value: 500,
-        writable: true,
-        configurable: true,
-      });
+      setScrollMetrics(scrollContainer, { scrollTop: 500, scrollHeight: 1000, clientHeight: 500 });
 
       fireEvent.scroll(scrollContainer);
       vi.advanceTimersByTime(250);
 
       // User scrolls up — scrollTop decreases, far from bottom
-      Object.defineProperty(scrollContainer, 'scrollTop', { value: 100, configurable: true });
+      setScrollMetrics(scrollContainer, { scrollTop: 100 });
 
       fireEvent.scroll(scrollContainer);
       vi.advanceTimersByTime(250);
@@ -471,23 +389,11 @@ describe('MessageList', () => {
         />
       );
 
-      // scrollTop should NOT be set to scrollHeight (auto-scroll was disabled)
       expect(scrollContainer.scrollTop).not.toBe(scrollContainer.scrollHeight);
-
-      vi.useRealTimers();
     });
   });
 
   describe('Following through resizes', () => {
-    const setScrollMetrics = (
-      scrollContainer: HTMLElement,
-      metrics: Partial<Record<'scrollTop' | 'scrollHeight' | 'clientHeight', number>>
-    ) => {
-      for (const [key, value] of Object.entries(metrics)) {
-        Object.defineProperty(scrollContainer, key, { value, writable: true, configurable: true });
-      }
-    };
-
     const renderList = (props: { snapshotLoading?: boolean } = {}) =>
       render(
         <MessageList
@@ -539,7 +445,7 @@ describe('MessageList', () => {
   });
 
   describe('Virtual Scrolling Integration', () => {
-    it('should pass isHidden prop based on hiddenMessageIds.has(message.id)', () => {
+    it('passes isHidden and getHeight from useVirtualScroll to each MessageBubble', () => {
       const messages = [createMessage('msg-1'), createMessage('msg-2'), createMessage('msg-3')];
 
       render(
@@ -553,53 +459,15 @@ describe('MessageList', () => {
         />
       );
 
-      // Only msg-3 is in hiddenMessageIds (from mock)
-      expect(screen.getByTestId('message-bubble-msg-1')).toHaveAttribute('data-hidden', 'false');
-      expect(screen.getByTestId('message-bubble-msg-2')).toHaveAttribute('data-hidden', 'false');
-      expect(screen.getByTestId('message-bubble-msg-3')).toHaveAttribute('data-hidden', 'true');
-    });
-
-    it('should pass getHeight to MessageBubble', () => {
-      const messages = [createMessage('msg-1'), createMessage('msg-2')];
-
-      render(
-        <MessageList
-          messages={messages}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      // msg-1 has cachedHeight=150
-      expect(screen.getByTestId('message-bubble-msg-1')).toHaveAttribute(
-        'data-cached-height',
-        '150'
-      );
-      // msg-2 has undefined cachedHeight, so React won't render the attribute
+      const msg1 = screen.getByTestId('message-bubble-msg-1');
       const msg2 = screen.getByTestId('message-bubble-msg-2');
+      const msg3 = screen.getByTestId('message-bubble-msg-3');
+
+      expect(msg1).toHaveAttribute('data-hidden', 'false');
+      expect(msg1).toHaveAttribute('data-cached-height', '150');
+      expect(msg2).toHaveAttribute('data-hidden', 'false');
       expect(msg2.getAttribute('data-cached-height')).toBeNull();
-    });
-
-    it('should pass all virtual scrolling props to MessageBubbles', () => {
-      const messages = [createMessage('msg-1')];
-
-      render(
-        <MessageList
-          messages={messages}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const bubble = screen.getByTestId('message-bubble-msg-1');
-      expect(bubble).toHaveAttribute('data-hidden');
-      expect(bubble).toHaveAttribute('data-cached-height');
+      expect(msg3).toHaveAttribute('data-hidden', 'true');
     });
 
     it('shows a loading indicator while the initial snapshot replays', () => {
@@ -632,7 +500,7 @@ describe('MessageList', () => {
   });
 
   describe('Container Styling', () => {
-    it('should have overflow-y-auto for vertical scrolling', () => {
+    it('renders scroll container with scroll, overscroll, flex-shrink, and inner padding classes', () => {
       const { container } = render(
         <MessageList
           messages={[]}
@@ -646,86 +514,8 @@ describe('MessageList', () => {
 
       const scrollContainer = container.querySelector('.overflow-y-auto');
       expect(scrollContainer).toBeInTheDocument();
-    });
-
-    it('should have overscroll-contain to prevent scroll chaining', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const scrollContainer = container.querySelector('.overscroll-contain');
-      expect(scrollContainer).toBeInTheDocument();
-    });
-
-    it('should have ios-scroll class for momentum scrolling', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const scrollContainer = container.querySelector('.ios-scroll');
-      expect(scrollContainer).toBeInTheDocument();
-    });
-
-    it('should have min-h-0 for flex container shrinking', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const scrollContainer = container.querySelector('.min-h-0');
-      expect(scrollContainer).toBeInTheDocument();
-    });
-
-    it('should have onScroll handler attached', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const scrollContainer = container.querySelector('[class*="overflow-y-auto"]');
-      expect(scrollContainer).toBeInTheDocument();
-    });
-
-    it('should have inner container with py-4 padding', () => {
-      const { container } = render(
-        <MessageList
-          messages={[]}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
-
-      const innerContainer = container.querySelector('.py-4');
-      expect(innerContainer).toBeInTheDocument();
+      expect(scrollContainer).toHaveClass('overscroll-contain', 'ios-scroll', 'min-h-0');
+      expect(container.querySelector('.py-4')).toBeInTheDocument();
     });
   });
 
@@ -734,9 +524,7 @@ describe('MessageList', () => {
       Array.from({ length: count }, (_, i) => createMessage(`msg-${i}`));
 
     const fakeScrollMetrics = (scrollContainer: HTMLElement) => {
-      Object.defineProperty(scrollContainer, 'scrollTop', { value: 0, writable: true });
-      Object.defineProperty(scrollContainer, 'scrollHeight', { value: 1000, writable: true });
-      Object.defineProperty(scrollContainer, 'clientHeight', { value: 500, writable: true });
+      setScrollMetrics(scrollContainer, { scrollTop: 0, scrollHeight: 1000, clientHeight: 500 });
     };
 
     it('replaces the scroll-to-bottom button and gets the mounted window', () => {

@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Phase 1.5 invariants for `rotateCek`:
  *
@@ -16,6 +17,7 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { GremlinServer } from '../GremlinServer';
 import { LoopRegistry } from '../LoopRegistry';
 import type { BackendDeps } from '../backendDeps';
@@ -82,11 +84,9 @@ function bytesToBase32(bytes: Uint8Array): string {
 }
 
 describe('rotateCek (Phase 1.5)', () => {
-  beforeEach(async () => {
-    // Wipe any prior IndexedDB state from earlier tests in this file.
-    const adapter = new IndexedDBAdapter();
-    await adapter.initialize();
-    await adapter.clearAll();
+  beforeEach(() => {
+    globalThis.indexedDB = new IDBFactory();
+    globalThis.IDBKeyRange = IDBKeyRange;
   });
 
   it('re-encrypts existing rows under the new CEK and transitions to dormant', async () => {

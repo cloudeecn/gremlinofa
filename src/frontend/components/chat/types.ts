@@ -7,6 +7,8 @@ export type MessageAction = 'fork' | 'edit' | 'rollback';
 
 export interface MessageBubbleProps {
   message: Message<unknown>;
+  /** The stored chat the message belongs to; enables the request-context view. */
+  chatId?: string;
   onAction?: (action: MessageAction, messageId: string) => void;
   /** Actions the list supports; all of them when omitted. Keep the Set stable (module const). */
   actions?: ReadonlySet<MessageAction>;
@@ -26,6 +28,8 @@ export interface MessageBubbleProps {
 
 export interface UserMessageBubbleProps {
   message: Message<unknown>;
+  /** The stored chat the message belongs to; enables the request-context view. */
+  chatId?: string;
   attachments: MessageAttachment[];
   /** Attachments still being fetched; that many placeholder tiles hold their space */
   loadingAttachmentCount?: number;
@@ -39,6 +43,8 @@ export interface UserMessageBubbleProps {
 
 export interface AssistantMessageBubbleProps {
   message: Message<unknown>;
+  /** The stored chat the message belongs to; enables the request-context view. */
+  chatId?: string;
   onAction?: (action: 'rollback', messageId: string) => void;
   onDeleteMessage?: (messageId: string) => void;
   disableMath?: boolean;
@@ -62,6 +68,8 @@ export interface MessageListHandle {
 export interface MessageListProps {
   ref?: Ref<MessageListHandle>;
   messages: Message<unknown>[];
+  /** The stored chat being listed; enables the per-message request-context view. */
+  chatId?: string;
   onAction?: (action: MessageAction, messageId: string) => void;
   /** Actions this list supports; all of them when omitted. Keep the Set stable (module const). */
   actions?: ReadonlySet<MessageAction>;

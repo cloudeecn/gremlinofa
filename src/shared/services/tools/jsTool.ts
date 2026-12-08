@@ -152,7 +152,7 @@ export const jsTool: ClientSideTool = {
   name: 'javascript',
   displayName: 'JavaScript Execution',
   displaySubtitle: 'Execute code in a secure sandbox in your browser',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   optionDefinitions: [
     {
       type: 'boolean',

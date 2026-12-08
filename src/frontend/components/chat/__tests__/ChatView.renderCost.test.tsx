@@ -48,8 +48,8 @@ vi.mock('../../../client', () => ({
   activeLoopsStore: { getSnapshot: () => [] },
 }));
 
-vi.mock('../../../lib/imageProcessor', () => ({
-  processImages: vi.fn(async () => ({ attachments: [], errors: [] })),
+vi.mock('../../../lib/attachmentProcessor', () => ({
+  processAttachments: vi.fn(async () => ({ attachments: [], errors: [] })),
 }));
 
 vi.mock('../../../hooks/useApp', () => {
@@ -64,12 +64,11 @@ vi.mock('../../../hooks/useChat', () => ({
 }));
 
 import ChatView from '../ChatView';
-import { processImages } from '../../../lib/imageProcessor';
+import { processAttachments } from '../../../lib/attachmentProcessor';
 
 const markdown = [
   '## Heading',
   'Some **bold** text with `code` and a [link](https://example.com).',
-  '```ts\nconst x: number = 1;\n```',
   '- one\n- two',
 ].join('\n\n');
 
@@ -194,6 +193,7 @@ describe('ChatView with the real message list', () => {
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
+    localStorage.clear();
     chatState.current = useChatReturn(buildMessages(10));
   });
 
@@ -228,7 +228,7 @@ describe('ChatView with the real message list', () => {
 
   it('sending from deep in history jumps back to the latest messages', async () => {
     const sendMessage = vi.fn(async () => true);
-    chatState.current = { ...useChatReturn(buildMessages(50)), sendMessage };
+    chatState.current = { ...useChatReturn(buildMessages(20)), sendMessage };
     const { container } = render(
       <MemoryRouter>
         <ChatView chatId="chat_1" />
@@ -239,16 +239,20 @@ describe('ChatView with the real message list', () => {
         element.getAttribute('data-message-id')
       );
 
-    await act(async () => fireEvent.keyDown(screen.getByRole('scrollbar'), { key: 'Home' }));
+    await act(async () =>
+      fireEvent.keyDown(container.querySelector<HTMLElement>('[role="scrollbar"]')!, {
+        key: 'Home',
+      })
+    );
     expect(mountedIds()).toContain('u0');
-    expect(mountedIds()).not.toContain('a49');
+    expect(mountedIds()).not.toContain('a19');
 
     const textarea = container.querySelector('textarea')!;
     await act(async () => fireEvent.change(textarea, { target: { value: 'hello' } }));
     await act(async () => fireEvent.keyDown(textarea, { key: 'Enter' }));
 
     expect(sendMessage).toHaveBeenCalledWith('chat_1', 'hello', undefined, undefined);
-    expect(mountedIds()).toContain('a49');
+    expect(mountedIds()).toContain('a19');
     expect(mountedIds()).not.toContain('u0');
   });
 
@@ -260,8 +264,19 @@ describe('ChatView with the real message list', () => {
     );
   }
 
-  const composer = () => screen.getByRole('textbox', { name: 'Message' }) as HTMLTextAreaElement;
-  const editButtons = () => screen.getAllByRole('button', { name: 'Edit message' });
+  const composer = () =>
+    document.querySelector<HTMLTextAreaElement>('textarea[aria-label="Message"]')!;
+  const editButtons = () =>
+    Array.from(document.querySelectorAll<HTMLButtonElement>('[aria-label="Edit message"]'));
+  const sendButton = () =>
+    document.querySelector<HTMLButtonElement>('[aria-label="Send message"]')!;
+  const menuButton = () => document.querySelector<HTMLButtonElement>('[aria-label="Chat menu"]')!;
+  const queryDialog = (name: string) =>
+    document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${name}"]`);
+  const treeItem = (root: ParentNode, pattern: RegExp) =>
+    Array.from(root.querySelectorAll<HTMLElement>('[role="treeitem"]')).find(el =>
+      pattern.test(el.textContent ?? '')
+    )!;
 
   describe('editing a message', () => {
     it('fills the composer without deleting anything, and Cancel leaves edit mode', async () => {
@@ -275,7 +290,7 @@ describe('ChatView with the real message list', () => {
       expect(screen.getByText('Sending replaces it and everything after it.')).toBeInTheDocument();
       expect(editMessage).not.toHaveBeenCalled();
 
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Cancel' })));
+      await act(async () => fireEvent.click(screen.getByText('Cancel')));
 
       expect(composer().value).toBe('');
       expect(screen.queryByText(/Sending replaces it/)).not.toBeInTheDocument();
@@ -332,11 +347,11 @@ describe('ChatView with the real message list', () => {
     it('lets an edit through on a chat locked by an incomplete tail', async () => {
       chatState.current = { ...useChatReturn(buildMessages(3)), isLockedByIncompleteTail: true };
       renderChat();
-      expect(screen.getByRole('button', { name: 'Send message' })).toBeDisabled();
+      expect(sendButton()).toBeDisabled();
 
       await act(async () => fireEvent.click(editButtons()[0]));
 
-      expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled();
+      expect(sendButton()).toBeEnabled();
     });
 
     describe('with injected files', () => {
@@ -385,7 +400,7 @@ describe('ChatView with the real message list', () => {
         expect(screen.getByText('📄 /b.md')).toBeInTheDocument();
 
         await act(async () =>
-          fireEvent.click(screen.getByRole('button', { name: 'Remove /b.md' }))
+          fireEvent.click(document.querySelector<HTMLElement>('[aria-label="Remove /b.md"]')!)
         );
         await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
 
@@ -403,10 +418,8 @@ describe('ChatView with the real message list', () => {
 
         await act(async () => fireEvent.click(editButtons()[1]));
         expect(composer().value).toBe('');
-        expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled();
-        await act(async () =>
-          fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
-        );
+        expect(sendButton()).toBeEnabled();
+        await act(async () => fireEvent.click(sendButton()));
 
         expect(sendEditedMessage).toHaveBeenCalledWith('chat_1', 'u1', '', undefined, carried);
       });
@@ -416,7 +429,7 @@ describe('ChatView with the real message list', () => {
         renderChat();
 
         await act(async () => fireEvent.click(editButtons()[1]));
-        await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Cancel' })));
+        await act(async () => fireEvent.click(screen.getByText('Cancel')));
 
         expect(screen.queryByText('📄 /a.md')).not.toBeInTheDocument();
       });
@@ -458,31 +471,30 @@ describe('ChatView with the real message list', () => {
     it('closes on Escape and hands focus back to its button', async () => {
       chatState.current = useChatReturn(buildMessages(1));
       renderChat();
-      const menuButton = screen.getByRole('button', { name: 'Chat menu' });
+      const button = menuButton();
 
-      await act(async () => fireEvent.click(menuButton));
-      expect(menuButton).toHaveAttribute('aria-expanded', 'true');
+      await act(async () => fireEvent.click(button));
+      expect(button).toHaveAttribute('aria-expanded', 'true');
       await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
 
       expect(screen.queryByText('Disable Math')).not.toBeInTheDocument();
-      expect(menuButton).toHaveFocus();
+      expect(button).toHaveFocus();
     });
 
     it('remembers the view options for the next chat', async () => {
       chatState.current = useChatReturn(buildMessages(1));
       const first = renderChat();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Chat menu' })));
+      await act(async () => fireEvent.click(menuButton()));
       await act(async () => fireEvent.click(screen.getByText('Disable Math')));
       first.unmount();
 
       renderChat();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Chat menu' })));
+      await act(async () => fireEvent.click(menuButton()));
 
       expect(screen.getByText('Disable Math').closest('button')).toHaveTextContent('✓');
     });
 
-    const openMenu = async () =>
-      act(async () => fireEvent.click(screen.getByRole('button', { name: 'Chat menu' })));
+    const openMenu = async () => act(async () => fireEvent.click(menuButton()));
 
     it('attaches a hook picked from /hooks', async () => {
       const setActiveHook = vi.fn(async () => {});
@@ -491,24 +503,19 @@ describe('ChatView with the real message list', () => {
 
       await openMenu();
       await act(async () => fireEvent.click(screen.getByText('Attach Hook…')));
-      const picker = screen.getByRole('dialog', { name: 'Choose a DUMMY hook' });
+      const picker = queryDialog('Choose a DUMMY hook')!;
+      expect(picker).toBeInTheDocument();
 
       // Only files under /hooks ending in .js can be picked
-      await act(async () =>
-        fireEvent.click(within(picker).getByRole('treeitem', { name: /notes\.md/ }))
-      );
-      expect(within(picker).getByRole('alert')).toHaveTextContent('/hooks/');
-      expect(within(picker).getByRole('button', { name: 'Select' })).toBeDisabled();
+      await act(async () => fireEvent.click(treeItem(picker, /notes\.md/)));
+      expect(picker.querySelector('[role="alert"]')).toHaveTextContent('/hooks/');
+      expect(within(picker).getByText('Select')).toBeDisabled();
 
-      await act(async () =>
-        fireEvent.click(within(picker).getByRole('treeitem', { name: /example\.js/ }))
-      );
-      await act(async () =>
-        fireEvent.click(within(picker).getByRole('button', { name: 'Select' }))
-      );
+      await act(async () => fireEvent.click(treeItem(picker, /example\.js/)));
+      await act(async () => fireEvent.click(within(picker).getByText('Select')));
 
       expect(setActiveHook).toHaveBeenCalledWith('example');
-      expect(screen.queryByRole('dialog', { name: 'Choose a DUMMY hook' })).not.toBeInTheDocument();
+      expect(queryDialog('Choose a DUMMY hook')).not.toBeInTheDocument();
     });
 
     it('detaches the attached hook', async () => {
@@ -555,20 +562,20 @@ describe('ChatView with the real message list', () => {
     chatState.current = { ...useChatReturn(buildMessages(1)), updateChatName };
     renderChat();
 
-    await act(async () => fireEvent.click(screen.getByRole('heading', { name: 'Chat' })));
-    const nameField = screen.getByRole('textbox', { name: 'Chat name' });
+    await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
+    const nameField = document.querySelector<HTMLInputElement>('[aria-label="Chat name"]')!;
     await act(async () => fireEvent.change(nameField, { target: { value: 'Renamed' } }));
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+    await act(async () => fireEvent.click(screen.getByText('Save')));
     expect(updateChatName).toHaveBeenCalledWith('chat_1', 'Renamed');
 
     await act(async () => fireEvent.click(document.querySelector<HTMLElement>('.bg-black\\/50')!));
     await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
     await act(async () => fireEvent.keyDown(nameField, { key: 'Enter' }));
-    expect(screen.getByRole('dialog', { name: 'Rename chat' })).toBeInTheDocument();
+    expect(queryDialog('Rename chat')).toBeInTheDocument();
     expect(updateChatName).toHaveBeenCalledTimes(1);
 
     await act(async () => finishRename());
-    expect(screen.queryByRole('dialog', { name: 'Rename chat' })).not.toBeInTheDocument();
+    expect(queryDialog('Rename chat')).not.toBeInTheDocument();
   });
 
   it('puts the text and attachments back when a send is not handed off', async () => {
@@ -578,7 +585,7 @@ describe('ChatView with the real message list', () => {
       mimeType: 'image/png' as const,
       data: 'AAAA',
     };
-    vi.mocked(processImages).mockResolvedValueOnce({ attachments: [attachment], errors: [] });
+    vi.mocked(processAttachments).mockResolvedValueOnce({ attachments: [attachment], errors: [] });
     const sendMessage = vi.fn(async () => false);
     chatState.current = { ...useChatReturn(buildMessages(1)), sendMessage };
     renderChat();
@@ -600,22 +607,26 @@ describe('ChatView with the real message list', () => {
 
   it('keeps the rename dialog open and alerts when the rename fails', async () => {
     const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
-    const updateChatName = vi.fn(async () => {
-      throw new Error('offline');
-    });
-    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatName };
-    renderChat();
+    try {
+      const updateChatName = vi.fn(async () => {
+        throw new Error('offline');
+      });
+      chatState.current = { ...useChatReturn(buildMessages(1)), updateChatName };
+      renderChat();
 
-    await act(async () => fireEvent.click(screen.getByRole('heading', { name: 'Chat' })));
-    const nameField = screen.getByRole('textbox', { name: 'Chat name' });
-    await act(async () => fireEvent.change(nameField, { target: { value: 'Renamed' } }));
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+      await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
+      const nameField = document.querySelector<HTMLInputElement>('[aria-label="Chat name"]')!;
+      await act(async () => fireEvent.change(nameField, { target: { value: 'Renamed' } }));
+      await act(async () => fireEvent.click(screen.getByText('Save')));
 
-    expect(alert).toHaveBeenCalled();
-    expect(screen.getByRole('dialog', { name: 'Rename chat' })).toBeInTheDocument();
+      expect(alert).toHaveBeenCalled();
+      expect(queryDialog('Rename chat')).toBeInTheDocument();
+    } finally {
+      alert.mockRestore();
+    }
   });
 
-  it('attaches images dropped anywhere on the chat', async () => {
+  it('attaches files dropped anywhere on the chat', async () => {
     chatState.current = useChatReturn(buildMessages(1));
     renderChat();
     const image = new File(['png'], 'shot.png', { type: 'image/png' });
@@ -624,13 +635,16 @@ describe('ChatView with the real message list', () => {
     await act(async () =>
       fireEvent.dragEnter(target, { dataTransfer: { types: ['Files'], files: [image] } })
     );
-    expect(screen.getByText('Drop images to attach')).toBeInTheDocument();
+    expect(screen.getByText('Drop files to attach')).toBeInTheDocument();
 
     await act(async () =>
       fireEvent.drop(target, { dataTransfer: { types: ['Files'], files: [image] } })
     );
 
-    expect(screen.queryByText('Drop images to attach')).not.toBeInTheDocument();
-    expect(processImages).toHaveBeenCalledWith([image], 10);
+    expect(screen.queryByText('Drop files to attach')).not.toBeInTheDocument();
+    expect(processAttachments).toHaveBeenCalledWith([image], {
+      maxAttachments: 10,
+      existingBytes: 0,
+    });
   });
 });

@@ -114,4 +114,10 @@ describe('AttachmentManagerView menu', () => {
     fireEvent.click(screen.getByRole('menuitem', { name: 'Home' }));
     expect(screen.getByText('Home page')).toBeInTheDocument();
   });
+
+  it('shows file-generic empty state copy when there are no attachments', () => {
+    renderView();
+    expect(screen.getByText(/Your chats don't have any attachments yet\./)).toBeInTheDocument();
+    expect(screen.queryByText(/image attachments/i)).not.toBeInTheDocument();
+  });
 });

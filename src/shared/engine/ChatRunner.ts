@@ -121,7 +121,7 @@ export class ChatRunner {
     };
     this.registry.register(activeLoop, abortController);
 
-    let terminalStatus: ChatRunnerResult['status'] = 'complete';
+    let terminalStatus: ChatRunnerResult['status'];
     let thrown: unknown = null;
     let errorDetail: string | undefined;
     try {
@@ -525,6 +525,24 @@ export class ChatRunner {
                   { claudeAgentSessionId: event.sessionId },
                   needsResumeClear ? { unset: ['claudeAgentResumeAt'] } : undefined
                 );
+                yield { type: 'chat_updated', chat: currentChat };
+              }
+              break;
+            }
+
+            case 'agy_turn': {
+              const needsSessionSave = currentChat.agySessionId !== event.sessionId;
+              const needsForkClear = currentChat.agyForkFromSessionId !== undefined;
+              if (needsSessionSave || needsForkClear) {
+                currentChat = needsForkClear
+                  ? await this.storage.patchChat(
+                      ctx.chat.id,
+                      { agySessionId: event.sessionId },
+                      { unset: ['agyForkFromSessionId'] }
+                    )
+                  : await this.storage.patchChat(ctx.chat.id, {
+                      agySessionId: event.sessionId,
+                    });
                 yield { type: 'chat_updated', chat: currentChat };
               }
               break;

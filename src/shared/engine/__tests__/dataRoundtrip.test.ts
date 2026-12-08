@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * End-to-end roundtrip test for data export/import
  * Verifies data integrity through the export → import cycle

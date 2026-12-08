@@ -33,6 +33,7 @@ const API_TYPE_CHOICES: { id: APIType; name: string; icon: string }[] = [
   { id: 'google', name: 'Google Gemini', icon: '💎' },
   { id: 'claude-agent', name: 'Claude Agent (subscription)', icon: '🅒' },
   { id: 'chatgpt-subscription', name: 'ChatGPT (subscription)', icon: '🅖' },
+  { id: 'agy', name: 'Antigravity CLI (agy)', icon: '🅐' },
 ];
 
 const REASONING_DIALECT_OPTIONS: { value: ReasoningDialect; label: string; hint: string }[] = [
@@ -201,6 +202,61 @@ function ClaudeAgentFields({
   );
 }
 
+// agy's knobs: the same CLI overrides, for a provider with no key at all.
+function AgyFields({
+  form,
+  patch,
+}: {
+  form: ApiDefinitionFormState;
+  patch: (fields: FormPatch) => void;
+}) {
+  return (
+    <>
+      <div className="mb-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600">
+        No API key. Runs the <code className="rounded bg-gray-100 px-1">agy</code> CLI on the server
+        host with whichever account it is signed in to. Server mode only. Tools, web search, file
+        attachments, and cloning or promoting minions (via{' '}
+        <code className="rounded bg-gray-100 px-1">agy</code> 1.5.23+{' '}
+        <code className="rounded bg-gray-100 px-1">session/fork</code>) work; mid-chat edits and
+        rollbacks remain disabled because <code className="rounded bg-gray-100 px-1">agy</code>{' '}
+        chats are append-only.
+      </div>
+      <label className={LABEL_CLASS}>agy Binary Path (Optional)</label>
+      <input
+        type="text"
+        className={`mb-1 ${INPUT_CLASS}`}
+        placeholder="agy"
+        value={form.binaryPath}
+        onChange={e => patch({ binaryPath: e.target.value })}
+      />
+      <p className="mb-4 text-xs text-gray-500">
+        Full path to an <code className="rounded bg-gray-100 px-1">agy</code> executable. Leave
+        empty to use the one on the server's PATH.
+      </p>
+      <label className={LABEL_CLASS}>Extra CLI Args (Optional)</label>
+      <input
+        type="text"
+        className="mb-1 w-full rounded-lg border border-gray-300 px-3 py-2 font-mono text-sm focus:border-blue-500 focus:ring-2 focus:ring-blue-500"
+        placeholder="--sandbox"
+        value={form.extraArgs}
+        onChange={e => patch({ extraArgs: e.target.value })}
+      />
+      <p className="mb-4 text-xs text-gray-500">
+        Appended to <code className="rounded bg-gray-100 px-1">agy acp</code>. Supports quoted
+        arguments (e.g.{' '}
+        <code className="rounded bg-gray-100 px-1">--flag &quot;value with spaces&quot;</code>).
+      </p>
+      <ModelListFields
+        builtInListName="agy models"
+        extraModelIds={form.extraModelIds}
+        modelListReplaced={form.modelsEndpointDisabled}
+        onExtraModelIdsChange={value => patch({ extraModelIds: value })}
+        onModelListReplacedChange={value => patch({ modelsEndpointDisabled: value })}
+      />
+    </>
+  );
+}
+
 function FlagField(props: {
   label: string;
   checked: boolean;
@@ -230,33 +286,37 @@ function AdvancedFields({
   form: ApiDefinitionFormState;
   patch: (fields: FormPatch) => void;
 }) {
-  const isChatgptSubscription = form.apiType === 'chatgpt-subscription';
+  const isSubscriptionProvider = hidesProviderFields(form.apiType);
   const shown = typeSpecificAdvancedFields(form.apiType);
   return (
     <>
-      <FlagField
-        label="Prune previous thinking blocks"
-        checked={form.pruneThinking}
-        onChange={value => patch({ pruneThinking: value })}
-      >
-        Strips thinking/reasoning from older messages. Enable if your provider rejects thinking
-        blocks.
-      </FlagField>
+      {shown.pruneThinking && (
+        <FlagField
+          label="Prune previous thinking blocks"
+          checked={form.pruneThinking}
+          onChange={value => patch({ pruneThinking: value })}
+        >
+          Strips thinking/reasoning from older messages. Enable if your provider rejects thinking
+          blocks.
+        </FlagField>
+      )}
 
-      <FlagField
-        label="Prune empty text blocks"
-        checked={form.pruneEmptyText}
-        onChange={value => patch({ pruneEmptyText: value })}
-      >
-        Removes empty text blocks from older messages.
-      </FlagField>
+      {shown.pruneEmptyText && (
+        <FlagField
+          label="Prune empty text blocks"
+          checked={form.pruneEmptyText}
+          onChange={value => patch({ pruneEmptyText: value })}
+        >
+          Removes empty text blocks from older messages.
+        </FlagField>
+      )}
 
       <FlagField
         label="Subscription service"
         checked={form.isSubscription}
         onChange={value => patch({ isSubscription: value })}
       >
-        {isChatgptSubscription
+        {isSubscriptionProvider
           ? 'Track all usage as $0. Off (default) keeps API-list prices so the totals show what this usage would have cost per token.'
           : 'Flat-rate subscription — all usage is tracked as $0.'}
       </FlagField>
@@ -307,14 +367,43 @@ function AdvancedFields({
         Catches degenerate responses from unreliable providers.
       </FlagField>
 
+      {shown.useServerSideFallbacks && (
+        <FlagField
+          label="Enable server-side fallbacks"
+          checked={form.useServerSideFallbacks}
+          onChange={value => patch({ useServerSideFallbacks: value })}
+        >
+          Sends <code className="rounded bg-gray-100 px-1">fallbacks: "default"</code> with beta{' '}
+          <code className="rounded bg-gray-100 px-1">server-side-fallback-2026-07-01</code> so
+          Anthropic can hand declined requests to a fallback model. Ignored on Bedrock endpoints.
+        </FlagField>
+      )}
+
       {shown.treatFallbackAsError && (
         <FlagField
           label="Treat fallback as error"
           checked={form.treatFallbackAsError}
           onChange={value => patch({ treatFallbackAsError: value })}
         >
-          Surfaces an error when the SDK hands the request to a different model (a fallback block).
-          Off shows an inline notice instead and keeps the response.
+          Surfaces an error when the provider hands the request to a different model (a fallback
+          block or fallback iteration). Off shows an inline notice instead and keeps the response.
+        </FlagField>
+      )}
+
+      {shown.enableCacheDiagnostics && (
+        <FlagField
+          label="Enable prompt-cache diagnostics"
+          checked={form.enableCacheDiagnostics}
+          onChange={value => patch({ enableCacheDiagnostics: value })}
+        >
+          Requests server-side cache-miss diagnostics by sending the prior response ID (Anthropic{' '}
+          <code className="rounded bg-gray-100 px-1">cache-diagnosis-2026-04-07</code> or OpenAI
+          Responses{' '}
+          <code className="rounded bg-gray-100 px-1">
+            prompt_cache_options.comparison_response_id
+          </code>{' '}
+          on gpt-5.6+). Leave off for third-party gateways or older models that reject unknown
+          fields.
         </FlagField>
       )}
 
@@ -389,6 +478,7 @@ export default function ApiDefinitionForm({
   // chatgpt-subscription authenticates through the sign-in panel (no API key)
   // — only the CORS proxy (worker mode) and the custom model list still apply.
   const isChatgptSubscriptionForm = form.apiType === 'chatgpt-subscription';
+  const isAgyForm = form.apiType === 'agy';
   const hideProviderFields = hidesProviderFields(form.apiType);
 
   const handleSave = async () => {
@@ -591,6 +681,8 @@ export default function ApiDefinitionForm({
             apps on subscription sign-in but does not guarantee it; keep it to personal use.
           </div>
         )
+      ) : isAgyForm ? (
+        <AgyFields form={form} patch={patch} />
       ) : (
         <>
           <label className={LABEL_CLASS}>

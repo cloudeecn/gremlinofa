@@ -12,10 +12,11 @@ import type {
   ExportRow,
   PartialExportRow,
   QueryFilters,
+  QueryRow,
   RecordMetadata,
   StorageAdapter,
 } from '../../shared/services/storage/StorageAdapter';
-import { Tables } from '../../shared/services/storage/StorageAdapter';
+import { assertPageableFilters, Tables } from '../../shared/services/storage/StorageAdapter';
 
 interface StoredRecord {
   id: string;
@@ -41,6 +42,21 @@ function filterColumns(row: ExportRow, columns?: ColumnName[]): PartialExportRow
     }
   }
   return result;
+}
+
+/**
+ * Settles when the transaction commits. A request's `onsuccess` only says the
+ * operation was applied inside the transaction, which can still abort (quota
+ * at commit, a connection closed mid-flight) and roll the write back.
+ */
+function whenCommitted(transaction: IDBTransaction, failure: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onabort = () => {
+      const cause = transaction.error;
+      reject(new Error(cause ? `${failure}: ${cause.name}: ${cause.message}` : failure));
+    };
+  });
 }
 
 function persistStorage() {
@@ -156,14 +172,9 @@ export class IndexedDBAdapter implements StorageAdapter {
       unencryptedData: metadata.unencryptedData,
     };
 
-    return new Promise((resolve, reject) => {
-      const transaction = this.db!.transaction(table, 'readwrite');
-      const store = transaction.objectStore(table);
-      const request = store.put(record);
-
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(new Error(`Failed to save record: ${id}`));
-    });
+    const transaction = this.db.transaction(table, 'readwrite');
+    transaction.objectStore(table).put(record);
+    return whenCommitted(transaction, `Failed to save record: ${id}`);
   }
 
   async get(
@@ -196,13 +207,15 @@ export class IndexedDBAdapter implements StorageAdapter {
     });
   }
 
-  async query(
-    table: string,
-    filters?: QueryFilters
-  ): Promise<Array<{ encryptedData: string; unencryptedData?: string }>> {
+  async query(table: string, filters?: QueryFilters): Promise<QueryRow[]> {
     if (!this.db) {
       throw new Error('IndexedDB not initialized');
     }
+    assertPageableFilters(filters);
+    const limit = filters?.limit;
+    const before = filters?.before;
+    const paged = limit !== undefined;
+    const direction = paged || filters?.orderDirection !== 'asc' ? 'prev' : 'next';
 
     return new Promise((resolve, reject) => {
       const transaction = this.db!.transaction(table, 'readonly');
@@ -210,40 +223,46 @@ export class IndexedDBAdapter implements StorageAdapter {
 
       let request: IDBRequest;
 
-      // Use appropriate index based on filters
+      // Index cursors walk (index key, primary key), so 'prev' on a timestamp
+      // index is already the paged (timestamp DESC, id DESC) order.
       if (filters?.parentId) {
         const index = store.index('parentId_timestamp');
-        // Use bound() to match all records with this parentId regardless of timestamp
         const range = IDBKeyRange.bound(
-          [filters.parentId, ''], // Lower bound: parentId with min timestamp
-          [filters.parentId, '\uffff'], // Upper bound: parentId with max timestamp
+          [filters.parentId, ''],
+          [filters.parentId, before ? before.timestamp : '\uffff'],
           false,
           false
         );
-        request = index.openCursor(range, filters.orderDirection === 'asc' ? 'next' : 'prev');
-      } else if (filters?.orderBy === 'timestamp') {
+        request = index.openCursor(range, direction);
+      } else if (paged || filters?.orderBy === 'timestamp') {
         const index = store.index('timestamp');
-        request = index.openCursor(null, filters.orderDirection === 'asc' ? 'next' : 'prev');
+        const range = before ? IDBKeyRange.upperBound(before.timestamp) : null;
+        request = index.openCursor(range, direction);
       } else {
         request = store.openCursor();
       }
 
-      const results: Array<{ encryptedData: string; unencryptedData?: string }> = [];
+      const results: QueryRow[] = [];
 
       request.onsuccess = event => {
         const cursor = (event.target as IDBRequest).result as IDBCursorWithValue | null;
+        if (!cursor || (paged && results.length >= limit)) {
+          resolve(results);
+          return;
+        }
 
-        if (cursor) {
-          const record = cursor.value as StoredRecord;
-
+        const record = cursor.value as StoredRecord;
+        // Rows sharing the cursor's timestamp were partly served already.
+        const alreadyServed =
+          before !== undefined && record.timestamp === before.timestamp && record.id >= before.id;
+        if (!alreadyServed) {
           results.push({
             encryptedData: record.encryptedData,
             unencryptedData: record.unencryptedData,
+            ...(paged && { id: record.id, timestamp: record.timestamp }),
           });
-          cursor.continue();
-        } else {
-          resolve(results);
         }
+        cursor.continue();
       };
 
       request.onerror = () => reject(new Error(`Failed to query records in ${table}`));
@@ -255,14 +274,9 @@ export class IndexedDBAdapter implements StorageAdapter {
       throw new Error('IndexedDB not initialized');
     }
 
-    return new Promise((resolve, reject) => {
-      const transaction = this.db!.transaction(table, 'readwrite');
-      const store = transaction.objectStore(table);
-      const request = store.delete(id);
-
-      request.onsuccess = () => resolve();
-      request.onerror = () => reject(new Error(`Failed to delete record: ${id}`));
-    });
+    const transaction = this.db.transaction(table, 'readwrite');
+    transaction.objectStore(table).delete(id);
+    return whenCommitted(transaction, `Failed to delete record: ${id}`);
   }
 
   async deleteMany(table: string, filters: QueryFilters): Promise<void> {
@@ -270,12 +284,16 @@ export class IndexedDBAdapter implements StorageAdapter {
       throw new Error('IndexedDB not initialized');
     }
 
-    // Get all matching IDs first
     const ids = await this.queryIds(table, filters);
+    if (ids.length === 0) return;
 
-    // Delete each record
-    const promises = ids.map(id => this.delete(table, id));
-    await Promise.all(promises);
+    // One transaction: either every matching row goes or none does
+    const transaction = this.db.transaction(table, 'readwrite');
+    const store = transaction.objectStore(table);
+    for (const id of ids) {
+      store.delete(id);
+    }
+    return whenCommitted(transaction, `Failed to delete records in ${table}`);
   }
 
   async count(table: string, filters?: QueryFilters): Promise<number> {
@@ -349,23 +367,15 @@ export class IndexedDBAdapter implements StorageAdapter {
       throw new Error('IndexedDB not initialized');
     }
 
-    // Every table, including minion_chats and the vfs_* stores — a partial
-    // clear lets a stale VFS tree shadow a subsequently imported one.
+    // Every table, including minion_chats and the vfs_* stores, in one
+    // transaction — a partial clear lets a stale VFS tree shadow a
+    // subsequently imported one.
     const tables = Object.values(Tables);
-
-    const promises = tables.map(
-      table =>
-        new Promise<void>((resolve, reject) => {
-          const transaction = this.db!.transaction(table, 'readwrite');
-          const store = transaction.objectStore(table);
-          const request = store.clear();
-
-          request.onsuccess = () => resolve();
-          request.onerror = () => reject(new Error(`Failed to clear ${table}`));
-        })
-    );
-
-    await Promise.all(promises);
+    const transaction = this.db.transaction(tables, 'readwrite');
+    for (const table of tables) {
+      transaction.objectStore(table).clear();
+    }
+    return whenCommitted(transaction, 'Failed to clear storage');
   }
 
   /** Row limit per page (match remote backend) */
@@ -466,85 +476,57 @@ export class IndexedDBAdapter implements StorageAdapter {
       return { saved: 0, skipped: 0 };
     }
 
-    return new Promise((resolve, reject) => {
-      const transaction = this.db!.transaction(table, 'readwrite');
-      const store = transaction.objectStore(table);
+    const transaction = this.db.transaction(table, 'readwrite');
+    const store = transaction.objectStore(table);
 
-      let saved = 0;
-      let skipped = 0;
-      let pending = rows.length;
-      let failed: string | null = null;
+    let saved = 0;
+    let skipped = 0;
+    // An unhandled request error aborts the transaction; this names the row.
+    let failedRowId: string | null = null;
 
-      const checkComplete = () => {
-        if (pending === 0) {
-          if (failed) {
-            reject(new Error(`Failed to batch save to ${table}: row '${failed}' write failed`));
-          } else {
-            resolve({ saved, skipped });
-          }
+    const put = (row: BatchSaveRow) => {
+      const putRequest = store.put({
+        id: row.id,
+        encryptedData: row.encryptedData,
+        timestamp: row.timestamp,
+        parentId: row.parentId,
+        unencryptedData: row.unencryptedData,
+      });
+      putRequest.onsuccess = () => {
+        saved++;
+      };
+      putRequest.onerror = () => {
+        failedRowId ??= row.id;
+      };
+    };
+
+    for (const row of rows) {
+      if (!skipExisting) {
+        put(row);
+        continue;
+      }
+      const getRequest = store.get(row.id);
+      getRequest.onsuccess = () => {
+        if (getRequest.result) {
+          skipped++;
+        } else {
+          put(row);
         }
       };
+      getRequest.onerror = () => {
+        failedRowId ??= row.id;
+      };
+    }
 
-      for (const row of rows) {
-        if (skipExisting) {
-          // Check existence first
-          const getRequest = store.get(row.id);
-          getRequest.onsuccess = () => {
-            if (getRequest.result) {
-              // Record exists, skip
-              skipped++;
-              pending--;
-              checkComplete();
-            } else {
-              // Record doesn't exist, insert
-              const putRequest = store.put({
-                id: row.id,
-                encryptedData: row.encryptedData,
-                timestamp: row.timestamp,
-                parentId: row.parentId,
-                unencryptedData: row.unencryptedData,
-              });
-              putRequest.onsuccess = () => {
-                saved++;
-                pending--;
-                checkComplete();
-              };
-              putRequest.onerror = () => {
-                failed ??= row.id;
-                pending--;
-                checkComplete();
-              };
-            }
-          };
-          getRequest.onerror = () => {
-            failed ??= row.id;
-            pending--;
-            checkComplete();
-          };
-        } else {
-          // Upsert mode - just put
-          const putRequest = store.put({
-            id: row.id,
-            encryptedData: row.encryptedData,
-            timestamp: row.timestamp,
-            parentId: row.parentId,
-            unencryptedData: row.unencryptedData,
-          });
-          putRequest.onsuccess = () => {
-            saved++;
-            pending--;
-            checkComplete();
-          };
-          putRequest.onerror = () => {
-            failed ??= row.id;
-            pending--;
-            checkComplete();
-          };
-        }
-      }
-
-      transaction.onerror = () => reject(new Error(`Failed to batch save to ${table}`));
-    });
+    try {
+      await whenCommitted(transaction, `Failed to batch save to ${table}`);
+    } catch (e) {
+      if (failedRowId === null) throw e;
+      throw new Error(`Failed to batch save to ${table}: row '${failedRowId}' write failed`, {
+        cause: e,
+      });
+    }
+    return { saved, skipped };
   }
 
   /**

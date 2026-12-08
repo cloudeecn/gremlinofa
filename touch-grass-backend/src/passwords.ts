@@ -24,13 +24,17 @@ const MAX_KEY_BYTES = 256;
 
 const DUMMY_SALT = Buffer.alloc(SALT_BYTES, 0x5a);
 
-interface ScryptParams {
+export interface ScryptParams {
   N: number;
   r: number;
   p: number;
 }
 
-const CURRENT_PARAMS: ScryptParams = { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P };
+export const DEFAULT_SCRYPT_PARAMS: Readonly<ScryptParams> = {
+  N: SCRYPT_N,
+  r: SCRYPT_R,
+  p: SCRYPT_P,
+};
 
 /** The memory OpenSSL needs for these parameters; it refuses to run when `maxmem` is lower. */
 function scryptMemoryBytes({ N, r, p }: ScryptParams): number {
@@ -57,14 +61,17 @@ function scrypt(
 }
 
 /** `scrypt$N$r$p$<salt>$<hash>`, salt and hash in base64url. */
-export async function hashPassword(password: string): Promise<string> {
+export async function hashPassword(
+  password: string,
+  params: ScryptParams = DEFAULT_SCRYPT_PARAMS
+): Promise<string> {
   const salt = crypto.randomBytes(SALT_BYTES);
-  const key = await scrypt(password, salt, KEY_BYTES, CURRENT_PARAMS);
+  const key = await scrypt(password, salt, KEY_BYTES, params);
   return [
     'scrypt',
-    SCRYPT_N,
-    SCRYPT_R,
-    SCRYPT_P,
+    params.N,
+    params.r,
+    params.p,
     salt.toString('base64url'),
     key.toString('base64url'),
   ].join('$');
@@ -109,12 +116,13 @@ function parseHash(encoded: string): ParsedHash | null {
  */
 export async function verifyPassword(
   password: string,
-  encoded: string | undefined
+  encoded: string | undefined,
+  dummyParams: ScryptParams = DEFAULT_SCRYPT_PARAMS
 ): Promise<boolean> {
   const parsed = encoded === undefined ? null : parseHash(encoded);
   const key = parsed && (await scryptUnlessRefused(password, parsed));
   if (!parsed || !key) {
-    await scrypt(password, DUMMY_SALT, KEY_BYTES, CURRENT_PARAMS);
+    await scrypt(password, DUMMY_SALT, KEY_BYTES, dummyParams);
     return false;
   }
   return crypto.timingSafeEqual(key, parsed.key);

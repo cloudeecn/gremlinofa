@@ -21,6 +21,7 @@ import type { UnifiedStorage } from '../services/storage/unifiedStorage';
 import type { APIDefinition, Chat, Model, Project, VfsAdapterFactory } from '../protocol/types';
 import type { BackendDeps } from './backendDeps';
 import { ProtocolError } from './GremlinServer';
+import { canUseAgy } from '../protocol/apiDefinition';
 import { shouldForkSession } from './lib/claudeAgentSessionSharing';
 import { resolveChatAgentSettings } from './lib/resolveChatAgentConfig';
 
@@ -66,6 +67,24 @@ export async function loadChatLoopContext(
   const apiDef = await storage.getAPIDefinition(effectiveApiDefId);
   if (!apiDef) {
     throw new ProtocolError('INVALID_PARAMS', `API definition ${effectiveApiDefId} not found`);
+  }
+  if (apiDef.apiType === 'agy') {
+    if (chat.agyUnavailable) {
+      throw new ProtocolError(
+        'INVALID_PARAMS',
+        'This chat was forked mid-history from an agy conversation, and agy cannot rewind to an earlier message. Pick another model.'
+      );
+    }
+    const messages = await storage.getMessages(chatId);
+    if (!canUseAgy(chat, messages)) {
+      const hasAgyLineage = !!(chat.agySessionId || chat.agyForkFromSessionId);
+      throw new ProtocolError(
+        'INVALID_PARAMS',
+        hasAgyLineage
+          ? 'This agy chat has replies from another provider that agy never saw, so switching back to agy would drop them. Pick another model.'
+          : 'This chat already has replies from another provider, and agy cannot continue a conversation it did not start. Pick another model.'
+      );
+    }
   }
 
   const effectiveModelId = chat.modelId ?? project.modelId;
@@ -157,6 +176,8 @@ export async function buildAgenticLoopOptionsForContext(
     toolOptions,
     disableStream: project.disableStream ?? false,
     useAnthropicOneHourCache: project.useAnthropicOneHourCache ?? false,
+    useGptPromptCacheBreakpoints: project.useGptPromptCacheBreakpoints ?? false,
+    gptCacheTtl: project.gptCacheTtl,
     noLineNumbers: project.noLineNumbers,
     cacheRoutingScope: project.cacheRoutingScope,
     flexTierEnabled: !!(project.flexTierEnabled && apiDef.advancedSettings?.flexTierSupported),
@@ -179,6 +200,8 @@ export async function buildAgenticLoopOptionsForContext(
     claudeAgentSessionId: chat.claudeAgentSessionId,
     claudeAgentResumeAt: chat.claudeAgentResumeAt,
     claudeAgentForkSession: shouldForkSession(chat),
+    agySessionId: chat.agySessionId,
+    agyForkFromSessionId: chat.agyForkFromSessionId,
     signal,
     loopId,
     parentLoopId,

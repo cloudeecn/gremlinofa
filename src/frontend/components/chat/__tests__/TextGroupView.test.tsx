@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, fireEvent } from '@testing-library/react';
 import TextGroupView from '../TextGroupView';
 import type {
   TextRenderBlock,
@@ -18,14 +18,27 @@ vi.mock('../../../lib/markdownRenderer', () => ({
     renderMarkdownSafe(content, options),
 }));
 
-// Mock clipboard API
+// Mock clipboard API (restored in afterEach for isolation safety)
 const mockWriteText = vi.fn().mockResolvedValue(undefined);
-Object.defineProperty(navigator, 'clipboard', {
-  value: { writeText: mockWriteText },
-  writable: true,
-});
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
 
 describe('TextGroupView', () => {
+  beforeEach(() => {
+    mockWriteText.mockReset().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: mockWriteText },
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
+  });
   describe('basic rendering', () => {
     it('renders nothing when blocks array is empty', () => {
       const { container } = render(<TextGroupView blocks={[]} />);
@@ -276,9 +289,11 @@ describe('TextGroupView', () => {
       const { container } = render(<TextGroupView blocks={[codeBlock]} />);
       const copyButton = container.querySelector<HTMLElement>('.code-copy-button')!;
 
-      fireEvent.click(copyButton);
+      await act(async () => {
+        fireEvent.click(copyButton);
+      });
 
-      await waitFor(() => expect(copyButton).toHaveTextContent('✓'));
+      expect(copyButton).toHaveTextContent('✓');
       expect(mockWriteText).toHaveBeenCalledWith('console.log(1)');
       expect(copyButton).toHaveClass('copied');
     });
@@ -288,9 +303,11 @@ describe('TextGroupView', () => {
       const { container } = render(<TextGroupView blocks={[codeBlock]} />);
       const copyButton = container.querySelector<HTMLElement>('.code-copy-button')!;
 
-      fireEvent.click(copyButton);
+      await act(async () => {
+        fireEvent.click(copyButton);
+      });
 
-      await waitFor(() => expect(copyButton).toHaveTextContent('✗'));
+      expect(copyButton).toHaveTextContent('✗');
       expect(copyButton).toHaveClass('failed');
     });
 

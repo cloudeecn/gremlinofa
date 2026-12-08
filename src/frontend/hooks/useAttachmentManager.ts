@@ -1,18 +1,21 @@
 /**
  * Hook for managing attachments - viewing, selecting, and deleting
- * Loads attachment sections grouped by chat, with lazy loading of image data
+ * Loads attachment sections grouped by chat, with lazy loading of attachment data
  */
 
 import { useCallback, useRef, useState } from 'react';
 import { gremlinClient } from '../client';
-import type { AttachmentSection } from '../../shared/protocol/types';
+import type { AttachmentKind, AttachmentSection } from '../../shared/protocol/types';
 
 export interface AttachmentWithData {
   id: string;
   messageId: string;
   timestamp: Date;
+  type: AttachmentKind;
   mimeType: string;
   data: string; // base64
+  filename?: string;
+  size?: number;
 }
 
 interface UseAttachmentManagerReturn {
@@ -110,8 +113,11 @@ export function useAttachmentManager(): UseAttachmentManagerReturn {
             id: att.id,
             messageId,
             timestamp: timestamps.get(att.id) ?? new Date(),
+            type: att.type,
             mimeType: att.mimeType,
             data: att.data,
+            filename: att.filename,
+            size: att.size,
           });
         }
       }

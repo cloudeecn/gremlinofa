@@ -1,3 +1,4 @@
+import { ownsToolLoop } from '../../protocol/apiDefinition';
 import { END_OF_FILES_MARKER, joinCarriedSections } from '../../protocol/carriedInjection';
 import { generateUniqueId } from '../../protocol/idGenerator';
 import type {
@@ -20,10 +21,10 @@ export function effectiveInjectionMode(
 ): InjectionMode {
   if (!requested || requested === 'inline') return 'inline';
   // mock-tool-call operates at the message level, not content block level — passes
-  // through for every API except claude-agent, where the SDK owns the session
-  // history and synthetic tool_use/tool_result message pairs can't be sent.
+  // through for every API except claude-agent and agy, where the CLI owns the
+  // session history and synthetic tool_use/tool_result message pairs can't be sent.
   if (requested === 'mock-tool-call') {
-    return apiType === 'claude-agent' ? 'separate-block' : 'mock-tool-call';
+    return ownsToolLoop(apiType) ? 'separate-block' : 'mock-tool-call';
   }
   if (requested === 'as-file') {
     // claude-agent is deliberately absent: whether the CLI passes document

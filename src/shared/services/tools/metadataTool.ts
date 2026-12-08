@@ -104,11 +104,10 @@ async function* executeMetadata(
       const rawCount = (input.count as number | undefined) ?? DEFAULT_LIST_COUNT;
       const count = Math.max(1, Math.min(MAX_LIST_COUNT, Math.floor(rawCount)));
 
-      const [chats, project] = await Promise.all([
-        context.storage.getChats(context.projectId),
+      const [{ chats: recent }, project] = await Promise.all([
+        context.storage.getChatsPage(context.projectId, { limit: count }),
         context.storage.getProject(context.projectId),
       ]);
-      const recent = chats.slice(0, count);
 
       if (recent.length === 0) {
         return { content: 'No chats in this project.' };
@@ -160,7 +159,7 @@ export const metadataTool: ClientSideTool = {
   displaySubtitle: 'Set chat title/summary, list recent chats',
   // Its only side-effect signal is `chatMetadata`, which the claude-agent
   // bridge collects and applies after the SDK turn (see claudeAgentClient).
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
 
   description:
     'Manage chat metadata. Commands: update_chat_metadata (set title and/or summary for the current chat — only provided fields are updated, empty string clears the field), list_recent_chats (list titles and summaries of recent chats in this project).',

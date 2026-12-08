@@ -60,15 +60,26 @@ export async function copyFileContents(src: string, dst: string): Promise<void> 
 }
 
 /**
- * Copy `src` to `dst` without pulling its bytes into JS.
+ * Skip `fs.copyFile` / `COPYFILE_FICLONE` below this size. On OpenZFS 2.2+,
+ * Linux's `copy_file_range()` (used by libuv even without `COPYFILE_FICLONE`)
+ * invokes `zfs_clone_range()`, which blocks on `txg_wait_synced()` for dirty
+ * blocks (hundreds of ms per call). Files below a single 128 KiB ZFS record
+ * gain nothing from block sharing and are faster to read + write directly.
+ */
+export const FICLONE_MIN_BYTES = 128 * 1024;
+
+/**
+ * Copy `src` to `dst` without pulling large files into JS.
  *
- * `COPYFILE_FICLONE` makes this a reflink on copy-on-write filesystems
- * (btrfs, XFS with reflink, bcachefs, OpenZFS 2.2+): the copy shares blocks
- * with the source, and a later in-place append to either allocates only the
- * new blocks — so a version snapshot costs metadata, not file size.
- * Elsewhere libuv falls back to an in-kernel copy. A hard link would be
- * cheaper still but wrong: appends and outside editors write the live inode
- * in place, which would rewrite the "saved" version too.
+ * Below `FICLONE_MIN_BYTES`, copies directly via `copyFileContents` to avoid
+ * `copy_file_range()` / OpenZFS TXG-sync stalls on small freshly written files.
+ * At or above `FICLONE_MIN_BYTES`, `COPYFILE_FICLONE` makes this a reflink on
+ * copy-on-write filesystems (btrfs, XFS with reflink, bcachefs, OpenZFS 2.2+):
+ * the copy shares blocks with the source, and a later in-place append to either
+ * allocates only the new blocks — so a version snapshot costs metadata, not
+ * file size. A hard link would be cheaper still but wrong: appends and outside
+ * editors write the live inode in place, which would rewrite the "saved"
+ * version too.
  *
  * `COPYFILE_EXCL` keeps clear of the fchmod hazard described on
  * `copyFileContents`: the fast path only ever writes a file it created. An
@@ -76,6 +87,11 @@ export async function copyFileContents(src: string, dst: string): Promise<void> 
  * version numbering) gets the inode-preserving truncating write instead.
  */
 export async function cloneFile(src: string, dst: string): Promise<void> {
+  const { size } = await fs.stat(src);
+  if (size < FICLONE_MIN_BYTES) {
+    await copyFileContents(src, dst);
+    return;
+  }
   try {
     await fs.copyFile(src, dst, fsConstants.COPYFILE_EXCL | fsConstants.COPYFILE_FICLONE);
   } catch (e) {
@@ -101,6 +117,50 @@ export async function saveVersion(filePath: string): Promise<number> {
   await cloneFile(filePath, path.join(vd, String(meta.currentVersion)));
   await writeMeta(filePath, meta);
   return meta.currentVersion;
+}
+
+export interface FileHistory {
+  /** Live file content, which is also the content of version `version`. */
+  content: Uint8Array;
+  /** Current version number. 0 writes an unversioned file: no `.ver` directory. */
+  version: number;
+  /** ms; lands in `meta.json`, the only place a creation time survives. */
+  createdAt: number;
+  /** ms; mtime of the live file and of its current version snapshot. */
+  updatedAt: number;
+  /** Older versions. Numbers are kept as given, so gaps are fine. */
+  versions: Array<{ version: number; createdAt: number; content: Uint8Array }>;
+}
+
+/**
+ * Write a file together with its version history, stamping every mtime from
+ * the history instead of the clock. `listVersions` reports a version's mtime
+ * as its `createdAt`, so this is what keeps a restored history accurate.
+ *
+ * For restoring into a path nothing else is writing: it takes no file lock.
+ * Writing into the parent directory moves that directory's mtime; callers
+ * that care set directory times after all their files are in.
+ */
+export async function writeFileHistory(filePath: string, history: FileHistory): Promise<void> {
+  const updatedAt = new Date(history.updatedAt);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, history.content);
+  await fs.utimes(filePath, updatedAt, updatedAt);
+  if (history.version < 1) return;
+
+  const vd = verDir(filePath);
+  await fs.mkdir(vd, { recursive: true });
+  for (const older of history.versions) {
+    if (older.version === history.version) continue;
+    const versionPath = path.join(vd, String(older.version));
+    const createdAt = new Date(older.createdAt);
+    await fs.writeFile(versionPath, older.content);
+    await fs.utimes(versionPath, createdAt, createdAt);
+  }
+  const currentPath = path.join(vd, String(history.version));
+  await cloneFile(filePath, currentPath);
+  await fs.utimes(currentPath, updatedAt, updatedAt);
+  await writeMeta(filePath, { currentVersion: history.version, createdAt: history.createdAt });
 }
 
 /**

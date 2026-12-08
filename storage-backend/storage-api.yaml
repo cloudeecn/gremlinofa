@@ -62,6 +62,11 @@ paths:
       description: |
         Retrieves records from the specified table. Supports filtering by parentId and sorting.
         Returns an array of records (potentially empty if you haven't stored anything yet).
+
+        Pass `limit` to page through a big table like a civilized person: results come newest
+        first, ordered by `(timestamp, id)` descending, and each record also carries its `id`
+        and `timestamp`. Feed the last record's pair back as `beforeTimestamp` + `beforeId`
+        for the next page. A page shorter than `limit` is the last one.
       operationId: queryRecords
       tags:
         - Records
@@ -70,6 +75,9 @@ paths:
         - $ref: '#/components/parameters/ParentId'
         - $ref: '#/components/parameters/OrderBy'
         - $ref: '#/components/parameters/OrderDirection'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/BeforeTimestamp'
+        - $ref: '#/components/parameters/BeforeId'
       responses:
         '200':
           description: Array of matching records
@@ -463,9 +471,15 @@ components:
           - models_cache
           - projects
           - chats
+          - minion_chats
           - messages
           - attachments
+          - memories
+          - memory_journals
           - app_metadata
+          - vfs_meta
+          - vfs_files
+          - vfs_versions
 
     RecordId:
       name: id
@@ -506,7 +520,42 @@ components:
         enum:
           - asc
           - desc
-        default: asc
+        default: desc
+
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: |
+        Page size. Turns on keyset paging: newest first by `(timestamp, id)`, and every
+        record in the response includes `id` and `timestamp`. Can't be combined with
+        `orderDirection=asc`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+
+    BeforeTimestamp:
+      name: beforeTimestamp
+      in: query
+      required: false
+      description: |
+        Paging cursor: the `timestamp` of the last record of the previous page.
+        Requires `limit` and `beforeId`.
+      schema:
+        type: string
+      example: '2026-11-16T09:30:00.000Z'
+
+    BeforeId:
+      name: beforeId
+      in: query
+      required: false
+      description: |
+        Paging cursor: the `id` of the last record of the previous page.
+        Requires `limit` and `beforeTimestamp`.
+      schema:
+        type: string
+      example: chat_abc123xyz
 
     Columns:
       name: columns
@@ -570,6 +619,14 @@ components:
           type: string
           description: Unencrypted metadata, if any was stored
           example: '{"version": 1}'
+        id:
+          type: string
+          description: Record ID. Only present on paged queries (`limit`)
+          example: chat_abc123xyz
+        timestamp:
+          type: string
+          description: Record timestamp. Present on single-record gets and paged queries (`limit`)
+          example: '2026-11-16T09:30:00.000Z'
 
     CountResponse:
       type: object

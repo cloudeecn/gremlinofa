@@ -5,6 +5,7 @@ import type { Config } from './config.js';
 import { apiErrorHandler, apiNotFound, createApiRouter } from './apiRoutes.js';
 import { classifyError } from './httpErrors.js';
 import { createApiAuth, createAuthFailureLimiter, createCors } from './middleware.js';
+import type { ScryptParams } from './passwords.js';
 import type { PollRegistry } from './pollManager.js';
 import { createWebRouter } from './webRoutes.js';
 
@@ -24,11 +25,24 @@ const fallbackErrorHandler: ErrorRequestHandler = (err, req, res, next) => {
   res.status(status).type('text/plain').send(message);
 };
 
+export interface CreateAppOptions {
+  /** Overrides AUTH_FAILURE_LIMIT for both /api and /web; defaults to the production cap. */
+  authFailureLimit?: number;
+  /** Overrides the web login backoff clock; defaults to Date.now. */
+  now?: () => number;
+  /** Overrides the scrypt cost for web passwords; defaults to DEFAULT_SCRYPT_PARAMS. */
+  scryptParams?: ScryptParams;
+}
+
 /**
  * Builds the Express app. Expects initDatabase() to have run; does not listen. `polls` holds
  * this app's long-poll waiters; hand the same registry to createShutdownHandler.
  */
-export function createApp(appConfig: Config, polls: PollRegistry): Express {
+export function createApp(
+  appConfig: Config,
+  polls: PollRegistry,
+  options: CreateAppOptions = {}
+): Express {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', appConfig.trustProxy);
@@ -49,7 +63,7 @@ export function createApp(appConfig: Config, polls: PollRegistry): Express {
       res.status(429).json({
         error: `Too many wrong API passwords from this address. Try again in ${seconds} seconds.`,
       });
-    }),
+    }, options.authFailureLimit),
     createApiAuth(appConfig.apiPassword),
     express.json({ limit: '10mb' }),
     createApiRouter({ pollTimeoutMs: appConfig.pollTimeoutMs, polls })
@@ -65,6 +79,9 @@ export function createApp(appConfig: Config, polls: PollRegistry): Express {
       webAdminUsername: appConfig.webAdminUsername,
       staticDir: STATIC_DIR,
       polls,
+      authFailureLimit: options.authFailureLimit,
+      now: options.now,
+      scryptParams: options.scryptParams,
     })
   );
 

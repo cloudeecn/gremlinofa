@@ -1,14 +1,101 @@
-import type { APIDefinition } from './types';
+import type { APIDefinition, APIType, MessageRole, MessageStopReason } from './types';
 
 /**
  * Whether an API definition works with an empty `apiKey`: local providers
- * (Ollama, LM Studio) and claude-agent, where an empty key falls back to the
- * host `claude` CLI's own credentials. Gates every "is this definition
+ * (Ollama, LM Studio), claude-agent, where an empty key falls back to the
+ * host `claude` CLI's own credentials, and agy, which never takes a key (the
+ * host `agy` CLI holds the sign-in). Gates every "is this definition
  * configured?" check (model discovery, selector warnings, status badges) so
  * keyless claude-agent definitions aren't treated as unconfigured.
  */
 export function apiKeyOptional(def: Pick<APIDefinition, 'isLocal' | 'apiType'>): boolean {
-  return !!def.isLocal || def.apiType === 'claude-agent' || def.apiType === 'chatgpt-subscription';
+  return (
+    !!def.isLocal ||
+    def.apiType === 'claude-agent' ||
+    def.apiType === 'chatgpt-subscription' ||
+    def.apiType === 'agy'
+  );
+}
+
+/** Definitions that run a CLI on the server host and take `binaryPath` / `extraArgs`. */
+export function usesHostCli(apiType: APIType): boolean {
+  return apiType === 'claude-agent' || apiType === 'agy';
+}
+
+/**
+ * Providers whose CLI runs the whole multi-tool turn itself. Our tools reach
+ * them through an MCP bridge and the agentic loop never dispatches a tool, so
+ * loop-control signals (return value, DUMMY hook) apply after the turn.
+ */
+export function ownsToolLoop(apiType: string): boolean {
+  return apiType === 'claude-agent' || apiType === 'agy';
+}
+
+/** Minimal chat projection needed to decide whether `agy` may run a chat. */
+export interface AgyAvailabilityChat {
+  agyUnavailable?: boolean;
+  agySessionId?: string;
+  agyForkFromSessionId?: string;
+}
+
+/** Minimal message projection needed to detect non-`agy` history in a chat. */
+export interface AgyHistoryMessage {
+  role: MessageRole;
+  content: {
+    modelFamily?: APIType;
+    stopReason?: MessageStopReason;
+    content?: string;
+  };
+}
+
+function isSubstantiveAssistantTurn(message: AgyHistoryMessage): boolean {
+  if (message.role !== 'assistant') return false;
+  // Synthetic DUMMY hook messages are not another provider's replies.
+  if (message.content.modelFamily === 'ds01-dummy-system') return false;
+  // An empty error bubble (e.g. a failed first attempt before any output)
+  // carries no reply that agy would silently drop.
+  if (message.content.stopReason === 'error' && !message.content.content) return false;
+  return true;
+}
+
+/**
+ * Whether `messages` contains any substantive assistant turn produced by a
+ * provider other than `agy`. `agy` owns conversation history on its side and
+ * only sends the latest user message, so continuing on `agy` after non-`agy`
+ * turns would silently drop them.
+ */
+export function hasNonAgyHistory(messages: readonly AgyHistoryMessage[]): boolean {
+  return messages.some(
+    message => isSubstantiveAssistantTurn(message) && message.content.modelFamily !== 'agy'
+  );
+}
+
+/**
+ * Whether the agy provider may run this chat.
+ *
+ * `agy` keeps the conversation on its side and only ever receives the latest
+ * user message, so it cannot run on:
+ * - a mid-history fork marked `agyUnavailable`,
+ * - a chat without `agySessionId` or `agyForkFromSessionId` that already has
+ *   stored assistant turns,
+ * - an `agy` chat that has received assistant turns from another provider.
+ *
+ * `messages` is optional so callers with only the `Chat` record keep the
+ * static `agyUnavailable` check; callers with the transcript pass `messages`
+ * to enforce the provider-switch guards too.
+ */
+export function canUseAgy(
+  chat: AgyAvailabilityChat,
+  messages?: readonly AgyHistoryMessage[]
+): boolean {
+  if (chat.agyUnavailable) return false;
+  if (!messages) return true;
+
+  const hasAgyLineage = !!(chat.agySessionId || chat.agyForkFromSessionId);
+  if (!hasAgyLineage) {
+    return !messages.some(isSubstantiveAssistantTurn);
+  }
+  return !hasNonAgyHistory(messages);
 }
 
 /**

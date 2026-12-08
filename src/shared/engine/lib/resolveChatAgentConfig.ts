@@ -10,6 +10,7 @@
  * knobs rather than agent identity. Do not re-derive this list; extend it here
  * with a reason if it ever changes:
  *   `preFillResponse`, `disableStream`, `useAnthropicOneHourCache`,
+ *   `useGptPromptCacheBreakpoints`, `gptCacheTtl`,
  *   `noLineNumbers`, `cacheRoutingScope`,
  *   `reasoningSummary`, `flexTierEnabled`, `toolOptions`.
  *

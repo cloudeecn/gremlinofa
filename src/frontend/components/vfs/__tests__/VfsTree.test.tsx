@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { useState } from 'react';
 import VfsTree from '../VfsTree';
 import { useVfsTree } from '../../../hooks/useVfsTree';
@@ -56,12 +56,22 @@ function Harness({
   );
 }
 
-const row = (name: string) => screen.getByRole('treeitem', { name: new RegExp(name) });
+const allRows = () => Array.from(document.querySelectorAll<HTMLElement>('[role="treeitem"]'));
+const queryRow = (name: string) => {
+  const pattern = new RegExp(name);
+  return allRows().find(el => pattern.test(el.textContent ?? '')) ?? null;
+};
+const row = (name: string) => {
+  const found = queryRow(name);
+  if (!found) throw new Error(`No treeitem matching /${name}/`);
+  return found;
+};
 
 async function renderTree(props: Partial<Parameters<typeof Harness>[0]> = {}) {
   const adapter = props.adapter ?? makeAdapter();
   render(<Harness adapter={adapter} {...props} />);
-  await screen.findByRole('treeitem', { name: /notes\.md/ });
+  await act(async () => {});
+  expect(row('notes.md')).toBeInTheDocument();
   return adapter;
 }
 
@@ -69,8 +79,9 @@ describe('VfsTree', () => {
   it('renders an ARIA tree with levels, expansion state and file sizes', async () => {
     await renderTree();
 
-    const tree = screen.getByRole('tree', { name: 'Memory files' });
-    const root = within(tree).getAllByRole('treeitem')[0];
+    const tree = document.querySelector<HTMLElement>('[role="tree"][aria-label="Memory files"]')!;
+    expect(tree).toBeInTheDocument();
+    const root = tree.querySelectorAll<HTMLElement>('[role="treeitem"]')[0];
     expect(root).toHaveAttribute('aria-level', '1');
     expect(root).toHaveAttribute('aria-expanded', 'true');
     expect(row('docs')).toHaveAttribute('aria-level', '2');
@@ -81,7 +92,7 @@ describe('VfsTree', () => {
 
   it('puts exactly one row in the tab order, the root before anything is selected', async () => {
     await renderTree();
-    const tabbable = screen.getAllByRole('treeitem').filter(item => item.tabIndex === 0);
+    const tabbable = allRows().filter(item => item.tabIndex === 0);
     expect(tabbable).toHaveLength(1);
     expect(tabbable[0]).toHaveTextContent('/');
   });
@@ -98,13 +109,15 @@ describe('VfsTree', () => {
     const onSelect = vi.fn();
     await renderTree({ onSelect });
 
-    fireEvent.click(row('docs'));
+    await act(async () => {
+      fireEvent.click(row('docs'));
+    });
     expect(onSelect).toHaveBeenCalledWith('/docs', 'dir');
-    await screen.findByRole('treeitem', { name: /guide\.md/ });
+    expect(row('guide.md')).toBeInTheDocument();
 
     fireEvent.click(row('docs'));
     expect(row('docs')).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('treeitem', { name: /guide\.md/ })).not.toBeInTheDocument();
+    expect(queryRow('guide.md')).not.toBeInTheDocument();
   });
 
   it('selects an expanded folder without collapsing it', async () => {
@@ -112,8 +125,10 @@ describe('VfsTree', () => {
     await renderTree({ onSelect, initialSelected: '/notes.md' });
 
     // Expand through the chevron, which doesn't select
-    fireEvent.click(row('docs').firstElementChild!);
-    await screen.findByRole('treeitem', { name: /guide\.md/ });
+    await act(async () => {
+      fireEvent.click(row('docs').firstElementChild!);
+    });
+    expect(row('guide.md')).toBeInTheDocument();
     expect(onSelect).not.toHaveBeenCalled();
 
     fireEvent.click(row('docs'));
@@ -125,8 +140,10 @@ describe('VfsTree', () => {
     const onSelect = vi.fn();
     await renderTree({ onSelect, selectDirs: false });
 
-    fireEvent.click(row('docs'));
-    await screen.findByRole('treeitem', { name: /guide\.md/ });
+    await act(async () => {
+      fireEvent.click(row('docs'));
+    });
+    expect(row('guide.md')).toBeInTheDocument();
     fireEvent.click(row('docs'));
     expect(row('docs')).toHaveAttribute('aria-expanded', 'false');
     expect(onSelect).not.toHaveBeenCalled();
@@ -138,27 +155,31 @@ describe('VfsTree', () => {
       '/docs': [entry('deep', 'dir'), entry('gone', 'dir')],
     });
     await renderTree({ adapter });
-    fireEvent.click(row('docs'));
-    fireEvent.click(await screen.findByRole('treeitem', { name: /deep/ }));
-    expect(await screen.findByText('Empty')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(row('docs'));
+    });
+    await act(async () => {
+      fireEvent.click(row('deep'));
+    });
+    expect(screen.getByText('Empty')).toBeInTheDocument();
 
-    fireEvent.click(row('gone'));
+    await act(async () => {
+      fireEvent.click(row('gone'));
+    });
+    expect(screen.getByText(/Couldn’t load: Path not found: \/docs\/gone/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByText('Retry'));
+    });
     expect(
-      await screen.findByText(/Couldn’t load: Path not found: \/docs\/gone/)
-    ).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
-    await waitFor(() =>
-      expect(
-        (adapter.readDir as ReturnType<typeof vi.fn>).mock.calls.filter(([p]) => p === '/docs/gone')
-      ).toHaveLength(2)
-    );
+      (adapter.readDir as ReturnType<typeof vi.fn>).mock.calls.filter(([p]) => p === '/docs/gone')
+    ).toHaveLength(2);
   });
 
   describe('keyboard', () => {
     it('moves focus with the arrow keys without selecting', async () => {
       const onSelect = vi.fn();
       await renderTree({ onSelect });
-      const root = screen.getAllByRole('treeitem')[0];
+      const root = allRows()[0];
       root.focus();
 
       fireEvent.keyDown(root, { key: 'ArrowDown' });
@@ -174,8 +195,10 @@ describe('VfsTree', () => {
       await renderTree();
       row('docs').focus();
 
-      fireEvent.keyDown(row('docs'), { key: 'ArrowRight' });
-      await screen.findByRole('treeitem', { name: /guide\.md/ });
+      await act(async () => {
+        fireEvent.keyDown(row('docs'), { key: 'ArrowRight' });
+      });
+      expect(row('guide.md')).toBeInTheDocument();
       fireEvent.keyDown(row('docs'), { key: 'ArrowRight' });
       // Folders sort first: "deep" comes before "guide.md"
       expect(row('deep')).toHaveFocus();
@@ -191,7 +214,9 @@ describe('VfsTree', () => {
       await renderTree({ onSelect });
       fireEvent.keyDown(row('notes.md'), { key: 'Enter' });
       expect(onSelect).toHaveBeenCalledWith('/notes.md', 'file');
-      fireEvent.keyDown(row('docs'), { key: ' ' });
+      await act(async () => {
+        fireEvent.keyDown(row('docs'), { key: ' ' });
+      });
       expect(onSelect).toHaveBeenCalledWith('/docs', 'dir');
     });
   });

@@ -35,16 +35,23 @@ import {
   CEK_ORACLE_KEY,
 } from '../services/storage/unifiedStorage';
 import { EncryptionCore } from '../services/encryption/encryptionCore';
-import { Tables, type StorageAdapter } from '../services/storage/StorageAdapter';
+import { Tables, type QueryCursor, type StorageAdapter } from '../services/storage/StorageAdapter';
 import type { StorageConfig } from '../protocol/types/storageConfig';
 import { ClientSideToolRegistry } from '../services/tools/clientSideTools';
 import { registerAllTools } from '../services/tools';
 import { applyClaudeAgentRewindOnRollback } from '../services/tools/minionTool';
 import { resolveAgentSystemPromptSegments } from '../services/agentic/agentSystemPrompt';
 import { cloneMinionChatToChat } from './cloneMinionChat';
-import { loadChatLoopContext } from './buildLoopOptions';
+import { buildAgenticLoopOptionsForContext, loadChatLoopContext } from './buildLoopOptions';
+import {
+  buildStreamOptions,
+  deriveCacheRoutingKey,
+  loadAttachmentsForMessages,
+} from '../services/agentic/agenticLoopGenerator';
+import { uint8ArrayToBase64 } from '../protocol/binaryEncoding';
 import { resolveChatAgentSettings } from './lib/resolveChatAgentConfig';
 import type { PromptSegment } from '../protocol/methods';
+import type { APIType, ChatListCursor, ChatListPage } from '../protocol/types';
 import type { VfsAdapter } from '../services/vfs/vfsAdapter';
 import { createVfsService } from '../services/vfs/vfsService';
 import { generateUniqueId } from '../protocol/idGenerator';
@@ -61,6 +68,20 @@ import type {
   BuildMigrationSourceAdapter,
 } from './backendDeps';
 import { ChatRunner } from './ChatRunner';
+
+const DEFAULT_CHAT_PAGE_SIZE = 100;
+const MAX_CHAT_PAGE_SIZE = 500;
+
+function decodeChatListCursor(cursor: ChatListCursor): QueryCursor {
+  try {
+    const [timestamp, id] = JSON.parse(cursor) as unknown[];
+    if (typeof timestamp === 'string' && typeof id === 'string') return { timestamp, id };
+  } catch {
+    // reported below
+  }
+  throw new ProtocolError('INVALID_PARAMS', 'listChats: `before` is not a cursor from a page');
+}
+
 import { LoopRegistry } from './LoopRegistry';
 import { runExport } from './exportRunner';
 import { clearAllVfsBackends, runImport } from './importRunner';
@@ -94,6 +115,11 @@ import {
  * the dispatcher.
  */
 export { ProtocolError };
+
+/** Server-only API client factories, keyed by the API type they serve. */
+export type ServerClientFactories = Partial<
+  Record<APIType, (deps: import('../services/api/apiService').APIServiceDeps) => APIClient>
+>;
 
 export class GremlinServer {
   /**
@@ -196,19 +222,16 @@ export class GremlinServer {
   }
 
   /**
-   * Out-of-band bootstrap channel for the server-only Claude Agent SDK
-   * client. The node entry imports `ClaudeAgentClient` (which statically
-   * imports `@anthropic-ai/claude-agent-sdk`) and passes a factory here.
-   * `init()` swaps the worker stub for the real client after constructing
-   * the per-server `APIService`. Worker entry never sets it; the SDK
-   * stays out of the worker bundle.
+   * Out-of-band bootstrap channel for server-only API clients — the ones that
+   * spawn a host CLI (`ClaudeAgentClient`, `AgyClient`). The node entry
+   * imports them and passes a factory per API type; `init()` swaps each
+   * worker stub for the real client after constructing the per-server
+   * `APIService`. Worker entry never sets any, so subprocess code stays out
+   * of the worker bundle.
    */
-  private bootstrapClaudeAgentClientFactory:
-    ((deps: import('../services/api/apiService').APIServiceDeps) => APIClient) | null = null;
-  setBootstrapClaudeAgentClientFactory(
-    factory: (deps: import('../services/api/apiService').APIServiceDeps) => APIClient
-  ): void {
-    this.bootstrapClaudeAgentClientFactory = factory;
+  private bootstrapServerClientFactories: ServerClientFactories = {};
+  setBootstrapServerClientFactories(factories: ServerClientFactories): void {
+    this.bootstrapServerClientFactories = factories;
   }
 
   /**
@@ -339,13 +362,16 @@ export class GremlinServer {
           touch: params.touch,
           unset: params.unset as (keyof import('../protocol/types').Project)[] | undefined,
         });
-      case 'deleteProject':
+      case 'deleteProject': {
+        const agySessionIds = await this.collectProjectAgySessionIds(params.projectId);
         await this.storage.deleteProject(params.projectId);
+        await this.cleanupAgySessions(agySessionIds);
         return { ok: true };
+      }
 
       // ----- chats -----
       case 'listChats':
-        return this.listChatsWithMessageCounts(params.projectId);
+        return this.listChatsWithMessageCounts(params);
       case 'getChat':
         return this.storage.getChat(params.chatId);
       case 'saveChat':
@@ -356,9 +382,12 @@ export class GremlinServer {
           touch: params.touch,
           unset: params.unset as (keyof import('../protocol/types').Chat)[] | undefined,
         });
-      case 'deleteChat':
+      case 'deleteChat': {
+        const agySessionIds = await this.collectChatAgySessionIds(params.chatId);
         await this.storage.deleteChat(params.chatId);
+        await this.cleanupAgySessions(agySessionIds);
         return { ok: true };
+      }
       case 'cloneChat': {
         const source = await this.storage.getChat(params.chatId);
         if (!source) {
@@ -413,6 +442,8 @@ export class GremlinServer {
       }
       case 'previewChatSystemPrompt':
         return this.previewChatSystemPrompt(params.chatId, params.overrides);
+      case 'previewChatRequest':
+        return this.previewChatRequest(params.chatId, params.uptoMessageId);
       case 'getMessageCount':
         return { count: await this.storage.getMessageCount(params.chatId) };
 
@@ -509,6 +540,19 @@ export class GremlinServer {
       case 'deleteModelsCache':
         await this.storage.deleteModels(params.apiDefId);
         return { ok: true };
+      case 'getAgyUsage': {
+        const apiDef = await this.storage.getAPIDefinition(params.apiDefId);
+        if (!apiDef) {
+          throw new ProtocolError('INVALID_PARAMS', `API definition ${params.apiDefId} not found`);
+        }
+        if (apiDef.apiType !== 'agy') {
+          throw new ProtocolError(
+            'INVALID_PARAMS',
+            `API definition ${params.apiDefId} is not an agy provider`
+          );
+        }
+        return this.apiService.getAccountUsage(apiDef);
+      }
 
       // ----- storage / data -----
       case 'importUploadChunk': {
@@ -1308,28 +1352,48 @@ export class GremlinServer {
   // ==========================================================================
 
   /**
-   * `listChats` backfill: load chats from storage, then compute and persist
-   * `messageCount` for any chat where it's missing. The frontend used to do
-   * this in a `useEffect` (an N+1 round-trip + a fire-and-forget save back
-   * to the worker per chat) — see project memory note "be → fe → be
-   * anti-pattern". Server-side it's idempotent: chats with a populated
-   * count skip the work entirely.
+   * `listChats`: one page of chat summaries. Computes and persists
+   * `messageCount` for the page's chats that lack it (imports, chats older
+   * than the field); chats with a count skip the work, so each chat pays once.
+   * Summaries keep fields the list never shows (`pendingState`, agent config,
+   * checkpoint ids) off the wire.
    */
-  private async listChatsWithMessageCounts(
-    projectId: string
-  ): Promise<import('../protocol/types').Chat[]> {
-    const chats = await this.storage.getChats(projectId);
+  private async listChatsWithMessageCounts(params: {
+    projectId: string;
+    limit?: number;
+    before?: ChatListCursor;
+  }): Promise<ChatListPage> {
+    const limit = Math.max(
+      1,
+      Math.min(MAX_CHAT_PAGE_SIZE, Math.floor(params.limit ?? DEFAULT_CHAT_PAGE_SIZE))
+    );
+    const { chats, nextCursor } = await this.storage.getChatsPage(params.projectId, {
+      limit,
+      before: params.before === undefined ? undefined : decodeChatListCursor(params.before),
+    });
 
     for (const chat of chats) {
       if (chat.messageCount == undefined) {
         chat.messageCount = await this.storage.getMessageCount(chat.id);
-        // Backfill surgically — a whole-object save here (list can run mid-loop
-        // from the sidebar) would clobber an in-flight loop's token totals.
+        // Backfill surgically — a whole-object save here (list can run mid-loop)
+        // would clobber an in-flight loop's token totals.
         await this.storage.patchChat(chat.id, { messageCount: chat.messageCount });
       }
     }
 
-    return chats;
+    return {
+      chats: chats.map(chat => ({
+        id: chat.id,
+        projectId: chat.projectId,
+        name: chat.name,
+        lastModifiedAt: chat.lastModifiedAt,
+        messageCount: chat.messageCount,
+        contextWindowUsage: chat.contextWindowUsage,
+        totalCost: chat.totalCost,
+        costUnreliable: chat.costUnreliable,
+      })),
+      nextCursor: nextCursor && JSON.stringify([nextCursor.timestamp, nextCursor.id]),
+    };
   }
 
   /**
@@ -1538,7 +1602,8 @@ export class GremlinServer {
           throw new Error(
             `rotateCek: row '${row.id}' in table '${table}' failed to decrypt under the active key` +
               (newCore === null ? ' — aborting before rewriting anything' : '') +
-              `: ${err instanceof Error ? err.message : String(err)}`
+              `: ${err instanceof Error ? err.message : String(err)}`,
+            { cause: err }
           );
         }
         if (newCore === null) continue;
@@ -1687,13 +1752,10 @@ export class GremlinServer {
       // constructor injection (no singleton imports inside the worker).
       const apiService = new APIService({ storage, toolRegistry, encryption });
 
-      // Server-only Claude Agent SDK client: nodeEntry sets the factory.
-      // Worker entry leaves it null and the stub stays registered.
-      if (this.bootstrapClaudeAgentClientFactory) {
-        apiService.setClient(
-          'claude-agent',
-          this.bootstrapClaudeAgentClientFactory({ storage, toolRegistry, encryption })
-        );
+      // Server-only clients: nodeEntry sets the factories. Worker entry
+      // leaves the map empty and the stubs stay registered.
+      for (const [apiType, factory] of Object.entries(this.bootstrapServerClientFactories)) {
+        apiService.setClient(apiType as APIType, factory({ storage, toolRegistry, encryption }));
       }
 
       // The loop registry stays stable across re-init: clients may
@@ -1855,6 +1917,143 @@ export class GremlinServer {
     }
 
     return { text: parts.filter(Boolean).join('\n\n'), segments };
+  }
+
+  /**
+   * Assemble the request the way a run would (same loop options, attachment
+   * loading and per-call options), stopping short of the SDK call.
+   */
+  private async previewChatRequest(
+    chatId: string,
+    uptoMessageId: string
+  ): Promise<MethodResult<'previewChatRequest'>> {
+    const ctx = await loadChatLoopContext(this.storage, chatId);
+    const { apiType } = ctx.apiDef;
+
+    const stored = await this.storage.getMessages(chatId);
+    const endIdx = stored.findIndex(m => m.id === uptoMessageId);
+    if (endIdx === -1) {
+      throw new ProtocolError('INVALID_PARAMS', `previewChatRequest: no message ${uptoMessageId}`);
+    }
+    const context = stored.slice(0, endIdx + 1);
+    const contextIds = new Set(context.map(m => m.id));
+
+    const options = await buildAgenticLoopOptionsForContext(
+      this.deps,
+      ctx,
+      new AbortController().signal,
+      'request-preview'
+    );
+    // The loop sends the prefill on a run's first call only, which is the one
+    // answering a user message rather than tool results.
+    const tail = context[context.length - 1];
+    const opensTurn = tail.role === 'user' && !tail.content.toolResults?.length;
+    const streamOptions = buildStreamOptions(options, {
+      iteration: opensTurn ? 1 : 2,
+      checkpointMessageIds: (options.checkpointMessageIds ?? []).filter(id => contextIds.has(id)),
+      cacheRoutingKey: await deriveCacheRoutingKey(options),
+    });
+
+    const built = await this.apiService.buildRequest(
+      await loadAttachmentsForMessages(context, this.storage),
+      ctx.model.id,
+      ctx.apiDef,
+      streamOptions
+    );
+    if (!built) {
+      throw new ProtocolError(
+        'INVALID_PARAMS',
+        `No request to show for the ${apiType} provider: it resumes its own session instead of replaying the context.`
+      );
+    }
+
+    return {
+      apiType,
+      modelId: ctx.model.id,
+      call: built.call,
+      headers: built.headers,
+      json: JSON.stringify(
+        built.params,
+        (_key, field: unknown) =>
+          field instanceof Uint8Array ? { $bytes: uint8ArrayToBase64(field) } : field,
+        2
+      ),
+    };
+  }
+
+  /** Collect owned `agySessionId`s for a chat and its minion chats before deletion. */
+  private async collectChatAgySessionIds(chatId: string): Promise<string[]> {
+    const ids = new Set<string>();
+    try {
+      const chat = await this.storage.getChat(chatId);
+      if (chat?.agySessionId) ids.add(chat.agySessionId);
+      if (typeof this.storage.getMinionChats === 'function') {
+        const minionChats = await this.storage.getMinionChats(chatId);
+        for (const minionChat of minionChats) {
+          if (minionChat.agySessionId) ids.add(minionChat.agySessionId);
+        }
+      }
+      // Keep any session that a surviving sibling chat still needs for a lazy
+      // ACP `session/fork` (e.g. a tip-cloned chat or promoted minion whose
+      // first turn has not run yet).
+      if (ids.size > 0 && chat?.projectId && typeof this.storage.getChats === 'function') {
+        const siblingChats = (await this.storage.getChats(chat.projectId)) ?? [];
+        for (const sibling of siblingChats) {
+          if (sibling.id === chatId) continue;
+          if (sibling.agyForkFromSessionId) ids.delete(sibling.agyForkFromSessionId);
+          if (sibling.agySessionId) ids.delete(sibling.agySessionId);
+        }
+      }
+    } catch (err) {
+      console.debug(
+        '[GremlinServer] collectChatAgySessionIds failed for %s: %s',
+        chatId,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return [...ids];
+  }
+
+  /** Collect owned `agySessionId`s for all chats and minion chats in a project before deletion. */
+  private async collectProjectAgySessionIds(projectId: string): Promise<string[]> {
+    const ids = new Set<string>();
+    try {
+      const chats = await this.storage.getChats(projectId);
+      for (const chat of chats) {
+        if (chat.agySessionId) ids.add(chat.agySessionId);
+        if (typeof this.storage.getMinionChats === 'function') {
+          const minionChats = await this.storage.getMinionChats(chat.id);
+          for (const mc of minionChats) {
+            if (mc.agySessionId) ids.add(mc.agySessionId);
+          }
+        }
+      }
+    } catch (err) {
+      console.debug(
+        '[GremlinServer] collectProjectAgySessionIds failed for %s: %s',
+        projectId,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+    return [...ids];
+  }
+
+  /** Best-effort GC of provider-side `agy` sessions after storage deletion. */
+  private async cleanupAgySessions(sessionIds: string[]): Promise<void> {
+    if (sessionIds.length === 0 || typeof this.apiService.deleteProviderSession !== 'function') {
+      return;
+    }
+    for (const sessionId of sessionIds) {
+      try {
+        await this.apiService.deleteProviderSession('agy', sessionId);
+      } catch (err) {
+        console.debug(
+          '[GremlinServer] deleteProviderSession failed for %s: %s',
+          sessionId,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
   }
 
   private async getProjectVfsAdapter(projectId: string): Promise<VfsAdapter> {

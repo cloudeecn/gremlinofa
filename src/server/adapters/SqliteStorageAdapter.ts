@@ -16,10 +16,11 @@ import type {
   ExportRow,
   PartialExportRow,
   QueryFilters,
+  QueryRow,
   RecordMetadata,
   StorageAdapter,
 } from '../../shared/services/storage/StorageAdapter';
-import { Tables } from '../../shared/services/storage/StorageAdapter';
+import { assertPageableFilters, Tables } from '../../shared/services/storage/StorageAdapter';
 
 const SCHEMA_VERSION = 1;
 const EXPORT_ROW_LIMIT = 200;
@@ -122,29 +123,45 @@ export class SqliteStorageAdapter implements StorageAdapter {
     };
   }
 
-  async query(
-    table: string,
-    filters?: QueryFilters
-  ): Promise<Array<{ encryptedData: string; unencryptedData?: string }>> {
-    let sql = `SELECT encryptedData, unencryptedData FROM "${table}"`;
+  async query(table: string, filters?: QueryFilters): Promise<QueryRow[]> {
+    assertPageableFilters(filters);
+    const paged = filters?.limit !== undefined;
+
+    let sql = `SELECT ${paged ? 'id, timestamp, ' : ''}encryptedData, unencryptedData FROM "${table}"`;
     const params: unknown[] = [];
+    const conditions: string[] = [];
 
     if (filters?.parentId) {
-      sql += ' WHERE parentId = ?';
+      conditions.push('parentId = ?');
       params.push(filters.parentId);
     }
+    if (filters?.before) {
+      conditions.push('(timestamp, id) < (?, ?)');
+      params.push(filters.before.timestamp, filters.before.id);
+    }
+    if (conditions.length > 0) sql += ` WHERE ${conditions.join(' AND ')}`;
 
-    const orderCol = filters?.orderBy === 'createdAt' ? 'timestamp' : (filters?.orderBy ?? 'id');
-    const dir = filters?.orderDirection === 'asc' ? 'ASC' : 'DESC';
-    sql += ` ORDER BY "${orderCol}" ${dir}`;
+    if (paged) {
+      // The (parentId, timestamp) index yields timestamp order; SQLite only
+      // sorts runs of equal timestamps for the id tiebreak and stops at LIMIT.
+      sql += ' ORDER BY timestamp DESC, id DESC LIMIT ?';
+      params.push(filters.limit);
+    } else {
+      const orderCol = filters?.orderBy === 'createdAt' ? 'timestamp' : (filters?.orderBy ?? 'id');
+      const dir = filters?.orderDirection === 'asc' ? 'ASC' : 'DESC';
+      sql += ` ORDER BY "${orderCol}" ${dir}`;
+    }
 
     const rows = this.db.prepare(sql).all(...params) as Array<{
+      id?: string;
+      timestamp?: string | null;
       encryptedData: string;
       unencryptedData: string | null;
     }>;
     return rows.map(r => ({
       encryptedData: r.encryptedData,
       unencryptedData: r.unencryptedData ?? undefined,
+      ...(paged && { id: r.id, timestamp: r.timestamp ?? undefined }),
     }));
   }
 

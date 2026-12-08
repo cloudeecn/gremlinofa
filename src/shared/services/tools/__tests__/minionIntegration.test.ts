@@ -71,27 +71,6 @@ vi.mock('../../../engine/lib/api/modelMetadata', () => ({
   isCostUnreliable: vi.fn(() => false),
 }));
 
-vi.mock('../../streaming/StreamingContentAssembler', async importOriginal => {
-  const actual = await importOriginal<typeof import('../../streaming/StreamingContentAssembler')>();
-  return {
-    // Real chunk handling and `takeOps()` (the child's streaming deltas);
-    // canned finalize output so result assertions don't depend on chunks.
-    StreamingContentAssembler: class MockStreamingContentAssembler
-      extends actual.StreamingContentAssembler
-    {
-      getGroups(): RenderingBlockGroup[] {
-        return [{ category: 'text', blocks: [{ type: 'text', text: 'test response' }] }];
-      }
-      finalize(): RenderingBlockGroup[] {
-        return [{ category: 'text', blocks: [{ type: 'text', text: 'test response' }] }];
-      }
-      finalizeWithError(err: { message: string }): RenderingBlockGroup[] {
-        return [{ category: 'error', blocks: [{ type: 'error', message: err.message }] }];
-      }
-    },
-  };
-});
-
 // Mock storage with tracking
 const mockStorageData = {
   projects: new Map<string, Project>(),
@@ -211,6 +190,22 @@ const mockMinionDeps = {
   apiService: apiService as unknown as (typeof stubBackendDeps)['apiService'],
   toolRegistry: toolRegistry as unknown as (typeof stubBackendDeps)['toolRegistry'],
 };
+
+const DEFAULT_MINION_OPTIONS: ToolOptions = {
+  model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
+};
+
+function createMinionContext(overrides: Partial<ToolContext> = {}): ToolContext {
+  return {
+    projectId: 'proj_test',
+    chatId: 'chat_test',
+    vfsAdapter: minionAdapter,
+    createVfsAdapter: minionAdapterFactory,
+    signal: new AbortController().signal,
+    ...mockMinionDeps,
+    ...overrides,
+  };
+}
 
 /** Consume an async generator to get the final ToolResult, collecting yielded events */
 async function collectToolResult(
@@ -340,14 +335,7 @@ describe('Minion Integration', () => {
         systemPrompt: 'You are a helpful minion.',
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Do a simple task' }, toolOptions, context)
@@ -414,18 +402,9 @@ describe('Minion Integration', () => {
         })
       );
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Return something' }, toolOptions, context)
@@ -468,18 +447,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // Collect yielded events from the generator
       const events: ToolStreamEvent[] = [];
@@ -569,18 +539,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute(
@@ -673,17 +634,8 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
       // toolOptions.model is the DEFAULT (api_test:claude-3-sonnet) — should NOT override stored model
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute(
@@ -716,17 +668,8 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
       // Step 1: Create a minion with override parameters
       const result = await collectToolResult(
@@ -976,17 +919,8 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
       // Continue WITH new overrides — should update stored values
       const result = await collectToolResult(
@@ -1060,17 +994,8 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
       // Continue WITHOUT specifying enabledTools — should use stored ones
       const result = await collectToolResult(
@@ -1110,18 +1035,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // Request minion with specific project tools
       await collectToolResult(
@@ -1143,15 +1059,41 @@ describe('Minion Integration', () => {
       expect(streamOptions.enabledTools).toContain('return');
       expect(streamOptions.enabledTools).not.toContain('minion');
     });
+
+    it('gives an agy minion its tools, with a free-run return', async () => {
+      const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
+      mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType: 'agy' });
+      const mockStream = createMockStream([], {
+        textContent: 'Done',
+        fullContent: [{ type: 'text', text: 'Done' }],
+        stopReason: 'end_turn',
+        inputTokens: 100,
+        outputTokens: 50,
+      });
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+
+      const context = createMinionContext();
+      await collectToolResult(
+        minionTool.execute(
+          { message: 'Test', enabledTools: ['memory'] },
+          { model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' } },
+          context
+        )
+      );
+
+      const streamOptions = vi.mocked(apiService.sendMessageStream).mock.calls[0][3];
+      expect(streamOptions.enabledTools).toEqual(expect.arrayContaining(['memory', 'return']));
+      // agy runs the turn itself, so a return call can't end it.
+      expect(streamOptions.toolOptions?.return?.deferReturn).toBe('free-run');
+    });
   });
 
   describe('error handling', () => {
     it('returns Phase 2 error when project not found', async () => {
       mockStorageData.projects.clear(); // Remove project
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
       const context: ToolContext = {
         projectId: 'proj_nonexistent',
@@ -1178,14 +1120,7 @@ describe('Minion Integration', () => {
         model: { apiDefinitionId: 'api_nonexistent', modelId: 'claude-3-sonnet' },
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test' }, toolOptions, context)
@@ -1203,14 +1138,7 @@ describe('Minion Integration', () => {
         model: { apiDefinitionId: 'api_test', modelId: 'nonexistent-model' },
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test' }, toolOptions, context)
@@ -1222,18 +1150,9 @@ describe('Minion Integration', () => {
     });
 
     it('returns Phase 1 error when minion chat not found (continue mode)', async () => {
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute(
@@ -1253,18 +1172,9 @@ describe('Minion Integration', () => {
         throw new Error('API connection failed');
       });
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test' }, toolOptions, context)
@@ -1283,59 +1193,55 @@ describe('Minion Integration', () => {
     });
 
     it('returns error when max iterations reached', async () => {
-      // Setup: API keeps returning tool_use forever
-      const toolUseBlocks = [
-        {
-          type: 'tool_use' as const,
-          id: 'toolu_1',
-          name: 'memory',
-          input: { command: 'view', path: '/' },
-        },
-      ];
+      // Silence 999 iterations of per-step debug logging so Vitest IPC doesn't dominate runtime.
+      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
+      try {
+        // Setup: API keeps returning tool_use forever
+        const toolUseBlocks = [
+          {
+            type: 'tool_use' as const,
+            id: 'toolu_1',
+            name: 'memory',
+            input: { command: 'view', path: '/' },
+          },
+        ];
 
-      const mockResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 10,
-        outputTokens: 5,
-      };
+        const mockResult = {
+          textContent: '',
+          fullContent: toolUseBlocks,
+          stopReason: 'tool_use',
+          inputTokens: 10,
+          outputTokens: 5,
+        };
 
-      // Return tool_use result every time
-      vi.mocked(apiService.sendMessageStream).mockImplementation(
-        () => createMockStream([], mockResult) as never
-      );
-      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
+        // Return tool_use result every time
+        vi.mocked(apiService.sendMessageStream).mockImplementation(
+          () => createMockStream([], mockResult) as never
+        );
+        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
 
-      // executeClientSideTool returns normal result (no breakLoop)
-      vi.mocked(executeClientSideTool).mockImplementation(() =>
-        mockToolGenerator({
-          content: 'Files listed',
-          isError: false,
-        })
-      );
+        // executeClientSideTool returns normal result (no breakLoop)
+        vi.mocked(executeClientSideTool).mockImplementation(() =>
+          mockToolGenerator({
+            content: 'Files listed',
+            isError: false,
+          })
+        );
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+        const toolOptions = DEFAULT_MINION_OPTIONS;
+        const context = createMinionContext();
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+        const result = await collectToolResult(
+          minionTool.execute({ message: 'Infinite loop test' }, toolOptions, context)
+        );
 
-      const result = await collectToolResult(
-        minionTool.execute({ message: 'Infinite loop test' }, toolOptions, context)
-      );
-
-      expect(result.isError).toBe(true);
-      expect(result.content).toMatch(
-        /^Minion reached maximum iterations \(50\)\n<minionChatId>minion_\w+<\/minionChatId>$/
-      );
+        expect(result.isError).toBe(true);
+        expect(result.content).toMatch(
+          /^Minion reached maximum iterations \(50\)\n<minionChatId>minion_\w+<\/minionChatId>$/
+        );
+      } finally {
+        debugSpy.mockRestore();
+      }
     });
 
     it('returns error when stop reason is max_tokens (truncated)', async () => {
@@ -1355,18 +1261,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Write a long response' }, toolOptions, context)
@@ -1389,18 +1286,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test' }, toolOptions, context)
@@ -1423,18 +1311,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test' }, toolOptions, context)
@@ -1457,18 +1336,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Test empty response' }, toolOptions, context)
@@ -1491,18 +1361,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Truncation test' }, toolOptions, context)
@@ -1561,17 +1422,8 @@ describe('Minion Integration', () => {
         createMockStream([], truncated) as never
       );
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
       const failed = await collectToolResult(
         minionTool.execute({ message: 'Summarize' }, toolOptions, context)
@@ -1598,9 +1450,7 @@ describe('Minion Integration', () => {
     });
 
     describe('mid-stream termination', () => {
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const makeContext = (): ToolContext => ({
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -1771,18 +1621,9 @@ describe('Minion Integration', () => {
       const mockStream = createMockStream([], mockResult);
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // Resume the minion chat with a message (which becomes the return tool result)
       await collectToolResult(
@@ -1941,18 +1782,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       await collectToolResult(
         minionTool.execute(
@@ -1983,18 +1815,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       await collectToolResult(minionTool.execute({ message: 'New task' }, toolOptions, context));
 
@@ -2012,18 +1835,9 @@ describe('Minion Integration', () => {
         throw new Error('API connection failed');
       });
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Fail test' }, toolOptions, context)
@@ -2051,18 +1865,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // Check the initial saveMinionChat call has SAVEPOINT_START
       await collectToolResult(minionTool.execute({ message: 'New task' }, toolOptions, context));
@@ -2093,14 +1898,7 @@ describe('Minion Integration', () => {
         systemPrompt: 'You are a specialized coding minion.',
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       await collectToolResult(minionTool.execute({ message: 'Test' }, toolOptions, context));
 
@@ -2117,14 +1915,7 @@ describe('Minion Integration', () => {
         // allowWebSearch not set (defaults to false)
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute({ message: 'Search test', enableWeb: true }, toolOptions, context)
@@ -2154,14 +1945,7 @@ describe('Minion Integration', () => {
         allowWebSearch: true,
       };
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       await collectToolResult(
         minionTool.execute({ message: 'Search test', enableWeb: true }, toolOptions, context)
@@ -3058,18 +2842,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // No enabledTools specified
       await collectToolResult(minionTool.execute({ message: 'Test' }, toolOptions, context));
@@ -3082,18 +2857,9 @@ describe('Minion Integration', () => {
     });
 
     it('returns Phase 2 error when enabledTools contains tools not in project', async () => {
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       const result = await collectToolResult(
         minionTool.execute(
@@ -3121,18 +2887,9 @@ describe('Minion Integration', () => {
       vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
-      const context: ToolContext = {
-        projectId: 'proj_test',
-        chatId: 'chat_test',
-        vfsAdapter: minionAdapter,
-        createVfsAdapter: minionAdapterFactory,
-        signal: new AbortController().signal,
-        ...mockMinionDeps,
-      };
+      const context = createMinionContext();
 
       // 'return' is always available, shouldn't trigger validation
       const result = await collectToolResult(
@@ -3169,9 +2926,7 @@ describe('Minion Integration', () => {
     it('returns error to caller when injected file not found', async () => {
       const failingFactory = buildFailingAdapterFactory('/nonexistent.ts');
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -3199,9 +2954,7 @@ describe('Minion Integration', () => {
     it('returns error listing all failed files when multiple injected files fail', async () => {
       const failingFactory = buildFailingAdapterFactory();
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -3228,9 +2981,7 @@ describe('Minion Integration', () => {
     it('reports failures from both batches in one error', async () => {
       const failingFactory = buildFailingAdapterFactory();
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -3257,9 +3008,7 @@ describe('Minion Integration', () => {
     it('aborts the launch when only a trailing-batch file fails', async () => {
       const failingFactory = buildFailingAdapterFactory('/trail.ts');
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -3727,27 +3476,30 @@ describe('Minion Integration', () => {
       });
     });
 
-    it('claude-agent downgrades mock-tool-call to separate-block at production time', async () => {
-      const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
-      mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType: 'claude-agent' });
+    it.each(['claude-agent', 'agy'] as const)(
+      '%s downgrades mock-tool-call to separate-block at production time',
+      async apiType => {
+        const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
+        mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType });
 
-      const messages = await runInject({
-        fileInjectionMode: 'mock-tool-call',
-        fileLineNumbers: false,
-      });
+        const messages = await runInject({
+          fileInjectionMode: 'mock-tool-call',
+          fileLineNumbers: false,
+        });
 
-      // No synthetic tool_use/tool_result pairs — the SDK owns the session
-      // history, so the files ride the user message as separate-block fields.
-      expect(toolResultContents(messages)).toEqual([]);
-      const content = messages.find(m => m.role === 'user')!.content as {
-        content: string;
-        injectedFiles?: Array<{ path: string; content: string }>;
-        injectionMode?: string;
-      };
-      expect(content.content).toBe('analyze');
-      expect(content.injectedFiles).toEqual([{ path: '/f.ts', content: FILE_BODY }]);
-      expect(content.injectionMode).toBe('separate-block');
-    });
+        // No synthetic tool_use/tool_result pairs — the provider's CLI owns the session
+        // history, so the files ride the user message as separate-block fields.
+        expect(toolResultContents(messages)).toEqual([]);
+        const content = messages.find(m => m.role === 'user')!.content as {
+          content: string;
+          injectedFiles?: Array<{ path: string; content: string }>;
+          injectionMode?: string;
+        };
+        expect(content.content).toBe('analyze');
+        expect(content.injectedFiles).toEqual([{ path: '/f.ts', content: FILE_BODY }]);
+        expect(content.injectionMode).toBe('separate-block');
+      }
+    );
 
     it('claude-agent stores separate-block files unchanged (no production-time downgrade)', async () => {
       const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
@@ -3826,9 +3578,7 @@ describe('Minion Integration', () => {
         '/p/c.md': 'FRAGMENT_C',
       });
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -3865,9 +3615,7 @@ describe('Minion Integration', () => {
         '/p/missing.md': new Error('Not found: /p/missing.md'),
       });
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
       const context: ToolContext = {
         projectId: 'proj_test',
         chatId: 'chat_test',
@@ -4169,6 +3917,134 @@ describe('Minion Integration', () => {
       expect(result.isError).toBeUndefined();
       // Messages after savepoint should have been deleted
       expect(storage.deleteMessagesAfter).toHaveBeenCalledWith('minion_ar', 'msg_assistant_1');
+    });
+
+    /** A chat whose last run failed after the savepoint, as in the test above. */
+    function seedFailedRun(id: string, overrides: Partial<MinionChat> = {}) {
+      mockStorageData.minionChats.set(id, {
+        id,
+        parentChatId: 'chat_test',
+        projectId: 'proj_test',
+        createdAt: new Date(),
+        lastModifiedAt: new Date(),
+        savepoint: 'msg_assistant_1',
+        ...overrides,
+      });
+      const text = (msgId: string, role: 'user' | 'assistant', content: string) =>
+        ({
+          id: msgId,
+          role,
+          content: { type: 'text', content },
+          timestamp: new Date(),
+        }) as Message<unknown>;
+      mockStorageData.minionMessages.set(id, [
+        text('msg_user_1', 'user', 'First message'),
+        text('msg_assistant_1', 'assistant', 'Good response'),
+        text('msg_user_2', 'user', 'Failed message'),
+      ]);
+    }
+
+    it('does nothing for an agy minion: the next message lands after the failed run', async () => {
+      // agy holds the conversation and cannot rewind it, so dropping our copy
+      // of the failed run would only make the two transcripts disagree.
+      seedFailedRun('minion_agy', { agySessionId: 'agy-sess' });
+      setupMockStream();
+
+      const result = await collectToolResult(
+        minionTool.execute(
+          { message: 'New instruction', minionChatId: 'minion_agy' },
+          toolOptions,
+          context
+        )
+      );
+
+      expect(result.isError).toBeUndefined();
+      expect(storage.deleteMessagesAfter).not.toHaveBeenCalledWith('minion_agy', expect.anything());
+      expect(vi.mocked(apiService.sendMessageStream).mock.calls.at(-1)![3]).toMatchObject({
+        agySessionId: 'agy-sess',
+      });
+    });
+
+    it.each([
+      ['action: retry', { action: 'retry' }, toolOptions],
+      [
+        'a continue token',
+        { minionChatId: 'abcd1234@minion_agy_retry', message: 'Again' },
+        { ...toolOptions, continueTokens: true },
+      ],
+    ])('refuses %s on an agy minion and deletes nothing', async (_label, input, options) => {
+      seedFailedRun('minion_agy_retry', { agySessionId: 'agy-sess' });
+      setupMockStream();
+
+      const result = await collectToolResult(
+        minionTool.execute({ minionChatId: 'minion_agy_retry', ...input }, options, context)
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain("runs on agy, whose conversation can't be rolled back");
+      expect(storage.deleteMessagesAfter).not.toHaveBeenCalledWith(
+        'minion_agy_retry',
+        expect.anything()
+      );
+      expect(apiService.sendMessageStream).not.toHaveBeenCalled();
+    });
+
+    it('stores the agy session id on the minion chat as soon as the turn opens it', async () => {
+      seedFailedRun('minion_agy_new', { savepoint: undefined });
+      const mockStream = createMockStream(
+        [{ type: 'agy_session', sessionId: 'agy-new' } as never],
+        {
+          textContent: 'ok',
+          fullContent: [],
+          stopReason: 'end_turn',
+          inputTokens: 1,
+          outputTokens: 1,
+        }
+      );
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+
+      await collectToolResult(
+        minionTool.execute({ message: 'Go', minionChatId: 'minion_agy_new' }, toolOptions, context)
+      );
+
+      expect(mockStorageData.minionChats.get('minion_agy_new')?.agySessionId).toBe('agy-new');
+    });
+
+    it('refuses switching a minion chat with non-agy history onto an agy model', async () => {
+      mockStorageData.apiDefinitions.set('api_agy', {
+        ...mockStorageData.apiDefinitions.get('api_test')!,
+        id: 'api_agy',
+        apiType: 'agy',
+      });
+      mockStorageData.models.set('api_agy:gemini-4-hydrogen', {
+        id: 'gemini-4-hydrogen',
+        name: 'Gemini 4 Hydrogen',
+        apiType: 'agy',
+        inputPrice: 0,
+        outputPrice: 0,
+        contextWindow: 1048576,
+        maxOutputTokens: 65536,
+        supportsTools: true,
+      });
+      seedFailedRun('minion_non_agy_history', { savepoint: undefined });
+      const seeded = mockStorageData.minionMessages.get('minion_non_agy_history')!;
+      seeded[1].content.modelFamily = 'anthropic';
+
+      const result = await collectToolResult(
+        minionTool.execute(
+          { message: 'Continue on agy', minionChatId: 'minion_non_agy_history' },
+          {
+            ...toolOptions,
+            model: { apiDefinitionId: 'api_agy', modelId: 'gemini-4-hydrogen' },
+          },
+          context
+        )
+      );
+
+      expect(result.isError).toBe(true);
+      expect(result.content).toContain('agy cannot continue a conversation it did not start');
+      expect(apiService.sendMessageStream).not.toHaveBeenCalled();
     });
 
     it('a Phase 2 error leaves the failed run in place for the next continuation', async () => {
@@ -5939,9 +5815,7 @@ describe('Minion Integration', () => {
       );
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const toolOptions: ToolOptions = {
-        model: { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' },
-      };
+      const toolOptions = DEFAULT_MINION_OPTIONS;
 
       const context: ToolContext = {
         projectId: 'proj_test',

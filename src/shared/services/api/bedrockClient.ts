@@ -9,11 +9,16 @@ import {
   BedrockRuntimeClient,
   ConverseCommand,
   ConverseStreamCommand,
+  type AudioFormat,
+  type ConverseStreamCommandInput,
   type ContentBlock,
+  type DocumentFormat,
+  type ImageFormat,
   type Message as BedrockMessage,
   type Tool,
   type SystemContentBlock,
   type ToolConfiguration,
+  type VideoFormat,
 } from '@aws-sdk/client-bedrock-runtime';
 import type { DocumentType } from '@smithy/types';
 import {
@@ -28,22 +33,35 @@ import {
 import type {
   APIDefinition,
   Message,
+  MessageAttachment,
   Model,
   ModelReasoningMode,
   ReasoningEffort,
+  ReasoningSummary,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
-import type { APIClient, StreamChunk, StreamResult } from './baseClient';
+import {
+  defaultAttachmentFilename,
+  extensionForMimeType,
+  sanitizeBedrockDocumentName,
+} from '../../protocol/attachments';
+import { base64ToUint8Array } from '../../protocol/binaryEncoding';
+import type { APIClient, BuiltRequest, StreamChunk, StreamResult } from './baseClient';
 import {
   effectiveInjectionMode,
   buildSeparateBlockText,
   wrapInjectedFile,
   type InjectedFile,
 } from './fileInjectionHelper';
-import { findCheckpointIndex, findThinkingBoundaryN, tidyAgnosticMessage } from './contextTidy';
+import {
+  findCheckpointIndex,
+  findThinkingBoundaryN,
+  hasNonTextContent,
+  tidyAgnosticMessage,
+} from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
-import { mapAnthropicEffort } from '../../engine/lib/reasoningEffort';
+import { mapAnthropicEffort, mapAnthropicThinkingDisplay } from '../../engine/lib/reasoningEffort';
 import type { APIServiceDeps } from './apiService';
 import {
   createMapperState,
@@ -202,7 +220,7 @@ export function buildReasoningConfig(
     enableReasoning: boolean;
     reasoningBudgetTokens: number;
     reasoningEffort?: ReasoningEffort;
-    reasoningSummary?: 'auto' | 'concise' | 'detailed';
+    reasoningSummary?: ReasoningSummary;
     thinkingKeepTurns?: number; // undefined = model default, -1 = all, 0+ = thinking_turns
     supportsAdaptiveReasoning?: boolean;
     onlyAdaptiveReasoning?: boolean;
@@ -240,11 +258,10 @@ export function buildReasoningConfig(
       : undefined;
   const outputConfigField = effortLevel ? { output_config: { effort: effortLevel } } : {};
 
-  // Claude thinking.display: opus 4.7 defaults server-side to 'omitted'. When the user has
-  // picked any value in the Reasoning Summary dropdown, opt into 'summarized' so thinking is
-  // returned. Otherwise omit the field and let the model default apply.
-  const displayField =
-    options.reasoningSummary !== undefined ? { display: 'summarized' as const } : {};
+  // Map shared Reasoning Summary onto Claude's `thinking.display`:
+  // detailed → 'summarized', concise → 'updates' (+ beta), omit → 'omitted', auto/unset → omit.
+  const thinkingDisplay = mapAnthropicThinkingDisplay(options.reasoningSummary);
+  const displayField = thinkingDisplay ? { display: thinkingDisplay } : {};
 
   switch (modelType) {
     case 'claude-3':
@@ -276,10 +293,15 @@ export function buildReasoningConfig(
         ? { type: 'adaptive', ...displayField }
         : { type: 'enabled', budget_tokens: options.reasoningBudgetTokens, ...displayField };
 
+      const anthropicBeta = ['interleaved-thinking-2025-05-14', 'context-management-2025-06-27'];
+      if (thinkingDisplay === 'updates') {
+        anthropicBeta.push('thinking-display-updates-2026-08-18');
+      }
+
       return {
         reasoning_config: reasoningConfig,
         ...outputConfigField,
-        anthropic_beta: ['interleaved-thinking-2025-05-14', 'context-management-2025-06-27'],
+        anthropic_beta: anthropicBeta,
         context_management: {
           edits: [
             {
@@ -317,16 +339,129 @@ export function buildReasoningConfig(
   }
 }
 
-/**
- * Convert base64 string back to Uint8Array for SDK
- */
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binaryStr = atob(base64);
-  const bytes = new Uint8Array(binaryStr.length);
-  for (let i = 0; i < binaryStr.length; i++) {
-    bytes[i] = binaryStr.charCodeAt(i);
+const BEDROCK_IMAGE_FORMATS: Record<string, ImageFormat> = {
+  'image/jpeg': 'jpeg',
+  'image/jpg': 'jpeg',
+  'image/png': 'png',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+};
+
+const BEDROCK_DOCUMENT_FORMATS: Record<string, DocumentFormat> = {
+  'application/pdf': 'pdf',
+  'text/csv': 'csv',
+  'application/msword': 'doc',
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+  'application/vnd.ms-excel': 'xls',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+  'text/html': 'html',
+  'text/markdown': 'md',
+  'text/x-markdown': 'md',
+  'text/plain': 'txt',
+};
+
+const BEDROCK_AUDIO_FORMATS: Record<string, AudioFormat> = {
+  'audio/aac': 'aac',
+  'audio/x-aac': 'x-aac',
+  'audio/flac': 'flac',
+  'audio/x-flac': 'flac',
+  'audio/mp4': 'm4a',
+  'audio/m4a': 'm4a',
+  'audio/x-m4a': 'm4a',
+  'audio/x-matroska': 'mka',
+  'audio/mpeg': 'mp3',
+  'audio/mp3': 'mp3',
+  'audio/ogg': 'ogg',
+  'audio/opus': 'opus',
+  'audio/pcm': 'pcm',
+  'audio/wav': 'wav',
+  'audio/x-wav': 'wav',
+  'audio/wave': 'wav',
+  'audio/vnd.wave': 'wav',
+  'audio/webm': 'webm',
+};
+
+const BEDROCK_VIDEO_FORMATS: Record<string, VideoFormat> = {
+  'video/x-flv': 'flv',
+  'video/x-matroska': 'mkv',
+  'video/quicktime': 'mov',
+  'video/mp4': 'mp4',
+  'video/mpeg': 'mpeg',
+  'video/3gpp': 'three_gp',
+  'video/webm': 'webm',
+  'video/x-ms-wmv': 'wmv',
+};
+
+function baseMimeType(mimeType: string): string {
+  return mimeType.split(';')[0].trim().toLowerCase();
+}
+
+function bedrockImageFormat(attachment: MessageAttachment): ImageFormat {
+  const mime = baseMimeType(attachment.mimeType);
+  return (
+    BEDROCK_IMAGE_FORMATS[mime] ??
+    (extensionForMimeType(attachment.mimeType, attachment.filename) as ImageFormat)
+  );
+}
+
+function bedrockDocumentFormat(attachment: MessageAttachment): DocumentFormat {
+  const mime = baseMimeType(attachment.mimeType);
+  const mapped = BEDROCK_DOCUMENT_FORMATS[mime];
+  if (mapped) return mapped;
+  if (attachment.type === 'text') return 'txt';
+  return extensionForMimeType(attachment.mimeType, attachment.filename) as DocumentFormat;
+}
+
+function bedrockAudioFormat(attachment: MessageAttachment): AudioFormat {
+  const mime = baseMimeType(attachment.mimeType);
+  return (
+    BEDROCK_AUDIO_FORMATS[mime] ??
+    (extensionForMimeType(attachment.mimeType, attachment.filename) as AudioFormat)
+  );
+}
+
+function bedrockVideoFormat(attachment: MessageAttachment): VideoFormat {
+  const mime = baseMimeType(attachment.mimeType);
+  const mapped = BEDROCK_VIDEO_FORMATS[mime];
+  if (mapped) return mapped;
+  const ext = extensionForMimeType(attachment.mimeType, attachment.filename);
+  return (ext === '3gp' ? 'three_gp' : ext) as VideoFormat;
+}
+
+function buildBedrockAttachmentBlock(attachment: MessageAttachment): ContentBlock {
+  const bytes = base64ToUint8Array(attachment.data);
+  switch (attachment.type) {
+    case 'image':
+      return {
+        image: {
+          format: bedrockImageFormat(attachment),
+          source: { bytes },
+        },
+      };
+    case 'document':
+    case 'text':
+      return {
+        document: {
+          format: bedrockDocumentFormat(attachment),
+          name: sanitizeBedrockDocumentName(defaultAttachmentFilename(attachment)),
+          source: { bytes },
+        },
+      };
+    case 'audio':
+      return {
+        audio: {
+          format: bedrockAudioFormat(attachment),
+          source: { bytes },
+        },
+      };
+    case 'video':
+      return {
+        video: {
+          format: bedrockVideoFormat(attachment),
+          source: { bytes },
+        },
+      };
   }
-  return bytes;
 }
 
 /**
@@ -379,7 +514,7 @@ function tidyMessages(
         const hasText = msg.content.content.trim().length > 0;
         const hasTools =
           (msg.content.toolCalls?.length ?? 0) + (msg.content.toolResults?.length ?? 0) > 0;
-        if (hasText || hasTools) result.push(msg);
+        if (hasText || hasTools || hasNonTextContent(msg)) result.push(msg);
       } else {
         result.push(msg);
       }
@@ -438,6 +573,30 @@ function tidyMessages(
   }
 
   return result;
+}
+
+interface BedrockSendOptions {
+  temperature?: number;
+  maxTokens: number;
+  enableReasoning: boolean;
+  reasoningBudgetTokens: number;
+  thinkingKeepTurns?: number;
+  pruneThinkingKeepTurns?: number;
+  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  reasoningSummary?: ReasoningSummary;
+  systemPrompt?: string;
+  preFillResponse?: string;
+  webSearchEnabled?: boolean;
+  enabledTools?: string[];
+  toolOptions?: Record<string, ToolOptions>;
+  disableStream?: boolean;
+  signal: AbortSignal;
+  checkpointMessageId?: string;
+  tidyToolNames?: Set<string>;
+}
+
+interface BedrockBuiltRequest extends BuiltRequest {
+  params: ConverseStreamCommandInput;
 }
 
 export class BedrockClient implements APIClient {
@@ -683,6 +842,65 @@ export class BedrockClient implements APIClient {
     return false;
   }
 
+  /** The Converse command input; `ConverseCommand` and `ConverseStreamCommand` share it. */
+  async buildRequest(
+    messages: Message<BedrockFullContent>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: BedrockSendOptions
+  ): Promise<BedrockBuiltRequest> {
+    // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
+    const tidiedMessages = tidyMessages(
+      messages,
+      options.checkpointMessageId,
+      options.tidyToolNames,
+      apiDefinition.advancedSettings?.pruneThinking ?? false,
+      apiDefinition.advancedSettings?.pruneEmptyText ?? false,
+      options.pruneThinkingKeepTurns
+    ) as typeof messages;
+
+    // Convert messages to Bedrock format
+    const bedrockMessages = this.convertMessages(tidiedMessages);
+
+    // Build tool config
+    const toolConfig = this.buildToolConfig(options.enabledTools, options.toolOptions);
+
+    // Build system prompt
+    const systemPrompt: SystemContentBlock[] | undefined = options.systemPrompt
+      ? [{ text: options.systemPrompt }]
+      : undefined;
+
+    // Build inference config
+    const inferenceConfig = {
+      maxTokens: options.maxTokens,
+      ...(options.temperature !== undefined && { temperature: options.temperature }),
+    };
+
+    // Detect model reasoning type and build appropriate config
+    const modelReasoningType = detectBedrockReasoningType(modelId);
+    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
+    const additionalModelRequestFields = buildReasoningConfig(modelReasoningType, {
+      ...options,
+      supportsAdaptiveReasoning: modelMeta.supportsAdaptiveReasoning,
+      onlyAdaptiveReasoning: modelMeta.onlyAdaptiveReasoning,
+      supportedReasoningEfforts: modelMeta.supportedReasoningEfforts,
+      reasoningMode: modelMeta.reasoningMode,
+      thinkingOffType: modelMeta.thinkingOffType,
+    });
+
+    return {
+      call: options.disableStream ? 'new ConverseCommand' : 'new ConverseStreamCommand',
+      params: {
+        modelId,
+        messages: bedrockMessages,
+        system: systemPrompt,
+        ...(toolConfig && { toolConfig }),
+        inferenceConfig,
+        ...(additionalModelRequestFields && { additionalModelRequestFields }),
+      },
+    };
+  }
+
   /**
    * Send message with streaming using ConverseStreamCommand
    */
@@ -690,25 +908,7 @@ export class BedrockClient implements APIClient {
     messages: Message<BedrockFullContent>[],
     modelId: string,
     apiDefinition: APIDefinition,
-    options: {
-      temperature?: number;
-      maxTokens: number;
-      enableReasoning: boolean;
-      reasoningBudgetTokens: number;
-      thinkingKeepTurns?: number;
-      pruneThinkingKeepTurns?: number;
-      reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
-      systemPrompt?: string;
-      preFillResponse?: string;
-      webSearchEnabled?: boolean;
-      enabledTools?: string[];
-      toolOptions?: Record<string, ToolOptions>;
-      disableStream?: boolean;
-      signal: AbortSignal;
-      checkpointMessageId?: string;
-      tidyToolNames?: Set<string>;
-    }
+    options: BedrockSendOptions
   ): AsyncGenerator<StreamChunk, StreamResult<BedrockFullContent>, unknown> {
     try {
       const { region, runtimeUrl } = parseBedrockEndpoint(apiDefinition.baseUrl);
@@ -723,70 +923,15 @@ export class BedrockClient implements APIClient {
         ...(runtimeUrl && { endpoint: runtimeUrl }),
       });
 
-      // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
-      const tidiedMessages = tidyMessages(
-        messages,
-        options.checkpointMessageId,
-        options.tidyToolNames,
-        apiDefinition.advancedSettings?.pruneThinking ?? false,
-        apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-        options.pruneThinkingKeepTurns
-      ) as typeof messages;
+      const { params } = await this.buildRequest(messages, modelId, apiDefinition, options);
 
-      // Convert messages to Bedrock format
-      const bedrockMessages = this.convertMessages(tidiedMessages);
-
-      // Build tool config
-      const toolConfig = this.buildToolConfig(options.enabledTools, options.toolOptions);
-
-      // Build system prompt
-      const systemPrompt: SystemContentBlock[] | undefined = options.systemPrompt
-        ? [{ text: options.systemPrompt }]
-        : undefined;
-
-      // Build inference config
-      const inferenceConfig = {
-        maxTokens: options.maxTokens,
-        ...(options.temperature !== undefined && { temperature: options.temperature }),
-      };
-
-      // Detect model reasoning type and build appropriate config
-      const modelReasoningType = detectBedrockReasoningType(modelId);
-      const modelMeta = getModelMetadataFor(apiDefinition, modelId);
-      const additionalModelRequestFields = buildReasoningConfig(modelReasoningType, {
-        ...options,
-        supportsAdaptiveReasoning: modelMeta.supportsAdaptiveReasoning,
-        onlyAdaptiveReasoning: modelMeta.onlyAdaptiveReasoning,
-        supportedReasoningEfforts: modelMeta.supportedReasoningEfforts,
-        reasoningMode: modelMeta.reasoningMode,
-        thinkingOffType: modelMeta.thinkingOffType,
-      });
-
-      // Use non-streaming if requested
       if (options.disableStream) {
-        return yield* this.sendMessageNonStreaming(
-          runtimeClient,
-          modelId,
-          bedrockMessages,
-          systemPrompt,
-          toolConfig,
-          inferenceConfig,
-          additionalModelRequestFields,
-          options.signal
-        );
+        return yield* this.sendMessageNonStreaming(runtimeClient, params, options.signal);
       }
 
-      // Streaming path
-      const command = new ConverseStreamCommand({
-        modelId,
-        messages: bedrockMessages,
-        system: systemPrompt,
-        ...(toolConfig && { toolConfig }),
-        inferenceConfig,
-        ...(additionalModelRequestFields && { additionalModelRequestFields }),
+      const response = await runtimeClient.send(new ConverseStreamCommand(params), {
+        abortSignal: options.signal,
       });
-
-      const response = await runtimeClient.send(command, { abortSignal: options.signal });
 
       if (!response.stream) {
         throw new Error('No stream in response');
@@ -857,24 +1002,10 @@ export class BedrockClient implements APIClient {
    */
   private async *sendMessageNonStreaming(
     client: BedrockRuntimeClient,
-    modelId: string,
-    messages: BedrockMessage[],
-    system: SystemContentBlock[] | undefined,
-    toolConfig: ToolConfiguration | undefined,
-    inferenceConfig: { maxTokens: number; temperature?: number },
-    additionalModelRequestFields: DocumentType | undefined,
+    params: ConverseStreamCommandInput,
     signal: AbortSignal
   ): AsyncGenerator<StreamChunk, StreamResult<BedrockFullContent>, unknown> {
-    const command = new ConverseCommand({
-      modelId,
-      messages,
-      system,
-      ...(toolConfig && { toolConfig }),
-      inferenceConfig,
-      ...(additionalModelRequestFields && { additionalModelRequestFields }),
-    });
-
-    const response = await client.send(command, { abortSignal: signal });
+    const response = await client.send(new ConverseCommand(params), { abortSignal: signal });
 
     // Convert response to stream chunks using the mapper helper
     const chunks = convertConverseResponseToStreamChunks(response);
@@ -949,30 +1080,9 @@ export class BedrockClient implements APIClient {
       // Fall back to text content
       const contentBlocks: ContentBlock[] = [];
 
-      // Add image blocks if attachments present
       if (msg.role === 'user' && msg.attachments?.length) {
         for (const attachment of msg.attachments) {
-          // Convert base64 to Uint8Array
-          const binaryStr = atob(attachment.data);
-          const bytes = new Uint8Array(binaryStr.length);
-          for (let i = 0; i < binaryStr.length; i++) {
-            bytes[i] = binaryStr.charCodeAt(i);
-          }
-
-          // Map MIME type to Bedrock format
-          const formatMap: Record<string, 'jpeg' | 'png' | 'gif' | 'webp'> = {
-            'image/jpeg': 'jpeg',
-            'image/png': 'png',
-            'image/gif': 'gif',
-            'image/webp': 'webp',
-          };
-
-          contentBlocks.push({
-            image: {
-              format: formatMap[attachment.mimeType] || 'jpeg',
-              source: { bytes },
-            },
-          });
+          contentBlocks.push(buildBedrockAttachmentBlock(attachment));
         }
       }
 
@@ -983,8 +1093,7 @@ export class BedrockClient implements APIClient {
         const mode = effectiveInjectionMode(msg.content.injectionMode, 'bedrock');
         if (mode === 'as-file') {
           for (const file of files) {
-            // Bedrock document name: alphanumeric, whitespace, hyphens, parens, brackets only
-            const sanitizedName = file.path.replace(/[^a-zA-Z0-9\s\-()[\]]/g, '-');
+            const sanitizedName = sanitizeBedrockDocumentName(file.path);
             const encoder = new TextEncoder();
             contentBlocks.push({
               document: {

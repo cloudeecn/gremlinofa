@@ -39,10 +39,10 @@ function Harness({
 
 const input = () => screen.getByLabelText('Amount') as HTMLInputElement;
 const committed = () => screen.getByTestId('committed').textContent;
+const user = userEvent.setup({ delay: null });
 
 describe('NumberInput', () => {
   it('lets the field be cleared and retyped', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={5} />);
 
     await user.clear(input());
@@ -55,7 +55,6 @@ describe('NumberInput', () => {
   });
 
   it('backspace then type replaces the number instead of appending to it', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={5} />);
 
     await user.type(input(), '{Backspace}8');
@@ -64,7 +63,6 @@ describe('NumberInput', () => {
   });
 
   it('commits an out-of-range draft clamped while typing and shows the clamp on blur', async () => {
-    const user = userEvent.setup();
     const onCommit = vi.fn();
     render(<Harness initial={5} max={10} onCommit={onCommit} />);
 
@@ -83,7 +81,6 @@ describe('NumberInput', () => {
   });
 
   it('clamps up to min', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={20000} min={10000} />);
 
     await user.clear(input());
@@ -97,7 +94,6 @@ describe('NumberInput', () => {
   });
 
   it('keeps the last commit while the draft does not parse, and reverts to it on blur', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={5} min={1} />);
 
     await user.clear(input());
@@ -111,7 +107,6 @@ describe('NumberInput', () => {
   });
 
   it('reverts an empty field to the current value on blur', async () => {
-    const user = userEvent.setup();
     const onCommit = vi.fn();
     render(<Harness initial={5} onCommit={onCommit} />);
 
@@ -122,7 +117,6 @@ describe('NumberInput', () => {
   });
 
   it('truncates a fraction in integer mode', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={5} />);
 
     await user.clear(input());
@@ -133,7 +127,6 @@ describe('NumberInput', () => {
   });
 
   it('shows a value that changes from outside while not focused', async () => {
-    const user = userEvent.setup();
     render(<Harness initial={5} />);
 
     await user.click(screen.getByRole('button', { name: 'Reset elsewhere' }));

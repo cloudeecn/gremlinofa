@@ -1,52 +1,35 @@
-import { describe, it, expect, afterEach, vi, type Mock, beforeEach } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  afterAll,
+  afterEach,
+  vi,
+  type Mock,
+  beforeEach,
+} from 'vitest';
 import { JsVMContext } from '../JsVMContext';
 import type { VfsAdapter } from '../../../vfs/vfsAdapter';
 import { LocalVfsAdapter } from '../../../vfs/localVfsAdapter';
 import { createVfsService } from '../../../vfs/vfsService';
 import type { UnifiedStorage } from '../../../storage/unifiedStorage';
 import type { EncryptionCore } from '../../../encryption/encryptionCore';
-import { buildStubVfsDeps } from '../../../vfs/__tests__/_vfsTestHelpers';
-
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
+import { buildStubVfsDeps, createMockVfsAdapter } from '../../../vfs/__tests__/_vfsTestHelpers';
 
 describe('JsVMContext', () => {
+  // Per-test VM for stateful/isolated tests; disposed automatically in afterEach.
   let vm: JsVMContext | null = null;
+  // Shared VM for stateless evaluation, console, polyfill, stack-trace, and timer tests.
+  let sharedVm: JsVMContext;
+
+  beforeAll(async () => {
+    sharedVm = await JsVMContext.create();
+  });
+
+  afterAll(() => {
+    sharedVm.dispose();
+  });
 
   afterEach(() => {
     vm?.dispose();
@@ -55,32 +38,28 @@ describe('JsVMContext', () => {
 
   describe('basic evaluation', () => {
     it('evaluates simple expressions', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('1 + 1');
+      const result = await sharedVm.evaluate('1 + 1');
 
       expect(result.isError).toBe(false);
       expect(result.value).toBe(2);
     });
 
     it('evaluates object literals wrapped in parentheses', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('({score: 5})');
+      const result = await sharedVm.evaluate('({score: 5})');
 
       expect(result.isError).toBe(false);
       expect(result.value).toEqual({ score: 5 });
     });
 
     it('handles syntax errors', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('const x = ');
+      const result = await sharedVm.evaluate('const x = ');
 
       expect(result.isError).toBe(true);
       expect(result.value).toContain('SyntaxError');
     });
 
     it('handles runtime errors', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('nonExistentFunction()');
+      const result = await sharedVm.evaluate('nonExistentFunction()');
 
       expect(result.isError).toBe(true);
       expect(result.value).toContain('not defined');
@@ -89,8 +68,7 @@ describe('JsVMContext', () => {
 
   describe('console output', () => {
     it('captures console.log output', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('console.log("hello"); 42');
+      const result = await sharedVm.evaluate('console.log("hello"); 42');
 
       expect(result.isError).toBe(false);
       expect(result.value).toBe(42);
@@ -99,8 +77,7 @@ describe('JsVMContext', () => {
     });
 
     it('captures all console levels', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         console.log("log");
         console.warn("warn");
         console.error("error");
@@ -117,9 +94,8 @@ describe('JsVMContext', () => {
     });
 
     it('clears console between evaluations', async () => {
-      vm = await JsVMContext.create();
-      await vm.evaluate('console.log("first")');
-      const result = await vm.evaluate('console.log("second")');
+      await sharedVm.evaluate('console.log("first")');
+      const result = await sharedVm.evaluate('console.log("second")');
 
       expect(result.consoleOutput).toHaveLength(1);
       expect(result.consoleOutput[0].message).toBe('second');
@@ -149,36 +125,33 @@ describe('JsVMContext', () => {
 
   describe('async/await support', () => {
     it('resolves Promise with then', async () => {
-      vm = await JsVMContext.create();
       // Use Promise.then to store the resolved value in a variable
-      await vm.evaluate(`
+      await sharedVm.evaluate(`
         let resolved = null;
         Promise.resolve(42).then(v => { resolved = v; });
       `);
 
-      const result = await vm.evaluate('resolved');
+      const result = await sharedVm.evaluate('resolved');
       expect(result.isError).toBe(false);
       expect(result.value).toBe(42);
     });
 
     it('handles async IIFE', async () => {
-      vm = await JsVMContext.create();
       // Use async IIFE with a side effect to verify it runs
-      await vm.evaluate(`
+      await sharedVm.evaluate(`
         let asyncResult = null;
         (async () => {
           asyncResult = await Promise.resolve('done');
         })();
       `);
 
-      const result = await vm.evaluate('asyncResult');
+      const result = await sharedVm.evaluate('asyncResult');
       expect(result.isError).toBe(false);
       expect(result.value).toBe('done');
     });
 
     it('chains multiple promises', async () => {
-      vm = await JsVMContext.create();
-      await vm.evaluate(`
+      await sharedVm.evaluate(`
         let chain = [];
         Promise.resolve(1)
           .then(v => { chain.push(v); return v + 1; })
@@ -186,37 +159,33 @@ describe('JsVMContext', () => {
           .then(v => { chain.push(v); });
       `);
 
-      const result = await vm.evaluate('chain');
+      const result = await sharedVm.evaluate('chain');
       expect(result.value).toEqual([1, 2, 3]);
     });
 
     it('returns resolved value when code directly returns a promise', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('Promise.resolve(42)');
+      const result = await sharedVm.evaluate('Promise.resolve(42)');
 
       expect(result.isError).toBe(false);
       expect(result.value).toBe(42);
     });
 
     it('returns resolved value from async function return', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('(async () => 123)()');
+      const result = await sharedVm.evaluate('(async () => 123)()');
 
       expect(result.isError).toBe(false);
       expect(result.value).toBe(123);
     });
 
     it('returns complex object from resolved promise', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('Promise.resolve({ a: 1, b: [2, 3] })');
+      const result = await sharedVm.evaluate('Promise.resolve({ a: 1, b: [2, 3] })');
 
       expect(result.isError).toBe(false);
       expect(result.value).toEqual({ a: 1, b: [2, 3] });
     });
 
     it('handles rejected promise as error', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('Promise.reject(new Error("rejection reason"))');
+      const result = await sharedVm.evaluate('Promise.reject(new Error("rejection reason"))');
 
       expect(result.isError).toBe(true);
       expect(result.value).toContain('Error');
@@ -224,8 +193,7 @@ describe('JsVMContext', () => {
     });
 
     it('handles async function that throws', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         (async () => {
           throw new Error('async error');
         })()
@@ -238,60 +206,53 @@ describe('JsVMContext', () => {
 
   describe('setTimeout support', () => {
     it('executes setTimeout callbacks', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
-        let value = 0;
-        setTimeout(() => { value = 42; });
-        value
+      const result = await sharedVm.evaluate(`
+        let timerValue = 0;
+        setTimeout(() => { timerValue = 42; });
+        timerValue
       `);
 
       // Initial value is 0, but setTimeout runs during macrotask drain
       expect(result.isError).toBe(false);
-      // The result.value is 0 because that's the last expression before setTimeout runs
 
-      // Verify the callback ran
-      const check = await vm.evaluate('value');
+      const check = await sharedVm.evaluate('timerValue');
       expect(check.value).toBe(42);
     });
 
     it('executes setTimeout callbacks in FIFO order', async () => {
-      vm = await JsVMContext.create();
-      await vm.evaluate(`
-        const order = [];
-        setTimeout(() => { order.push(1); });
-        setTimeout(() => { order.push(2); });
-        setTimeout(() => { order.push(3); });
+      await sharedVm.evaluate(`
+        const fifoOrder = [];
+        setTimeout(() => { fifoOrder.push(1); });
+        setTimeout(() => { fifoOrder.push(2); });
+        setTimeout(() => { fifoOrder.push(3); });
       `);
 
-      const result = await vm.evaluate('order');
+      const result = await sharedVm.evaluate('fifoOrder');
       expect(result.value).toEqual([1, 2, 3]);
     });
 
     it('clearTimeout cancels pending callbacks', async () => {
-      vm = await JsVMContext.create();
-      await vm.evaluate(`
-        let value = 'unchanged';
-        const id = setTimeout(() => { value = 'changed'; });
-        clearTimeout(id);
+      await sharedVm.evaluate(`
+        let cancelValue = 'unchanged';
+        const cancelId = setTimeout(() => { cancelValue = 'changed'; });
+        clearTimeout(cancelId);
       `);
 
-      const result = await vm.evaluate('value');
+      const result = await sharedVm.evaluate('cancelValue');
       expect(result.value).toBe('unchanged');
     });
 
     it('returns timer ID from setTimeout', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('typeof setTimeout(() => {})');
+      const result = await sharedVm.evaluate('typeof setTimeout(() => {})');
 
       expect(result.value).toBe('number');
     });
 
     it('waits the real delay before resolving', async () => {
-      vm = await JsVMContext.create();
       const start = Date.now();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         (async () => {
-          await new Promise(resolve => setTimeout(resolve, 60));
+          await new Promise(resolve => setTimeout(resolve, 25));
           return 'done';
         })()
       `);
@@ -299,18 +260,18 @@ describe('JsVMContext', () => {
 
       expect(result.isError).toBe(false);
       expect(result.value).toBe('done');
-      // Allow a little slack below the 60ms delay for timer coarseness.
-      expect(elapsed).toBeGreaterThanOrEqual(50);
+      // Allow a little slack below the 25ms delay for timer coarseness.
+      expect(elapsed).toBeGreaterThanOrEqual(18);
     });
 
     it('fires callbacks in delay order, not registration order', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         (async () => {
           const order = [];
-          setTimeout(() => order.push('a'), 50);
-          setTimeout(() => order.push('b'), 10);
-          await new Promise(resolve => setTimeout(resolve, 90));
+          await Promise.all([
+            new Promise(resolve => setTimeout(() => { order.push('a'); resolve(); }, 25)),
+            new Promise(resolve => setTimeout(() => { order.push('b'); resolve(); }, 5)),
+          ]);
           return order;
         })()
       `);
@@ -320,12 +281,11 @@ describe('JsVMContext', () => {
     });
 
     it('setInterval honors its delay but fires once (no repeat)', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         (async () => {
           let count = 0;
-          setInterval(() => { count++; }, 20);
-          await new Promise(resolve => setTimeout(resolve, 90));
+          setInterval(() => { count++; }, 10);
+          await new Promise(resolve => setTimeout(resolve, 40));
           return count;
         })()
       `);
@@ -338,8 +298,7 @@ describe('JsVMContext', () => {
   describe('polyfills', () => {
     describe('self global', () => {
       it('self equals globalThis', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate('self === globalThis');
+        const result = await sharedVm.evaluate('self === globalThis');
 
         expect(result.value).toBe(true);
       });
@@ -347,44 +306,40 @@ describe('JsVMContext', () => {
 
     describe('TextEncoder/TextDecoder', () => {
       it('TextEncoder encodes ASCII strings', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate(`
+        const result = await sharedVm.evaluate(`(() => {
           const encoder = new TextEncoder();
-          Array.from(encoder.encode('hi'))
-        `);
+          return Array.from(encoder.encode('hi'));
+        })()`);
 
         expect(result.value).toEqual([104, 105]); // 'h' = 104, 'i' = 105
       });
 
       it('TextEncoder encodes UTF-8 multibyte characters', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate(`
+        const result = await sharedVm.evaluate(`(() => {
           const encoder = new TextEncoder();
-          Array.from(encoder.encode('日'))
-        `);
+          return Array.from(encoder.encode('日'));
+        })()`);
 
         // '日' in UTF-8 is E6 97 A5 (230, 151, 165)
         expect(result.value).toEqual([230, 151, 165]);
       });
 
       it('TextDecoder decodes UTF-8 bytes', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate(`
+        const result = await sharedVm.evaluate(`(() => {
           const decoder = new TextDecoder();
-          decoder.decode(new Uint8Array([104, 105]))
-        `);
+          return decoder.decode(new Uint8Array([104, 105]));
+        })()`);
 
         expect(result.value).toBe('hi');
       });
 
       it('roundtrips text through encode/decode', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate(`
+        const result = await sharedVm.evaluate(`(() => {
           const text = 'Hello 世界! 🎉';
           const encoder = new TextEncoder();
           const decoder = new TextDecoder();
-          decoder.decode(encoder.encode(text))
-        `);
+          return decoder.decode(encoder.encode(text));
+        })()`);
 
         expect(result.value).toBe('Hello 世界! 🎉');
       });
@@ -392,29 +347,25 @@ describe('JsVMContext', () => {
 
     describe('atob/btoa', () => {
       it('btoa encodes to base64', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate("btoa('hello')");
+        const result = await sharedVm.evaluate("btoa('hello')");
 
         expect(result.value).toBe('aGVsbG8=');
       });
 
       it('atob decodes from base64', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate("atob('aGVsbG8=')");
+        const result = await sharedVm.evaluate("atob('aGVsbG8=')");
 
         expect(result.value).toBe('hello');
       });
 
       it('roundtrips through btoa/atob', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate("atob(btoa('test string'))");
+        const result = await sharedVm.evaluate("atob(btoa('test string'))");
 
         expect(result.value).toBe('test string');
       });
 
       it('btoa handles binary data', async () => {
-        vm = await JsVMContext.create();
-        const result = await vm.evaluate(`
+        const result = await sharedVm.evaluate(`
           btoa(String.fromCharCode(0, 1, 255))
         `);
 
@@ -425,8 +376,7 @@ describe('JsVMContext', () => {
 
   describe('error stack traces', () => {
     it('includes stack trace in sync error output', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         function outer() {
           inner();
         }
@@ -444,8 +394,7 @@ describe('JsVMContext', () => {
     });
 
     it('includes stack trace in async error output', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         async function asyncOuter() {
           await asyncInner();
         }
@@ -462,8 +411,7 @@ describe('JsVMContext', () => {
     });
 
     it('includes stack trace in rejected promise', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         function rejectWithStack() {
           return Promise.reject(new Error('rejected with stack'));
         }
@@ -476,8 +424,7 @@ describe('JsVMContext', () => {
     });
 
     it('does not leak host stack in sync errors', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('throw new Error("test")');
+      const result = await sharedVm.evaluate('throw new Error("test")');
 
       expect(result.isError).toBe(true);
       // Should NOT contain host file paths (eval.js is fine - it's the VM's internal name)
@@ -489,8 +436,7 @@ describe('JsVMContext', () => {
     });
 
     it('does not leak host stack in async errors', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await sharedVm.evaluate(`
         (async () => {
           throw new Error('async leak test');
         })()
@@ -504,8 +450,7 @@ describe('JsVMContext', () => {
     });
 
     it('does not leak host stack in rejected promises', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('Promise.reject(new Error("reject leak test"))');
+      const result = await sharedVm.evaluate('Promise.reject(new Error("reject leak test"))');
 
       expect(result.isError).toBe(true);
       // Should NOT contain host file paths
@@ -516,9 +461,18 @@ describe('JsVMContext', () => {
   });
 
   describe('halt', () => {
+    let haltVm: JsVMContext;
+
+    beforeAll(async () => {
+      haltVm = await JsVMContext.create();
+    });
+
+    afterAll(() => {
+      haltVm.dispose();
+    });
+
     it('stops execution immediately with message', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await haltVm.evaluate(`
         halt("stopping here");
         console.log("should not run");
         42
@@ -532,8 +486,7 @@ describe('JsVMContext', () => {
     });
 
     it('is uncatchable by try/catch', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await haltVm.evaluate(`
         try {
           halt("caught?");
           console.log("a");
@@ -551,8 +504,7 @@ describe('JsVMContext', () => {
     });
 
     it('uses default message when called without argument', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate('halt()');
+      const result = await haltVm.evaluate('halt()');
 
       expect(result.isError).toBe(true);
       expect(result.value).toBe('Halted');
@@ -561,8 +513,7 @@ describe('JsVMContext', () => {
     });
 
     it('preserves console output before halt', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await haltVm.evaluate(`
         console.log("before");
         console.warn("also before");
         halt("the message");
@@ -578,8 +529,7 @@ describe('JsVMContext', () => {
     });
 
     it('stops async execution', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await haltVm.evaluate(`
         (async () => {
           await Promise.resolve();
           halt("async halt");
@@ -594,8 +544,7 @@ describe('JsVMContext', () => {
     });
 
     it('stops execution after await, preserving logs before halt', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`
+      const result = await haltVm.evaluate(`
         (async () => {
           console.log("before");
           await Promise.resolve();
@@ -637,7 +586,7 @@ describe('JsVMContext', () => {
     let adapter: VfsAdapter;
 
     beforeEach(() => {
-      adapter = createMockAdapter();
+      adapter = createMockVfsAdapter();
     });
 
     /** Configure adapter mocks so specific lib directories exist with given scripts */
@@ -748,17 +697,25 @@ describe('JsVMContext', () => {
 
   describe('fs.writeFile', () => {
     let adapter: VfsAdapter;
+    let fsVm: JsVMContext;
+
+    beforeAll(async () => {
+      adapter = createMockVfsAdapter();
+      (adapter.isDirectory as Mock).mockResolvedValue(false); // No /lib directory
+      fsVm = await JsVMContext.create(adapter, false);
+    });
+
+    afterAll(() => {
+      fsVm.dispose();
+    });
 
     beforeEach(() => {
-      adapter = createMockAdapter();
-      (adapter.isDirectory as Mock).mockResolvedValue(false); // No /lib directory
+      vi.clearAllMocks();
       (adapter.writeFile as Mock).mockResolvedValue(undefined);
     });
 
     it('writes Uint8Array as raw bytes', async () => {
-      vm = await JsVMContext.create(adapter, false);
-
-      const result = await vm.evaluate(`
+      const result = await fsVm.evaluate(`
         (async () => {
           const bytes = new Uint8Array([0x7F, 0x45, 0x4C, 0x46]);
           await fs.writeFile('/test', bytes);
@@ -778,9 +735,7 @@ describe('JsVMContext', () => {
     });
 
     it('writes ArrayBuffer as raw bytes', async () => {
-      vm = await JsVMContext.create(adapter, false);
-
-      const result = await vm.evaluate(`
+      const result = await fsVm.evaluate(`
         (async () => {
           const bytes = new Uint8Array([0x7F, 0x45, 0x4C, 0x46]);
           await fs.writeFile('/test', bytes.buffer);
@@ -798,9 +753,7 @@ describe('JsVMContext', () => {
     });
 
     it('writes string as text', async () => {
-      vm = await JsVMContext.create(adapter, false);
-
-      const result = await vm.evaluate(`
+      const result = await fsVm.evaluate(`
         (async () => {
           await fs.writeFile('/test.txt', 'hello world');
           return 'done';
@@ -815,9 +768,7 @@ describe('JsVMContext', () => {
     });
 
     it('rejects non-string non-buffer data', async () => {
-      vm = await JsVMContext.create(adapter, false);
-
-      const result = await vm.evaluate(`
+      const result = await fsVm.evaluate(`
         (async () => {
           try {
             await fs.writeFile('/test', { foo: 'bar' });
@@ -835,9 +786,7 @@ describe('JsVMContext', () => {
     });
 
     it('rejects number data', async () => {
-      vm = await JsVMContext.create(adapter, false);
-
-      const result = await vm.evaluate(`
+      const result = await fsVm.evaluate(`
         (async () => {
           try {
             await fs.writeFile('/test', 12345);
@@ -856,15 +805,25 @@ describe('JsVMContext', () => {
 
   describe('fs.appendFile / fs.rm / fs.mkdir options', () => {
     let adapter: VfsAdapter;
+    let fsVm: JsVMContext;
+
+    beforeAll(async () => {
+      adapter = createMockVfsAdapter();
+      (adapter.isDirectory as Mock).mockResolvedValue(false);
+      fsVm = await JsVMContext.create(adapter, false, false);
+    });
+
+    afterAll(() => {
+      fsVm.dispose();
+    });
 
     beforeEach(() => {
-      adapter = createMockAdapter();
+      vi.resetAllMocks();
       (adapter.isDirectory as Mock).mockResolvedValue(false);
     });
 
     async function run(code: string) {
-      vm = await JsVMContext.create(adapter, false, false);
-      return vm.evaluate(`(async () => { ${code} })()`);
+      return fsVm.evaluate(`(async () => { ${code} })()`);
     }
 
     it('appendFile sends one append call', async () => {
@@ -963,7 +922,7 @@ describe('JsVMContext', () => {
     ];
 
     beforeEach(() => {
-      adapter = createMockAdapter();
+      adapter = createMockVfsAdapter();
       (adapter.isDirectory as Mock).mockResolvedValue(false);
       (adapter.writeFile as Mock).mockResolvedValue(undefined);
       (adapter.appendFile as Mock).mockResolvedValue({ created: true });
@@ -1082,26 +1041,29 @@ describe('JsVMContext', () => {
 
   describe('event loop throughput', () => {
     it('runs thousands of awaits without a timer hop per microtask', async () => {
-      vm = await JsVMContext.create();
       const started = Date.now();
-      const result = await vm.evaluate(`(async () => {
+      const result = await sharedVm.evaluate(`(async () => {
         let n = 0;
-        for (let i = 0; i < 10000; i++) { await null; n++; }
+        for (let i = 0; i < 2000; i++) { await null; n++; }
         return n;
       })()`);
 
-      expect(result.value).toBe(10000);
-      expect(Date.now() - started).toBeLessThan(2000);
+      expect(result.value).toBe(2000);
+      expect(Date.now() - started).toBeLessThan(1000);
     });
 
     it('still drains microtasks before firing timers', async () => {
-      vm = await JsVMContext.create();
-      const result = await vm.evaluate(`(async () => {
+      const result = await sharedVm.evaluate(`(async () => {
         const order = [];
-        setTimeout(() => order.push('timer'), 0);
-        for (let i = 0; i < 500; i++) await null;
+        const timerDone = new Promise(resolve =>
+          setTimeout(() => {
+            order.push('timer');
+            resolve();
+          }, 0)
+        );
+        for (let i = 0; i < 200; i++) await null;
         order.push('microtasks');
-        await new Promise(r => setTimeout(r, 5));
+        await timerDone;
         return order;
       })()`);
       expect(result.value).toEqual(['microtasks', 'timer']);

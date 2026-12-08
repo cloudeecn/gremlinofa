@@ -26,8 +26,11 @@
 
 import type {
   APIDefinition,
+  AgyUsageSummary,
   AttachmentSection,
   Chat,
+  ChatListCursor,
+  ChatListPage,
   ChatAgentConfig,
   Message,
   MessageAttachment,
@@ -322,8 +325,12 @@ export class GremlinClient {
   // CRUD — chats
   // ==========================================================================
 
-  getChats(projectId: string): Promise<Chat[]> {
-    return this.request('listChats', { projectId });
+  /** One page of a project's chats, newest first. Pass `nextCursor` back as `before`. */
+  getChats(
+    projectId: string,
+    page?: { limit?: number; before?: ChatListCursor }
+  ): Promise<ChatListPage> {
+    return this.request('listChats', { projectId, ...page });
   }
 
   getChat(chatId: string): Promise<Chat | null> {
@@ -383,6 +390,14 @@ export class GremlinClient {
     overrides?: ChatAgentConfig
   ): Promise<{ text: string; segments: PromptSegment[] }> {
     return this.request('previewChatSystemPrompt', { chatId, overrides });
+  }
+
+  /** The SDK request the chat's current provider would get for the context up to a message. */
+  async previewChatRequest(
+    chatId: string,
+    uptoMessageId: string
+  ): Promise<MethodResult<'previewChatRequest'>> {
+    return this.request('previewChatRequest', { chatId, uptoMessageId });
   }
 
   async getMessageCount(chatId: string): Promise<number> {
@@ -462,6 +477,10 @@ export class GremlinClient {
 
   async deleteModelsCache(apiDefId: string): Promise<void> {
     await this.request('deleteModelsCache', { apiDefId });
+  }
+
+  getAgyUsage(apiDefId: string): Promise<AgyUsageSummary> {
+    return this.request('getAgyUsage', { apiDefId });
   }
 
   // ==========================================================================

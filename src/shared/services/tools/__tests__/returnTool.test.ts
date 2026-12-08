@@ -31,7 +31,7 @@ describe('returnTool', () => {
     });
 
     it('should be bridgeable to claude-agent (free-run return)', () => {
-      expect(returnTool.claudeAgentBridgeable).toBe(true);
+      expect(returnTool.hostBridgeable).toBe(true);
     });
 
     it('should have correct icons', () => {

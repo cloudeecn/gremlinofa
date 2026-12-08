@@ -1,46 +1,9 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+import { describe, it, expect, beforeEach, type Mock } from 'vitest';
 import { dummyTool } from '../dummyTool';
 import type { ToolContext, ToolResult } from '../../../protocol/types';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
+import { createMockVfsAdapter } from '../../vfs/__tests__/_vfsTestHelpers';
 import { stubBackendDeps } from './testStubs';
-
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
 
 let mockAdapter: VfsAdapter;
 
@@ -55,12 +18,12 @@ describe('dummyTool', () => {
   let ctx: ToolContext;
 
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
     ctx = {
       projectId: 'test-project',
       chatId: 'chat-123',
       vfsAdapter: mockAdapter,
-      createVfsAdapter: () => createMockAdapter(),
+      createVfsAdapter: () => createMockVfsAdapter(),
       signal: new AbortController().signal,
       ...stubBackendDeps,
     };
@@ -81,7 +44,7 @@ describe('dummyTool', () => {
     });
 
     it('is bridgeable to claude-agent (activeHook rides the side-channel)', () => {
-      expect(dummyTool.claudeAgentBridgeable).toBe(true);
+      expect(dummyTool.hostBridgeable).toBe(true);
     });
 
     it('requires action in input schema', () => {

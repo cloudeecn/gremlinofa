@@ -14,7 +14,7 @@ const FLASH_2027_PRICE: ScheduledPrice = {
   cacheReadPrice: 0.15,
 };
 
-/** Both Gemini 4 models' price from 2026-12-01, when the introductory rate ends. */
+/** Gemini 4 Carbon and Argon's price from 2026-12-01, when the introductory rate ends. */
 const GEMINI_4_DECEMBER_PRICE: ScheduledPrice = {
   effectiveFrom: '2026-12-01',
   inputPrice: 4.0,
@@ -23,6 +23,62 @@ const GEMINI_4_DECEMBER_PRICE: ScheduledPrice = {
 };
 
 export const GOOGLE_MODELS: ModelKnowledge[] = [
+  // Gemini Pro Orchestrator (Antigravity orchestrator models, e.g.
+  // `gemini-pro-orchestrator-neon`). No published API-key price, so price
+  // fields stay undefined (`isCostUnreliable` stays true) while capabilities
+  // and the 1M context window are known upfront.
+  {
+    matches: [
+      {
+        apiType: ['google'],
+        modelIdFuzz: [{ modelIdPrefix: 'gemini-pro-orchestrator' }],
+      },
+    ],
+    contextWindow: 1048576,
+    maxOutputTokens: 65536,
+    reasoningMode: 'always',
+    supportsTemperature: false,
+    supportsTools: true,
+  },
+  // Gemini 4 Neon (GA 2026-11-18, paid tier only) and Hydrogen (GA 2026-11-12,
+  // Google's suggested upgrade from 3.8 Flash): flat price across the 1M
+  // window, no introductory rate. thinking_level accepts low / medium / high
+  // (default) / xhigh; `minimal` is an error. Like Carbon and Argon, output
+  // past 65,536 needs long decode.
+  {
+    matches: [
+      {
+        apiType: ['google'],
+        modelIdFuzz: [{ modelIdPrefix: 'gemini-4-neon' }],
+      },
+    ],
+    inputPrice: 3.0,
+    outputPrice: 15.0,
+    cacheReadPrice: 0.15,
+    contextWindow: 1048576,
+    maxOutputTokens: 65536,
+    reasoningMode: 'always',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    supportsTemperature: false,
+    supportsTools: true,
+  },
+  {
+    matches: [
+      {
+        apiType: ['google'],
+        modelIdFuzz: [{ modelIdPrefix: 'gemini-4-hydrogen' }],
+      },
+    ],
+    inputPrice: 1.5,
+    outputPrice: 7.5,
+    cacheReadPrice: 0.075,
+    contextWindow: 1048576,
+    maxOutputTokens: 65536,
+    reasoningMode: 'always',
+    supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
+    supportsTemperature: false,
+    supportsTools: true,
+  },
   // Gemini 4 Carbon (GA 2026-11-10) — same price, limits and thinking ladder
   // as Argon, which Google pitches as the one that spends fewer tokens per turn.
   {
@@ -157,8 +213,8 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     inputPrice: 1.5,
     outputPrice: 9.0,
     cacheReadPrice: 0.15,
-    contextWindow: 1000000,
-    maxOutputTokens: 64000,
+    contextWindow: 1048576,
+    maxOutputTokens: 65536,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     supportsTemperature: true,
@@ -185,7 +241,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     supportsTemperature: true,
     supportsTools: true,
   },
-  // Gemini 3.1 Flash Lite Preview — earliest shutdown 2027-05-07.
+  // Gemini 3.1 Flash Lite — earliest shutdown 2027-05-07.
   {
     matches: [
       {
@@ -197,7 +253,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     outputPrice: 1.5,
     cacheReadPrice: 0.025,
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     supportsTemperature: true,
@@ -215,7 +271,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     outputPrice: 12.0,
     cacheReadPrice: 0.2,
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high'],
     supportsTemperature: true,
@@ -233,7 +289,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     outputPrice: 3.0,
     cacheReadPrice: 0.05,
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     supportsTemperature: true,
@@ -265,7 +321,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
       FLASH_2027_PRICE,
     ],
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'always',
     supportsTemperature: true,
     supportsTools: true,
@@ -283,7 +339,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     outputPrice: 0.4,
     cacheReadPrice: 0.01,
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'optional',
     supportsTemperature: true,
     supportsTools: true,
@@ -301,7 +357,7 @@ export const GOOGLE_MODELS: ModelKnowledge[] = [
     outputPrice: 2.5,
     cacheReadPrice: 0.03,
     contextWindow: 1048576,
-    maxOutputTokens: 65535,
+    maxOutputTokens: 65536,
     reasoningMode: 'optional',
     supportsTemperature: true,
     supportsTools: true,

@@ -40,7 +40,12 @@ describe('AdminRecordEditorModal', () => {
       target: { value: 'chat_1' },
     });
     fireEvent.click(screen.getByText('Load'));
-    await waitFor(() => expect(document.querySelector('textarea')).toBeTruthy());
+    // Wait for both the textarea and the deferred validation pass (which enables Save)
+    // so the initial JSON.parse cannot spill into assertions that spy on later renders.
+    await waitFor(() => {
+      expect(document.querySelector('textarea')).toBeTruthy();
+      expect((screen.getByText('Overwrite Record') as HTMLButtonElement).disabled).toBe(false);
+    });
     return view;
   };
 
@@ -105,7 +110,10 @@ describe('AdminRecordEditorModal', () => {
     const stopWatching = watchInvalidJsonWarnings();
     fireEvent.change(screen.getByPlaceholderText('record id'), { target: { value: 'chat_2' } });
     fireEvent.click(screen.getByText('Load'));
-    await waitFor(() => expect(document.querySelector('textarea')!.value).toContain('Other Chat'));
+    await waitFor(() => {
+      expect(document.querySelector('textarea')!.value).toContain('Other Chat');
+      expect((screen.getByText('Overwrite Record') as HTMLButtonElement).disabled).toBe(false);
+    });
 
     expect(stopWatching()).toEqual([]);
     expect(parseSpy).not.toHaveBeenCalledWith('{broken');

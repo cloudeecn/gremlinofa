@@ -14,6 +14,13 @@ async function loadConfig() {
   return config;
 }
 
+afterAll(() => {
+  // Restore env before clearing modules so env-stubbed config state cannot leak
+  // into subsequent files on the same isolate: false worker.
+  vi.unstubAllEnvs();
+  vi.resetModules();
+});
+
 describe('VFS server env file loading', () => {
   let envDir: string;
 

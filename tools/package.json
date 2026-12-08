@@ -1,0 +1,36 @@
+{
+  "name": "@gremlinofa/tools",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Offline tools for GremlinOFA databases - export a project without booting a server or a browser",
+  "license": "Apache-2.0",
+  "bin": {
+    "gremlin-tools": "dist/gremlin-tools.js"
+  },
+  "scripts": {
+    "build": "node esbuild.config.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:silent": "CI=true vitest run --no-color --silent passed-only",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "format:silent": "prettier --write . --log-level silent",
+    "verify": "CI=true prettier --check . && tsc --noEmit && eslint ."
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^24.19.4",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
+    "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.13"
+  }
+}

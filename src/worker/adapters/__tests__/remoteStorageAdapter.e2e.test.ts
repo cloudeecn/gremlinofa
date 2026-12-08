@@ -1,19 +1,16 @@
 /**
  * E2E tests for RemoteStorageAdapter
  *
- * Spins up a real storage-backend instance and tests all CRUD operations.
- * Uses a temporary database file that gets cleaned up after tests.
+ * Spins up the storage-backend Express app in-process on an ephemeral port
+ * backed by an in-memory SQLite database and tests all CRUD operations over HTTP.
  *
  * @vitest-environment node
  */
 
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
-import { spawn, type ChildProcess } from 'child_process';
-import treeKill from 'tree-kill';
-import net from 'net';
-import path from 'path';
-import fs from 'fs';
-import os from 'os';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import express from 'express';
+import type { Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { RemoteStorageAdapter } from '../RemoteStorageAdapter';
 import { Tables } from '../../../shared/services/storage/StorageAdapter';
 
@@ -22,169 +19,53 @@ const TEST_USER_ID = 'e2e-test-user-a1b2c3d4e5f678901234567890123456789012345678
 const TEST_PASSWORD = 'e2e-test-password';
 
 describe('RemoteStorageAdapter E2E', () => {
-  let serverProcess: ChildProcess | null = null;
-  let port: number;
+  let server: Server | null = null;
+  let closeStorageDb: (() => void) | null = null;
+  let baseUrl: string;
   let adapter: RemoteStorageAdapter;
-  let tempDbPath: string;
-
-  /**
-   * Find an unused port by binding to port 0 and getting the assigned port
-   */
-  async function findUnusedPort(): Promise<number> {
-    return new Promise((resolve, reject) => {
-      const server = net.createServer();
-      server.listen(0, () => {
-        const address = server.address();
-        if (!address || typeof address === 'string') {
-          reject(new Error('Failed to get port'));
-          return;
-        }
-        const { port } = address;
-        server.close(() => resolve(port));
-      });
-      server.on('error', reject);
-    });
-  }
-
-  /**
-   * Wait for server to be ready by polling /health
-   */
-  async function waitForServer(url: string, timeoutMs = 15000): Promise<void> {
-    const start = Date.now();
-    while (Date.now() - start < timeoutMs) {
-      try {
-        const response = await fetch(`${url}/health`);
-        if (response.ok) {
-          const data = await response.json();
-          if (data.status === 'ok') {
-            return;
-          }
-        }
-      } catch {
-        // Server not ready yet, keep polling
-      }
-      await new Promise(r => setTimeout(r, 100));
-    }
-    throw new Error(`Server failed to start within ${timeoutMs}ms`);
-  }
-
-  /**
-   * Cleanup function for process exit - kills entire process tree
-   */
-  function cleanup() {
-    if (serverProcess?.pid) {
-      treeKill(serverProcess.pid, 'SIGKILL');
-      serverProcess = null;
-    }
-    // Clean up temp database
-    if (tempDbPath && fs.existsSync(tempDbPath)) {
-      try {
-        fs.unlinkSync(tempDbPath);
-        // Also remove WAL and SHM files if they exist
-        const walPath = tempDbPath + '-wal';
-        const shmPath = tempDbPath + '-shm';
-        if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
-        if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
-  }
 
   beforeAll(async () => {
-    // Find unused port
-    port = await findUnusedPort();
+    vi.stubEnv('DB_PATH', ':memory:');
+    vi.stubEnv('CORS_ORIGIN', '*');
+    vi.resetModules();
 
-    // Create temp database path
-    tempDbPath = path.join(os.tmpdir(), `gremlinofa-e2e-test-${Date.now()}.db`);
+    const [{ initDatabase, closeDatabase }, { basicAuth, cors }, { router }] = await Promise.all([
+      import('../../../../storage-backend/src/db.js'),
+      import('../../../../storage-backend/src/middleware.js'),
+      import('../../../../storage-backend/src/routes.js'),
+    ]);
+    closeStorageDb = closeDatabase;
+    initDatabase();
 
-    // Path to storage-backend source
-    const backendDir = path.resolve(process.cwd(), 'storage-backend');
-
-    // Start storage-backend process using tsx (no build required)
-    serverProcess = spawn('npx', ['tsx', 'src/index.ts'], {
-      cwd: backendDir,
-      env: {
-        ...process.env,
-        PORT: String(port),
-        DB_PATH: tempDbPath,
-        CORS_ORIGIN: '*', // Allow requests from tests
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
+    const app = express();
+    app.use(cors);
+    app.use('/api', basicAuth);
+    app.use('/api', router);
+    app.get('/health', (_req, res) => {
+      res.json({ status: 'ok' });
     });
 
-    // Collect stdout/stderr for debugging
-    let stdout = '';
-    let stderr = '';
-    serverProcess.stdout?.on('data', data => {
-      stdout += data.toString();
+    server = await new Promise<Server>(resolve => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
-    serverProcess.stderr?.on('data', data => {
-      stderr += data.toString();
-    });
-
-    // Handle unexpected exit
-    serverProcess.on('exit', code => {
-      if (code !== null && code !== 0) {
-        console.error(`Server exited with code ${code}`);
-        console.error('stdout:', stdout);
-        console.error('stderr:', stderr);
-      }
-    });
-
-    // Register cleanup handlers
-    process.on('exit', cleanup);
-    process.on('SIGINT', cleanup);
-    process.on('SIGTERM', cleanup);
-
-    // Wait for server to be ready
-    const baseUrl = `http://localhost:${port}`;
-    await waitForServer(baseUrl);
+    const { port } = server.address() as AddressInfo;
+    baseUrl = `http://127.0.0.1:${port}`;
 
     // Create adapter
     adapter = new RemoteStorageAdapter(baseUrl, TEST_USER_ID, TEST_PASSWORD);
     await adapter.initialize();
-  }, 30000); // 30 second timeout for server startup
+  });
 
   afterAll(async () => {
-    // Remove cleanup handlers to prevent double-cleanup
-    process.removeListener('exit', cleanup);
-    process.removeListener('SIGINT', cleanup);
-    process.removeListener('SIGTERM', cleanup);
-
-    // Graceful shutdown - kill entire process tree
-    if (serverProcess?.pid) {
-      const pid = serverProcess.pid;
-      await new Promise<void>(resolve => {
-        const timeout = setTimeout(() => {
-          // Force kill if graceful shutdown times out
-          treeKill(pid, 'SIGKILL');
-          resolve();
-        }, 2000);
-
-        serverProcess?.on('exit', () => {
-          clearTimeout(timeout);
-          resolve();
-        });
-
-        // Try graceful shutdown first
-        treeKill(pid, 'SIGTERM');
-      });
-      serverProcess = null;
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server!.close(() => resolve()));
+      server = null;
     }
-
-    // Clean up temp database
-    if (tempDbPath && fs.existsSync(tempDbPath)) {
-      try {
-        fs.unlinkSync(tempDbPath);
-        const walPath = tempDbPath + '-wal';
-        const shmPath = tempDbPath + '-shm';
-        if (fs.existsSync(walPath)) fs.unlinkSync(walPath);
-        if (fs.existsSync(shmPath)) fs.unlinkSync(shmPath);
-      } catch {
-        // Ignore cleanup errors
-      }
-    }
+    closeStorageDb?.();
+    closeStorageDb = null;
+    vi.unstubAllEnvs();
+    vi.resetModules();
   });
 
   beforeEach(async () => {
@@ -306,6 +187,39 @@ describe('RemoteStorageAdapter E2E', () => {
     });
   });
 
+  describe('Paged query operations', () => {
+    it('walks a project newest first without skipping or repeating timestamp ties', async () => {
+      const tiedTimestamp = '2024-01-03T00:00:00.000Z';
+      const timestamps: Record<string, string> = {
+        c1: '2024-01-01T00:00:00.000Z',
+        c2: tiedTimestamp,
+        c3: tiedTimestamp,
+        c4: tiedTimestamp,
+        c5: '2024-01-05T00:00:00.000Z',
+      };
+      for (const [id, timestamp] of Object.entries(timestamps)) {
+        await adapter.save(Tables.CHATS, id, `blob-${id}`, { timestamp, parentId: 'proj-a' });
+      }
+      await adapter.save(Tables.CHATS, 'elsewhere', 'blob-elsewhere', {
+        timestamp: '2024-01-06T00:00:00.000Z',
+        parentId: 'proj-b',
+      });
+
+      const ids: string[] = [];
+      let before: { timestamp: string; id: string } | undefined;
+      for (;;) {
+        const page = await adapter.query(Tables.CHATS, { parentId: 'proj-a', limit: 2, before });
+        ids.push(...page.map(row => row.id!));
+        if (page.length < 2) break;
+        const last = page[page.length - 1];
+        expect(last.timestamp).toBe(timestamps[last.id!]);
+        before = { timestamp: last.timestamp!, id: last.id! };
+      }
+
+      expect(ids).toEqual(['c5', 'c4', 'c3', 'c2', 'c1']);
+    });
+  });
+
   describe('Delete operations', () => {
     it('should delete a single record', async () => {
       await adapter.save(Tables.PROJECTS, 'to-delete', 'data', {
@@ -400,11 +314,7 @@ describe('RemoteStorageAdapter E2E', () => {
     it('should isolate data between users', async () => {
       // Create a second adapter with different userId
       const otherUserId = 'other-user-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
-      const otherAdapter = new RemoteStorageAdapter(
-        `http://localhost:${port}`,
-        otherUserId,
-        'other-password'
-      );
+      const otherAdapter = new RemoteStorageAdapter(baseUrl, otherUserId, 'other-password');
       await otherAdapter.initialize();
 
       // Primary user creates a project
@@ -430,11 +340,7 @@ describe('RemoteStorageAdapter E2E', () => {
 
     it('should not allow cross-user data access', async () => {
       const otherUserId = 'sneaky-user-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
-      const otherAdapter = new RemoteStorageAdapter(
-        `http://localhost:${port}`,
-        otherUserId,
-        'sneaky-password'
-      );
+      const otherAdapter = new RemoteStorageAdapter(baseUrl, otherUserId, 'sneaky-password');
       await otherAdapter.initialize();
 
       // Primary user creates a secret project

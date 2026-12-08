@@ -3,14 +3,18 @@ import { getProxyConfig } from './proxyConfig';
 import type { ChatCompletionCreateParams, ChatCompletionTool } from 'openai/resources/index.mjs';
 import type {
   APIDefinition,
+  GptCacheTtl,
   Message,
+  MessageAttachment,
   MessageStopReason,
   Model,
   ReasoningEffort,
   ReasoningHistoryParam,
+  ReasoningSummary,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
+import { audioFormatForOpenAI, defaultAttachmentFilename } from '../../protocol/attachments';
 import {
   effortBesideToggle,
   effortWhenOff,
@@ -18,6 +22,7 @@ import {
 } from '../../engine/lib/reasoningEffort';
 import { resolveReasoningDialect, wantsReasoningHistory } from '../../engine/lib/reasoningDialect';
 import {
+  type BuiltRequest,
   parseToolArguments,
   type APIClient,
   type StreamChunk,
@@ -41,12 +46,58 @@ import {
   createMapperState,
   mapCompletionChunkToStreamChunks,
 } from './completionStreamMapper';
-import { findCheckpointIndex, findThinkingBoundaryN, tidyAgnosticMessage } from './contextTidy';
+import {
+  findCheckpointIndex,
+  findThinkingBoundaryN,
+  hasNonTextContent,
+  tidyAgnosticMessage,
+} from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
 import {
   populateFromOpenRouterModel,
   type OpenRouterModel,
 } from '../../engine/lib/api/model_metadatas/openRouterModelMapper';
+
+function buildOpenAIAttachmentPart(
+  attachment: MessageAttachment
+): OpenAI.ChatCompletionContentPart {
+  if (attachment.type === 'image') {
+    return {
+      type: 'image_url',
+      image_url: {
+        url: `data:${attachment.mimeType};base64,${attachment.data}`,
+      },
+    };
+  }
+
+  if (attachment.type === 'audio') {
+    return {
+      type: 'input_audio',
+      input_audio: {
+        data: attachment.data,
+        format: audioFormatForOpenAI(attachment.mimeType, attachment.filename) as 'mp3' | 'wav',
+      },
+    };
+  }
+
+  if (attachment.type === 'video') {
+    // OpenRouter / Qwen / Doubao / Gemini-compat accept video_url; stock OpenAI rejects cleanly.
+    return {
+      type: 'video_url',
+      video_url: {
+        url: `data:${attachment.mimeType};base64,${attachment.data}`,
+      },
+    } as unknown as OpenAI.ChatCompletionContentPart;
+  }
+
+  return {
+    type: 'file',
+    file: {
+      filename: defaultAttachmentFilename(attachment),
+      file_data: `data:${attachment.mimeType};base64,${attachment.data}`,
+    },
+  };
+}
 
 /** OpenRouter's unified `reasoning` request object. `effort` and `max_tokens` are alternatives. */
 interface OpenRouterReasoningParam {
@@ -114,7 +165,7 @@ export function tidyMessages(
         const hasText = msg.content.content.trim().length > 0;
         const hasTools =
           (msg.content.toolCalls?.length ?? 0) + (msg.content.toolResults?.length ?? 0) > 0;
-        if (hasText || hasTools) result.push(msg);
+        if (hasText || hasTools || hasNonTextContent(msg)) result.push(msg);
       } else {
         result.push(msg);
       }
@@ -212,6 +263,110 @@ export function tidyMessages(
   return result;
 }
 
+const EXPLICIT_CACHE_BREAKPOINT = { mode: 'explicit' as const };
+
+function isChatCompletionBreakpointEligiblePart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') return false;
+  const p = part as { type?: string; text?: string };
+  if (p.type === 'text') return Boolean(p.text?.trim());
+  return p.type === 'image_url' || p.type === 'input_audio' || p.type === 'file';
+}
+
+/**
+ * Attach `prompt_cache_breakpoint: { mode: 'explicit' }` to the last eligible
+ * content part of a Chat Completions message (converting string content to a
+ * single-element text part array). Returns `false` if already marked or empty/null.
+ */
+export function placeChatCompletionCacheBreakpoint(
+  messages: OpenAI.ChatCompletionMessageParam[],
+  index: number
+): boolean {
+  const msg = messages[index];
+  if (!msg || !('content' in msg) || msg.content == null) return false;
+
+  if (typeof msg.content === 'string') {
+    if (!msg.content.trim()) return false;
+    messages[index] = {
+      ...msg,
+      content: [
+        {
+          type: 'text',
+          text: msg.content,
+          prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+        },
+      ],
+    } as OpenAI.ChatCompletionMessageParam;
+    return true;
+  }
+
+  if (Array.isArray(msg.content)) {
+    const alreadyMarked = msg.content.some(
+      p =>
+        typeof p === 'object' &&
+        p !== null &&
+        'prompt_cache_breakpoint' in p &&
+        Boolean((p as { prompt_cache_breakpoint?: unknown }).prompt_cache_breakpoint)
+    );
+    if (alreadyMarked) return false;
+
+    for (let j = msg.content.length - 1; j >= 0; j--) {
+      if (!isChatCompletionBreakpointEligiblePart(msg.content[j])) continue;
+      const clonedContent = msg.content.slice();
+      clonedContent[j] = {
+        ...(clonedContent[j] as unknown as Record<string, unknown>),
+        prompt_cache_breakpoint: EXPLICIT_CACHE_BREAKPOINT,
+      } as (typeof clonedContent)[number];
+      messages[index] = { ...msg, content: clonedContent } as OpenAI.ChatCompletionMessageParam;
+      return true;
+    }
+  }
+
+  return false;
+}
+
+function placeChatCompletionBreakpointBackwards(
+  messages: OpenAI.ChatCompletionMessageParam[],
+  fromIdx: number,
+  minIdx: number
+): number {
+  for (let i = fromIdx; i >= minIdx; i--) {
+    if (placeChatCompletionCacheBreakpoint(messages, i)) return i;
+  }
+  return -1;
+}
+
+interface OpenAISendOptions {
+  temperature: number;
+  maxTokens: number;
+  enableReasoning: boolean;
+  reasoningBudgetTokens: number;
+  thinkingKeepTurns?: number;
+  pruneThinkingKeepTurns?: number;
+  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  reasoningSummary?: ReasoningSummary;
+  verbosity?: 'low' | 'medium' | 'high';
+  systemPrompt?: string;
+  preFillResponse?: string;
+  webSearchEnabled?: boolean;
+  enabledTools?: string[];
+  toolOptions?: Record<string, ToolOptions>;
+  disableStream?: boolean;
+  useGptPromptCacheBreakpoints?: boolean;
+  gptCacheTtl?: GptCacheTtl;
+  nudgeThinking?: string;
+  signal: AbortSignal;
+  checkpointMessageId?: string;
+  tidyToolNames?: Set<string>;
+  cacheRoutingKey?: string;
+  flexTierEnabled?: boolean;
+}
+
+interface OpenAIBuiltRequest extends BuiltRequest {
+  params:
+    | OpenAI.Chat.ChatCompletionCreateParamsStreaming
+    | OpenAI.Chat.ChatCompletionCreateParamsNonStreaming;
+}
+
 export class OpenAIClient implements APIClient {
   protected readonly deps: APIServiceDeps;
 
@@ -295,32 +450,404 @@ export class OpenAIClient implements APIClient {
     return false;
   }
 
+  /** The `client.chat.completions.create` params, stream flags included. */
+  async buildRequest(
+    messages: Message<unknown>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: OpenAISendOptions
+  ): Promise<OpenAIBuiltRequest> {
+    // Needed before message conversion, not just at request-param time: the
+    // dialect decides whether signed `reasoning_details` are echoed back.
+    const model = await this.deps.storage.getModel(apiDefinition.id, modelId);
+    const dialect = resolveReasoningDialect(model, apiDefinition);
+    // Fresh lookup, not the cached model: the cache is a discovery-time
+    // snapshot and predates these fields.
+    const knowledge = getModelMetadataFor(apiDefinition, modelId);
+    const mandatesReplay = knowledge.mandatesReasoningReplay === true;
+
+    // Tidy messages: checkpoint-based tool filtering + reasoning pruning
+    const tidiedMessages = tidyMessages(
+      messages,
+      options.checkpointMessageId,
+      options.tidyToolNames,
+      apiDefinition.advancedSettings?.pruneThinking ?? false,
+      options.pruneThinkingKeepTurns,
+      mandatesReplay
+    );
+
+    // Mandated replay: a tool-call turn with no reasoning to send still needs
+    // the field. DeepSeek accepts an empty string.
+    const replayPlaceholder = (mandatesReplay ? { reasoning_content: '' } : undefined) as
+      Partial<OpenAI.ChatCompletionAssistantMessageParam> | undefined;
+
+    // Convert our message format to OpenAI's format
+    const openaiMessages: OpenAI.ChatCompletionMessageParam[] = [];
+
+    // Handle system prompt based on model type
+    const hasSystemPrompt = Boolean(options.systemPrompt);
+    if (options.systemPrompt) {
+      openaiMessages.push({
+        role: this.systemPromptRole(modelId),
+        content: options.systemPrompt,
+      });
+    }
+
+    // Track per-message index slices in `openaiMessages` for 4-slot GPT cache breakpoints.
+    const messageRanges: Array<{ start: number; end: number; isRealUser: boolean }> = [];
+
+    // Add conversation messages
+    tidiedMessages.forEach(msg => {
+      const start = openaiMessages.length;
+      let isRealUser = false;
+      if (msg.role === 'user') {
+        // Cross-model reconstruction: use toolResults if available
+        if (msg.content.toolResults?.length) {
+          for (const tr of msg.content.toolResults) {
+            openaiMessages.push({
+              role: 'tool',
+              tool_call_id: tr.tool_use_id,
+              content: tr.content,
+            });
+          }
+          messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+          return;
+        }
+
+        // Check if message contains tool_result blocks in fullContent (for agentic loop continuation)
+        if (msg.content.fullContent && Array.isArray(msg.content.fullContent)) {
+          const fullContent = msg.content.fullContent as Array<Record<string, unknown>>;
+          const toolResults = fullContent.filter(item => item.type === 'tool_result');
+          if (toolResults.length > 0) {
+            // Convert tool_result blocks to OpenAI tool messages
+            for (const tr of toolResults) {
+              openaiMessages.push({
+                role: 'tool',
+                tool_call_id: tr.tool_call_id as string,
+                content: tr.content as string,
+              });
+            }
+            messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+            return;
+          }
+        }
+
+        isRealUser = true;
+        // Build user message content — may need array form for attachments or injected files
+        const hasAttachments = msg.attachments && msg.attachments.length > 0;
+        const injectedCount =
+          (msg.content.injectedFiles?.length ?? 0) + (msg.content.injectedFilesAfter?.length ?? 0);
+        const hasInjectedFiles = injectedCount > 0 && Boolean(msg.content.injectionMode);
+        const injMode = hasInjectedFiles
+          ? effectiveInjectionMode(msg.content.injectionMode!, 'chatgpt')
+          : undefined;
+
+        // mock-tool-call messages carry the fields for retry-restore only —
+        // their content rides the synthetic tool pair messages, so keep the
+        // plain string form.
+        if (
+          hasAttachments ||
+          (hasInjectedFiles && injMode !== 'inline' && injMode !== 'mock-tool-call')
+        ) {
+          const contentParts: OpenAI.ChatCompletionContentPart[] = [];
+
+          if (hasAttachments) {
+            for (const attachment of msg.attachments!) {
+              contentParts.push(buildOpenAIAttachmentPart(attachment));
+            }
+          }
+
+          // Add injected file blocks. `injectedFiles` goes before the text
+          // part, `injectedFilesAfter` after it.
+          const pushInjectedFiles = (files?: InjectedFile[]) => {
+            if (!files?.length) return;
+            if (injMode === 'as-file') {
+              for (const file of files) {
+                contentParts.push({
+                  type: 'file',
+                  file: {
+                    file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
+                    filename: file.path,
+                  },
+                } as OpenAI.ChatCompletionContentPart);
+              }
+            } else if (injMode === 'separate-block') {
+              for (const file of files) {
+                contentParts.push({
+                  type: 'text',
+                  text: buildSeparateBlockText(file),
+                });
+              }
+            }
+          };
+          pushInjectedFiles(msg.content.injectedFiles);
+
+          // Add text content (only if non-empty — an inject-only minion
+          // message has files but no text)
+          if (msg.content.content.trim()) {
+            contentParts.push({
+              type: 'text',
+              text: msg.content.content,
+            });
+          }
+
+          pushInjectedFiles(msg.content.injectedFilesAfter);
+
+          openaiMessages.push({
+            role: 'user',
+            content: contentParts,
+          });
+        } else {
+          // Text-only message (inline injection already baked into content)
+          openaiMessages.push({
+            role: 'user',
+            content: msg.content.content,
+          });
+        }
+      } else if (msg.role === 'assistant') {
+        // Cross-model reconstruction: use toolCalls if available and not own modelFamily
+        if (msg.content.modelFamily !== 'chatgpt' && msg.content.toolCalls?.length) {
+          openaiMessages.push({
+            role: 'assistant',
+            content: msg.content.content || null,
+            ...replayPlaceholder,
+            tool_calls: msg.content.toolCalls.map(tc => ({
+              id: tc.id,
+              type: 'function' as const,
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.input),
+              },
+            })),
+          });
+          messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+          return;
+        }
+
+        // Handle new CompletionMessage fullContent format
+        const fullContent = msg.content.fullContent as CompletionMessage | undefined;
+        if (fullContent && typeof fullContent === 'object' && !Array.isArray(fullContent)) {
+          // Reasoning goes back as `reasoning_content` whichever key it
+          // arrived on: every probed endpoint reads that key, while a plain
+          // `reasoning` key is ignored by DeepSeek, GLM and MiniMax. Under the
+          // OpenRouter dialect the signed `reasoning_details` array displaces
+          // the text rather than joining it: sending both hands the gateway
+          // two representations of the same reasoning, and an Anthropic
+          // upstream can translate the unsigned one into a second thinking
+          // block — the exact sequence mismatch the signature is meant to
+          // catch. The SDK's message type has none of these fields, hence the cast.
+          const reasoningText = reasoningTextOf(fullContent);
+          const reasoningEcho = (
+            dialect === 'openrouter' && fullContent.reasoning_details?.length
+              ? { reasoning_details: fullContent.reasoning_details }
+              : reasoningText
+                ? { reasoning_content: reasoningText }
+                : undefined
+          ) as Partial<OpenAI.ChatCompletionAssistantMessageParam> | undefined;
+
+          // New format: CompletionMessage object
+          if (fullContent.tool_calls && fullContent.tool_calls.length > 0) {
+            openaiMessages.push({
+              role: 'assistant',
+              content: fullContent.content ?? null,
+              ...(reasoningEcho ?? replayPlaceholder),
+              tool_calls: fullContent.tool_calls as OpenAI.ChatCompletionMessageToolCall[],
+            });
+            messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+            return;
+          }
+          // No tool calls, just use content
+          openaiMessages.push({
+            role: 'assistant',
+            content: fullContent.content ?? msg.content.content,
+            ...reasoningEcho,
+          });
+          messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+          return;
+        }
+
+        // Legacy format: Array with type blocks (backward compatibility)
+        if (Array.isArray(msg.content.fullContent)) {
+          const legacyContent = msg.content.fullContent as Array<Record<string, unknown>>;
+          const toolCallsBlock = legacyContent.find(item => item.type === 'tool_calls');
+          if (toolCallsBlock && Array.isArray(toolCallsBlock.tool_calls)) {
+            openaiMessages.push({
+              role: 'assistant',
+              content: msg.content.content || null,
+              ...replayPlaceholder,
+              tool_calls: toolCallsBlock.tool_calls as OpenAI.ChatCompletionMessageToolCall[],
+            });
+            messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+            return;
+          }
+        }
+
+        // Plain text message
+        openaiMessages.push({
+          role: 'assistant',
+          content: msg.content.content,
+        });
+      }
+      messageRanges.push({ start, end: openaiMessages.length, isRealUser });
+    });
+
+    // Optional explicit 4-slot prompt-cache breakpoints (gpt-5.6+), mirroring AnthropicClient:
+    //   1. system/developer prompt
+    //   2. checkpoint anchor (restricts slots 3 & 4 strictly after anchor)
+    //   3. previous real user message (skips tool-result messages)
+    //   4. tail (before nudge-mutated latest user message when nudgeThinking is on)
+    let placedBreakpoints = 0;
+    if (options.useGptPromptCacheBreakpoints) {
+      const convStartIdx = hasSystemPrompt ? 1 : 0;
+
+      // Slot 1: system/developer prompt
+      if (hasSystemPrompt && placeChatCompletionCacheBreakpoint(openaiMessages, 0)) {
+        placedBreakpoints++;
+      }
+
+      // Slot 2: checkpoint anchor
+      let anchorEndMsgIdx = 0;
+      let anchorEndPos = convStartIdx;
+      if (options.checkpointMessageId) {
+        const boundaryIdx = tidiedMessages.findIndex(m => m.id === options.checkpointMessageId);
+        const anchorIdx = boundaryIdx - 1;
+        if (anchorIdx >= 0 && anchorIdx < messageRanges.length) {
+          const anchorEnd = messageRanges[anchorIdx].end;
+          if (
+            placeChatCompletionBreakpointBackwards(openaiMessages, anchorEnd - 1, convStartIdx) >= 0
+          ) {
+            placedBreakpoints++;
+            anchorEndMsgIdx = anchorIdx + 1;
+            anchorEndPos = anchorEnd;
+          }
+        }
+      }
+
+      // Slot 3: previous real user message at or after anchor
+      let latestRealUserIdx = -1;
+      for (let i = messageRanges.length - 1; i >= anchorEndMsgIdx; i--) {
+        if (messageRanges[i].isRealUser) {
+          latestRealUserIdx = i;
+          break;
+        }
+      }
+      if (latestRealUserIdx > anchorEndMsgIdx) {
+        for (let i = latestRealUserIdx - 1; i >= anchorEndMsgIdx; i--) {
+          if (messageRanges[i].isRealUser) {
+            const range = messageRanges[i];
+            if (
+              placeChatCompletionBreakpointBackwards(openaiMessages, range.end - 1, range.start) >=
+              0
+            ) {
+              placedBreakpoints++;
+            }
+            break;
+          }
+        }
+      }
+
+      // Slot 4: tail (shift off nudge-mutated latest user message when active)
+      if (options.nudgeThinking) {
+        let lastUserMsgIdx = -1;
+        for (let i = tidiedMessages.length - 1; i >= anchorEndMsgIdx; i--) {
+          if (tidiedMessages[i].role === 'user') {
+            lastUserMsgIdx = i;
+            break;
+          }
+        }
+        if (lastUserMsgIdx >= 0) {
+          const beforeNudged = messageRanges[lastUserMsgIdx].start - 1;
+          if (
+            placeChatCompletionBreakpointBackwards(openaiMessages, beforeNudged, anchorEndPos) >= 0
+          ) {
+            placedBreakpoints++;
+          }
+        }
+      } else {
+        if (
+          placeChatCompletionBreakpointBackwards(
+            openaiMessages,
+            openaiMessages.length - 1,
+            anchorEndPos
+          ) >= 0
+        ) {
+          placedBreakpoints++;
+        }
+      }
+    }
+
+    // Add pre-fill response if provided, best effort
+    if (options.preFillResponse) {
+      openaiMessages.push({
+        role: 'assistant',
+        content: options.preFillResponse,
+      });
+    }
+
+    // Prepare API request parameters
+    const requestParams: OpenAI.Chat.ChatCompletionCreateParams = {
+      model: modelId,
+      max_completion_tokens: options.maxTokens,
+      messages: openaiMessages,
+      store: false,
+      ...(options.cacheRoutingKey && { prompt_cache_key: options.cacheRoutingKey }),
+      ...(options.flexTierEnabled && { service_tier: 'flex' as const }),
+    };
+
+    const promptCacheOptions: OpenAI.Chat.ChatCompletionCreateParams.PromptCacheOptions = {};
+    if (placedBreakpoints > 0) {
+      promptCacheOptions.mode = 'explicit';
+    }
+    // Chat Completions only accepts '30m' (Responses API supports both '30m' and '12h').
+    if (options.gptCacheTtl === '30m') {
+      promptCacheOptions.ttl = '30m';
+    }
+    if (Object.keys(promptCacheOptions).length > 0) {
+      requestParams.prompt_cache_options = promptCacheOptions;
+    }
+
+    if (options.webSearchEnabled) {
+      if (modelId.startsWith('grok')) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        (requestParams as any)['search_parameters'] = { mode: 'auto' };
+      }
+    }
+
+    // Add client-side tool definitions
+    const clientToolDefs = this.getClientSideTools(
+      options.enabledTools || [],
+      options.toolOptions || {}
+    );
+    if (clientToolDefs.length > 0) {
+      requestParams.tools = [...(requestParams.tools || []), ...clientToolDefs];
+    }
+
+    this.applyReasoning(
+      requestParams,
+      options,
+      model,
+      apiDefinition,
+      knowledge.reasoningHistoryParam
+    );
+
+    // Verbosity is GPT-5-era only — older models reject the param, so it
+    // rides on the per-model flag rather than the project setting alone.
+    // Chat Completions takes it top-level; Responses nests it under `text`.
+    if (options.verbosity && model?.supportsVerbosity) {
+      requestParams.verbosity = options.verbosity;
+    }
+
+    const params: OpenAIBuiltRequest['params'] = options.disableStream
+      ? { ...requestParams, stream: false }
+      : { ...requestParams, stream: true, stream_options: { include_usage: true } };
+    return { call: 'client.chat.completions.create', params };
+  }
+
   async *sendMessageStream(
     messages: Message<unknown>[],
     modelId: string,
     apiDefinition: APIDefinition,
-    options: {
-      temperature: number;
-      maxTokens: number;
-      enableReasoning: boolean;
-      reasoningBudgetTokens: number;
-      thinkingKeepTurns?: number;
-      pruneThinkingKeepTurns?: number;
-      reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
-      verbosity?: 'low' | 'medium' | 'high';
-      systemPrompt?: string;
-      preFillResponse?: string;
-      webSearchEnabled?: boolean;
-      enabledTools?: string[];
-      toolOptions?: Record<string, ToolOptions>;
-      disableStream?: boolean;
-      signal: AbortSignal;
-      checkpointMessageId?: string;
-      tidyToolNames?: Set<string>;
-      cacheRoutingKey?: string;
-      flexTierEnabled?: boolean;
-    }
+    options: OpenAISendOptions
   ): AsyncGenerator<StreamChunk, StreamResult<CompletionMessage>, unknown> {
     try {
       const proxy = getProxyConfig(apiDefinition);
@@ -331,301 +858,28 @@ export class OpenAIClient implements APIClient {
         ...(proxy && { defaultHeaders: proxy.headers }),
       });
 
-      // Needed before message conversion, not just at request-param time: the
-      // dialect decides whether signed `reasoning_details` are echoed back.
-      const model = await this.deps.storage.getModel(apiDefinition.id, modelId);
-      const dialect = resolveReasoningDialect(model, apiDefinition);
-      // Fresh lookup, not the cached model: the cache is a discovery-time
-      // snapshot and predates these fields.
-      const knowledge = getModelMetadataFor(apiDefinition, modelId);
-      const mandatesReplay = knowledge.mandatesReasoningReplay === true;
-
-      // Tidy messages: checkpoint-based tool filtering + reasoning pruning
-      const tidiedMessages = tidyMessages(
+      const { params: requestParams } = await this.buildRequest(
         messages,
-        options.checkpointMessageId,
-        options.tidyToolNames,
-        apiDefinition.advancedSettings?.pruneThinking ?? false,
-        options.pruneThinkingKeepTurns,
-        mandatesReplay
-      );
-
-      // Mandated replay: a tool-call turn with no reasoning to send still needs
-      // the field. DeepSeek accepts an empty string.
-      const replayPlaceholder = (mandatesReplay ? { reasoning_content: '' } : undefined) as
-        Partial<OpenAI.ChatCompletionAssistantMessageParam> | undefined;
-
-      // Convert our message format to OpenAI's format
-      const openaiMessages: OpenAI.ChatCompletionMessageParam[] = [];
-
-      // Handle system prompt based on model type
-      if (options.systemPrompt) {
-        openaiMessages.push({
-          role: this.systemPromptRole(modelId),
-          content: options.systemPrompt,
-        });
-      }
-
-      // Add conversation messages
-      tidiedMessages.forEach(msg => {
-        if (msg.role === 'user') {
-          // Cross-model reconstruction: use toolResults if available
-          if (msg.content.toolResults?.length) {
-            for (const tr of msg.content.toolResults) {
-              openaiMessages.push({
-                role: 'tool',
-                tool_call_id: tr.tool_use_id,
-                content: tr.content,
-              });
-            }
-            return;
-          }
-
-          // Check if message contains tool_result blocks in fullContent (for agentic loop continuation)
-          if (msg.content.fullContent && Array.isArray(msg.content.fullContent)) {
-            const fullContent = msg.content.fullContent as Array<Record<string, unknown>>;
-            const toolResults = fullContent.filter(item => item.type === 'tool_result');
-            if (toolResults.length > 0) {
-              // Convert tool_result blocks to OpenAI tool messages
-              for (const tr of toolResults) {
-                openaiMessages.push({
-                  role: 'tool',
-                  tool_call_id: tr.tool_call_id as string,
-                  content: tr.content as string,
-                });
-              }
-              return;
-            }
-          }
-
-          // Build user message content — may need array form for attachments or injected files
-          const hasAttachments = msg.attachments && msg.attachments.length > 0;
-          const injectedCount =
-            (msg.content.injectedFiles?.length ?? 0) +
-            (msg.content.injectedFilesAfter?.length ?? 0);
-          const hasInjectedFiles = injectedCount > 0 && Boolean(msg.content.injectionMode);
-          const injMode = hasInjectedFiles
-            ? effectiveInjectionMode(msg.content.injectionMode!, 'chatgpt')
-            : undefined;
-
-          // mock-tool-call messages carry the fields for retry-restore only —
-          // their content rides the synthetic tool pair messages, so keep the
-          // plain string form.
-          if (
-            hasAttachments ||
-            (hasInjectedFiles && injMode !== 'inline' && injMode !== 'mock-tool-call')
-          ) {
-            const contentParts: OpenAI.ChatCompletionContentPart[] = [];
-
-            // Add images first
-            if (hasAttachments) {
-              for (const attachment of msg.attachments!) {
-                contentParts.push({
-                  type: 'image_url',
-                  image_url: {
-                    url: `data:${attachment.mimeType};base64,${attachment.data}`,
-                  },
-                });
-              }
-            }
-
-            // Add injected file blocks. `injectedFiles` goes before the text
-            // part, `injectedFilesAfter` after it.
-            const pushInjectedFiles = (files?: InjectedFile[]) => {
-              if (!files?.length) return;
-              if (injMode === 'as-file') {
-                for (const file of files) {
-                  contentParts.push({
-                    type: 'file',
-                    file: {
-                      file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
-                      filename: file.path,
-                    },
-                  } as OpenAI.ChatCompletionContentPart);
-                }
-              } else if (injMode === 'separate-block') {
-                for (const file of files) {
-                  contentParts.push({
-                    type: 'text',
-                    text: buildSeparateBlockText(file),
-                  });
-                }
-              }
-            };
-            pushInjectedFiles(msg.content.injectedFiles);
-
-            // Add text content (only if non-empty — an inject-only minion
-            // message has files but no text)
-            if (msg.content.content.trim()) {
-              contentParts.push({
-                type: 'text',
-                text: msg.content.content,
-              });
-            }
-
-            pushInjectedFiles(msg.content.injectedFilesAfter);
-
-            openaiMessages.push({
-              role: 'user',
-              content: contentParts,
-            });
-          } else {
-            // Text-only message (inline injection already baked into content)
-            openaiMessages.push({
-              role: 'user',
-              content: msg.content.content,
-            });
-          }
-        } else if (msg.role === 'assistant') {
-          // Cross-model reconstruction: use toolCalls if available and not own modelFamily
-          if (msg.content.modelFamily !== 'chatgpt' && msg.content.toolCalls?.length) {
-            openaiMessages.push({
-              role: 'assistant',
-              content: msg.content.content || null,
-              ...replayPlaceholder,
-              tool_calls: msg.content.toolCalls.map(tc => ({
-                id: tc.id,
-                type: 'function' as const,
-                function: {
-                  name: tc.name,
-                  arguments: JSON.stringify(tc.input),
-                },
-              })),
-            });
-            return;
-          }
-
-          // Handle new CompletionMessage fullContent format
-          const fullContent = msg.content.fullContent as CompletionMessage | undefined;
-          if (fullContent && typeof fullContent === 'object' && !Array.isArray(fullContent)) {
-            // Reasoning goes back as `reasoning_content` whichever key it
-            // arrived on: every probed endpoint reads that key, while a plain
-            // `reasoning` key is ignored by DeepSeek, GLM and MiniMax. Under the
-            // OpenRouter dialect the signed `reasoning_details` array displaces
-            // the text rather than joining it: sending both hands the gateway
-            // two representations of the same reasoning, and an Anthropic
-            // upstream can translate the unsigned one into a second thinking
-            // block — the exact sequence mismatch the signature is meant to
-            // catch. The SDK's message type has none of these fields, hence the cast.
-            const reasoningText = reasoningTextOf(fullContent);
-            const reasoningEcho = (
-              dialect === 'openrouter' && fullContent.reasoning_details?.length
-                ? { reasoning_details: fullContent.reasoning_details }
-                : reasoningText
-                  ? { reasoning_content: reasoningText }
-                  : undefined
-            ) as Partial<OpenAI.ChatCompletionAssistantMessageParam> | undefined;
-
-            // New format: CompletionMessage object
-            if (fullContent.tool_calls && fullContent.tool_calls.length > 0) {
-              openaiMessages.push({
-                role: 'assistant',
-                content: fullContent.content ?? null,
-                ...(reasoningEcho ?? replayPlaceholder),
-                tool_calls: fullContent.tool_calls as OpenAI.ChatCompletionMessageToolCall[],
-              });
-              return;
-            }
-            // No tool calls, just use content
-            openaiMessages.push({
-              role: 'assistant',
-              content: fullContent.content ?? msg.content.content,
-              ...reasoningEcho,
-            });
-            return;
-          }
-
-          // Legacy format: Array with type blocks (backward compatibility)
-          if (Array.isArray(msg.content.fullContent)) {
-            const legacyContent = msg.content.fullContent as Array<Record<string, unknown>>;
-            const toolCallsBlock = legacyContent.find(item => item.type === 'tool_calls');
-            if (toolCallsBlock && Array.isArray(toolCallsBlock.tool_calls)) {
-              openaiMessages.push({
-                role: 'assistant',
-                content: msg.content.content || null,
-                ...replayPlaceholder,
-                tool_calls: toolCallsBlock.tool_calls as OpenAI.ChatCompletionMessageToolCall[],
-              });
-              return;
-            }
-          }
-
-          // Plain text message
-          openaiMessages.push({
-            role: 'assistant',
-            content: msg.content.content,
-          });
-        }
-      });
-
-      // Add pre-fill response if provided, best effort
-      if (options.preFillResponse) {
-        openaiMessages.push({
-          role: 'assistant',
-          content: options.preFillResponse,
-        });
-      }
-
-      // Prepare API request parameters
-      const requestParams: OpenAI.Chat.ChatCompletionCreateParams = {
-        model: modelId,
-        max_completion_tokens: options.maxTokens,
-        messages: openaiMessages,
-        store: false,
-        ...(options.cacheRoutingKey && { prompt_cache_key: options.cacheRoutingKey }),
-        ...(options.flexTierEnabled && { service_tier: 'flex' as const }),
-      };
-
-      if (options.webSearchEnabled) {
-        if (modelId.startsWith('grok')) {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          (requestParams as any)['search_parameters'] = { mode: 'auto' };
-        }
-      }
-
-      // Add client-side tool definitions
-      const clientToolDefs = this.getClientSideTools(
-        options.enabledTools || [],
-        options.toolOptions || {}
-      );
-      if (clientToolDefs.length > 0) {
-        requestParams.tools = [...(requestParams.tools || []), ...clientToolDefs];
-      }
-
-      this.applyReasoning(
-        requestParams,
-        options,
-        model,
+        modelId,
         apiDefinition,
-        knowledge.reasoningHistoryParam
+        options
       );
-
-      // Verbosity is GPT-5-era only — older models reject the param, so it
-      // rides on the per-model flag rather than the project setting alone.
-      // Chat Completions takes it top-level; Responses nests it under `text`.
-      if (options.verbosity && model?.supportsVerbosity) {
-        requestParams.verbosity = options.verbosity;
-      }
 
       // Track token usage and finish reason
       let inputTokens = 0;
       let outputTokens = 0;
       let cacheReadTokens = 0;
+      let cacheCreationTokens = 0;
       let reasoningTokens = 0;
       let finishReason: string | null = null;
       let servedModel: string | undefined;
 
       // Use streaming unless explicitly disabled
-      if (!options.disableStream) {
+      if (requestParams.stream) {
         // Streaming path: use mapper and accumulator
-        const stream = await client.chat.completions.create(
-          {
-            ...requestParams,
-            stream: true,
-            stream_options: { include_usage: true },
-          },
-          { signal: options.signal }
-        );
+        const stream = await client.chat.completions.create(requestParams, {
+          signal: options.signal,
+        });
 
         let mapperState = createMapperState();
         const accumulator = new CompletionFullContentAccumulator();
@@ -651,6 +905,7 @@ export class OpenAIClient implements APIClient {
               inputTokens = streamChunk.inputTokens ?? 0;
               outputTokens = streamChunk.outputTokens ?? 0;
               cacheReadTokens = streamChunk.cacheReadTokens ?? 0;
+              cacheCreationTokens = streamChunk.cacheCreationTokens ?? 0;
               reasoningTokens = streamChunk.reasoningTokens ?? 0;
             }
             yield streamChunk;
@@ -678,6 +933,7 @@ export class OpenAIClient implements APIClient {
             inputTokens,
             outputTokens,
             cacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : undefined,
+            cacheCreationTokens: cacheCreationTokens > 0 ? cacheCreationTokens : undefined,
             reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
           };
         }
@@ -700,17 +956,14 @@ export class OpenAIClient implements APIClient {
           inputTokens,
           outputTokens,
           cacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : undefined,
+          cacheCreationTokens: cacheCreationTokens > 0 ? cacheCreationTokens : undefined,
           reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
         };
       } else {
         // Non-streaming path
-        const response = await client.chat.completions.create(
-          {
-            ...requestParams,
-            stream: false,
-          },
-          { signal: options.signal }
-        );
+        const response = await client.chat.completions.create(requestParams, {
+          signal: options.signal,
+        });
 
         const message = response.choices[0]?.message;
         finishReason = response.choices[0]?.finish_reason || null;
@@ -751,6 +1004,14 @@ export class OpenAIClient implements APIClient {
             cacheReadTokens = promptTokensDetails.cached_tokens;
             inputTokens -= cacheReadTokens;
           }
+          // Not in the SDK's usage type yet. `prompt_tokens` counts these too.
+          const cacheWriteTokens = (
+            promptTokensDetails as { cache_write_tokens?: number } | undefined
+          )?.cache_write_tokens;
+          if (cacheWriteTokens) {
+            cacheCreationTokens = cacheWriteTokens;
+            inputTokens = Math.max(0, inputTokens - cacheWriteTokens);
+          }
         }
 
         // Build fullContent from message
@@ -782,6 +1043,7 @@ export class OpenAIClient implements APIClient {
           inputTokens,
           outputTokens,
           cacheReadTokens: cacheReadTokens > 0 ? cacheReadTokens : undefined,
+          cacheCreationTokens: cacheCreationTokens > 0 ? cacheCreationTokens : undefined,
           reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
         };
       }
@@ -794,7 +1056,12 @@ export class OpenAIClient implements APIClient {
       if (error && typeof error === 'object') {
         if ('status' in error) {
           errorStatus = Number(error.status);
-          if (errorStatus === 401) {
+          const missingScope =
+            'message' in error && /insufficient permissions/i.test(String(error.message));
+          if (errorStatus === 401 && missingScope) {
+            // A valid key without this endpoint's scope. The provider's message
+            // names the scope, so it goes out as-is through `API Error:` below.
+          } else if (errorStatus === 401) {
             errorMessage = 'Invalid API key. Please check your OpenAI API key in settings.';
           } else if (errorStatus === 429) {
             errorMessage = 'Rate limit exceeded. Please try again later.';

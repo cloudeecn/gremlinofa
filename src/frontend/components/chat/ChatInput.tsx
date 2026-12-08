@@ -1,40 +1,12 @@
-import { memo, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import type { MessageAttachment } from '../../../shared/protocol/types';
+import { useEffect, useImperativeHandle, useRef, useState } from 'react';
+import { ATTACHMENT_ACCEPT_ATTRIBUTE, MAX_ATTACHMENTS } from '../../../shared/protocol/attachments';
 import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useIsTouchDevice } from '../../hooks/useIsTouchDevice';
 import { useStableCallback } from '../../hooks/useStableCallback';
-import { clipboardImageFiles, pickImageFiles } from '../../lib/imageFiles';
+import { clipboardAttachmentFiles, pickAttachmentFiles } from '../../lib/attachmentFiles';
+import AttachmentTile from '../AttachmentTile';
 import Spinner from '../ui/Spinner';
 import type { ChatInputProps } from './types';
-
-/**
- * Memoized so a keystroke doesn't rebuild (and React doesn't re-compare) a
- * multi-megabyte `data:` URL for every staged image.
- */
-const AttachmentThumbnail = memo(function AttachmentThumbnail({
-  attachment,
-  onRemove,
-}: {
-  attachment: MessageAttachment;
-  onRemove: (id: string) => void;
-}) {
-  return (
-    <div className="relative h-20 w-20 overflow-hidden rounded-lg border border-gray-300">
-      <img
-        src={`data:${attachment.mimeType};base64,${attachment.data}`}
-        alt="Attachment preview"
-        className="h-full w-full object-cover"
-      />
-      <button
-        onClick={() => onRemove(attachment.id)}
-        className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-xs text-white hover:bg-red-600"
-        title="Remove image"
-      >
-        ✕
-      </button>
-    </div>
-  );
-});
 
 // Keeps a click on Send/Stop from moving focus out of the textarea, so the
 // cursor (and a phone's keyboard) stays put across a send.
@@ -49,7 +21,7 @@ export default function ChatInput({
   attachments,
   onFilesAdded,
   onRemoveAttachment,
-  maxAttachments = 10,
+  maxAttachments = MAX_ATTACHMENTS,
   isProcessing = false,
   showSendSpinner = false,
   hasPendingToolCalls = false,
@@ -105,24 +77,28 @@ export default function ChatInput({
   };
 
   const addFiles = useStableCallback((files: File[]) => {
-    const { images, error } = pickImageFiles(files, attachments.length, maxAttachments);
+    const { files: accepted, error } = pickAttachmentFiles(
+      files,
+      attachments.length,
+      maxAttachments
+    );
     setValidationError(error ?? '');
-    if (images.length > 0) onFilesAdded(images);
+    if (accepted.length > 0) onFilesAdded(accepted);
   });
 
   useImperativeHandle(ref, () => ({ addFiles }), [addFiles]);
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const images = clipboardImageFiles(e.clipboardData);
-    if (images.length === 0) return;
-    // Rich copies (a web page) carry text alongside the image: let the text paste too
+    const pastedFiles = clipboardAttachmentFiles(e.clipboardData);
+    if (pastedFiles.length === 0) return;
+    // Rich copies (a web page) carry text alongside the file: let the text paste too
     if (!e.clipboardData.getData('text/plain')) e.preventDefault();
-    addFiles(images);
+    addFiles(pastedFiles);
   };
 
   const handleAttachClick = () => {
     if (attachments.length >= maxAttachments) {
-      setValidationError(`Maximum ${maxAttachments} images allowed`);
+      setValidationError(`Maximum ${maxAttachments} attachments allowed`);
       return;
     }
     fileInputRef.current?.click();
@@ -152,13 +128,14 @@ export default function ChatInput({
   return (
     <div className="flex w-full flex-col">
       <div className="border-t border-gray-200 bg-white p-4">
-        {/* Thumbnail Preview Grid - uses processed MessageAttachment data: URLs */}
-        {attachments.length > 0 && (
+        {/* Staged attachment previews */}
+        {(attachments.length > 0 || isProcessing) && (
           <div className="mb-3 flex flex-wrap gap-2">
             {attachments.map(attachment => (
-              <AttachmentThumbnail
+              <AttachmentTile
                 key={attachment.id}
                 attachment={attachment}
+                variant="composer"
                 onRemove={handleRemoveAttachment}
               />
             ))}
@@ -188,7 +165,7 @@ export default function ChatInput({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={ATTACHMENT_ACCEPT_ATTRIBUTE}
             multiple
             onChange={handleFileSelect}
             className="hidden"
@@ -201,10 +178,10 @@ export default function ChatInput({
             className="flex h-12 w-12 flex-shrink-0 items-center justify-center rounded-full text-gray-500 transition-colors hover:bg-gray-100 disabled:cursor-not-allowed disabled:text-gray-300 disabled:hover:bg-transparent"
             title={
               attachments.length >= maxAttachments
-                ? `Maximum ${maxAttachments} images`
-                : 'Attach images'
+                ? `Maximum ${maxAttachments} files`
+                : 'Attach files'
             }
-            aria-label="Attach images"
+            aria-label="Attach files"
           >
             <span className="text-2xl">📎</span>
           </button>

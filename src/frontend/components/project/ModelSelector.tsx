@@ -2,10 +2,11 @@ import { useState, useEffect, useRef } from 'react';
 import Modal from '../ui/Modal';
 import { useApiDefinitions, useModels } from '../../hooks/useApp';
 import { getApiTypeDisplayName, getApiDefinitionIcon } from '../../lib/apiTypeUtils';
-import type { Model, APIDefinition } from '../../../shared/protocol/types';
+import type { Model, APIDefinition, APIType } from '../../../shared/protocol/types';
 import { resolveModelPricing } from '../../../shared/engine/lib/api/modelPricing';
 import {
   apiKeyOptional,
+  usesHostCli,
   isChatgptSignedIn,
   isSubscriptionApiDefinition,
 } from '../../../shared/protocol/apiDefinition';
@@ -20,6 +21,8 @@ interface ModelSelectorProps {
   onSelect: (apiDefId: string | null, modelId: string | null) => void;
   title: string;
   showResetOption: boolean;
+  /** Provider types this picker must not offer (e.g. agy on a chat with non-agy history or a mid-history fork). */
+  excludedApiTypes?: readonly APIType[];
 }
 
 // Get status badge info for an API definition
@@ -34,8 +37,8 @@ function getStatusBadge(apiDef: APIDefinition): { className: string; text: strin
     return { className: 'bg-blue-100 text-blue-800', text: 'Local' };
   } else if (hasApiKey) {
     return { className: 'bg-green-100 text-green-800', text: 'Configured' };
-  } else if (apiDef.apiType === 'claude-agent') {
-    // Empty key = host `claude` CLI credentials — configured, not missing.
+  } else if (usesHostCli(apiDef.apiType)) {
+    // Empty key = the host CLI's own credentials — configured, not missing.
     return { className: 'bg-blue-100 text-blue-800', text: 'Host CLI' };
   } else {
     return { className: 'bg-red-100 text-red-800', text: 'Not Set' };
@@ -51,15 +54,24 @@ function ModelSelectorContent({
   onSelect,
   title,
   showResetOption,
+  excludedApiTypes,
 }: Omit<ModelSelectorProps, 'isOpen' | 'parentModelId'> & {
   parentApiDefinitionId: string | null;
 }) {
-  const apiDefinitions = useApiDefinitions();
+  const allApiDefinitions = useApiDefinitions();
+  const apiDefinitions = excludedApiTypes
+    ? allApiDefinitions.filter(def => !excludedApiTypes.includes(def.apiType))
+    : allApiDefinitions;
   const models = useModels();
 
-  // Initial selection: use current, fall back to parent
-  const initialApiDefId = currentApiDefinitionId ?? parentApiDefinitionId;
-  const initialModelId = currentApiDefinitionId ? currentModelId : null;
+  // Initial selection: use current, fall back to parent — unless that provider
+  // is excluded (e.g. a chat that can no longer use its project's agy default),
+  // in which case start unselected so excluded models never appear.
+  const rawInitialApiDefId = currentApiDefinitionId ?? parentApiDefinitionId;
+  const initialApiDefAllowed =
+    rawInitialApiDefId != null && apiDefinitions.some(def => def.id === rawInitialApiDefId);
+  const initialApiDefId = initialApiDefAllowed ? rawInitialApiDefId : null;
+  const initialModelId = initialApiDefAllowed && currentApiDefinitionId ? currentModelId : null;
 
   const [selectedApiDefId, setSelectedApiDefId] = useState<string | null>(initialApiDefId);
   const [selectedModelId, setSelectedModelId] = useState<string | null>(initialModelId);
@@ -375,6 +387,7 @@ export default function ModelSelector({
   onSelect,
   title,
   showResetOption,
+  excludedApiTypes,
 }: ModelSelectorProps) {
   return (
     <Modal isOpen={isOpen} onClose={onClose} size="xl" position="bottom">
@@ -388,6 +401,7 @@ export default function ModelSelector({
           onSelect={onSelect}
           title={title}
           showResetOption={showResetOption}
+          excludedApiTypes={excludedApiTypes}
         />
       )}
     </Modal>

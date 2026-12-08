@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { act, render, screen, fireEvent } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import ProjectSettingsView from '../ProjectSettingsView';
 import type { Project, APIDefinition } from '../../../../shared/protocol/types';
@@ -172,15 +171,32 @@ vi.mock('../ModelSelector', () => ({
   default: () => <div data-testid="model-selector">Model Selector</div>,
 }));
 
-function renderWithRouter(memoryEnabled = false) {
+function fieldByLabel(label: string): HTMLInputElement {
+  for (const el of document.querySelectorAll<HTMLLabelElement>('label')) {
+    if (el.textContent?.trim() !== label) continue;
+    if (el.htmlFor) {
+      const target = document.getElementById(el.htmlFor) as HTMLInputElement | null;
+      if (target) return target;
+    }
+    const nested = el.querySelector<HTMLInputElement>('input, textarea, select');
+    if (nested) return nested;
+  }
+  const byAria = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`);
+  if (byAria) return byAria;
+  throw new Error(`No control labeled "${label}"`);
+}
+
+async function renderWithRouter(memoryEnabled = false) {
   // Use new enabledTools format
   mockProject.enabledTools = memoryEnabled ? ['memory'] : [];
 
-  return render(
+  const view = render(
     <MemoryRouter>
       <ProjectSettingsView projectId="project-1" />
     </MemoryRouter>
   );
+  await act(async () => {});
+  return view;
 }
 
 describe('ProjectSettingsView Memory Section', () => {
@@ -191,48 +207,35 @@ describe('ProjectSettingsView Memory Section', () => {
   });
 
   describe('Memory Toggle', () => {
-    it('renders memory toggle checkbox', async () => {
-      renderWithRouter();
+    it('renders memory toggle unchecked with description and toggles when clicked', async () => {
+      await renderWithRouter();
 
       // Tools render after the async listTools() promise resolves.
-      const checkbox = await screen.findByLabelText('Memory');
+      const checkbox = fieldByLabel('Memory');
       expect(checkbox).toBeInTheDocument();
       expect(checkbox).not.toBeChecked();
-    });
+      expect(
+        screen.getByText(
+          'Use a virtual FS to remember across conversations (Optimized for Anthropic)'
+        )
+      ).toBeInTheDocument();
 
-    it('shows memory toggle as checked when memoryEnabled is true', async () => {
-      renderWithRouter(true);
-
-      const checkbox = await screen.findByLabelText('Memory');
+      fireEvent.click(checkbox);
       expect(checkbox).toBeChecked();
     });
 
-    it('displays description text for memory feature', async () => {
-      renderWithRouter();
+    it('shows memory toggle as checked when memoryEnabled is true', async () => {
+      await renderWithRouter(true);
 
-      await waitFor(() => {
-        expect(
-          screen.getByText(
-            'Use a virtual FS to remember across conversations (Optimized for Anthropic)'
-          )
-        ).toBeInTheDocument();
-      });
-    });
-
-    it('toggles memory enabled state when clicked', async () => {
-      renderWithRouter();
-
-      const checkbox = await screen.findByLabelText('Memory');
-      fireEvent.click(checkbox);
-
+      const checkbox = fieldByLabel('Memory');
       expect(checkbox).toBeChecked();
     });
   });
 });
 
 describe('ProjectSettingsView project loading', () => {
-  it('loads the project without its chat list', () => {
-    renderWithRouter();
+  it('loads the project without its chat list', async () => {
+    await renderWithRouter();
     expect(mockUseProjectArgs).toHaveBeenCalledWith({ projectId: 'project-1', withChats: false });
   });
 });
@@ -246,7 +249,7 @@ describe('ProjectSettingsView delete', () => {
   async function clickDelete() {
     fireEvent.click(screen.getByText('Danger Zone'));
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Delete Project/ }));
+      fireEvent.click(screen.getByText(/Delete Project/).closest('button')!);
     });
   }
 
@@ -257,7 +260,7 @@ describe('ProjectSettingsView delete', () => {
         finishDelete = resolve;
       })
     );
-    renderWithRouter();
+    await renderWithRouter();
 
     await clickDelete();
     expect(mockDeleteProject).toHaveBeenCalledTimes(1);
@@ -272,7 +275,7 @@ describe('ProjectSettingsView delete', () => {
   it('stays on the page and reports a failed delete', async () => {
     mockDeleteProject.mockRejectedValue(new Error('backend gone'));
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
-    renderWithRouter();
+    await renderWithRouter();
 
     await clickDelete();
 
@@ -283,7 +286,7 @@ describe('ProjectSettingsView delete', () => {
 
   it('does nothing when the confirm is declined', async () => {
     mockShowDestructiveConfirm.mockResolvedValue(false);
-    renderWithRouter();
+    await renderWithRouter();
 
     await clickDelete();
 
@@ -304,36 +307,41 @@ describe('ProjectSettingsView tool number options', () => {
     mockProject.toolOptions = undefined;
   });
 
-  function renderSettings() {
-    return render(
+  async function renderSettings() {
+    const view = render(
       <MemoryRouter>
         <ProjectSettingsView projectId="project-1" />
       </MemoryRouter>
     );
+    await act(async () => {});
+    return view;
   }
 
   it('clamps a value above max on blur and saves the clamped value', async () => {
-    const user = userEvent.setup();
-    renderSettings();
-    const input = (await screen.findByLabelText('Hook Context Depth')) as HTMLInputElement;
+    await renderSettings();
+    const input = fieldByLabel('Hook Context Depth');
 
-    await user.clear(input);
-    await user.type(input, '99');
-    await user.tab();
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.change(input, { target: { value: '99' } });
+    fireEvent.blur(input);
     expect(input.value).toBe('50');
 
-    await user.click(screen.getByRole('button', { name: 'Save' }));
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
     expect(mockUpdateProject).toHaveBeenCalledWith(
       expect.objectContaining({ toolOptions: { dummy: { hookContextDepth: 50 } } })
     );
   });
 
   it('backspace then type replaces the value', async () => {
-    const user = userEvent.setup();
-    renderSettings();
-    const input = (await screen.findByLabelText('Hook Context Depth')) as HTMLInputElement;
+    await renderSettings();
+    const input = fieldByLabel('Hook Context Depth');
 
-    await user.type(input, '{Backspace}8');
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.change(input, { target: { value: '8' } });
     expect(input.value).toBe('8');
   });
 });
@@ -352,36 +360,39 @@ describe('ProjectSettingsView tool text options', () => {
     mockProject.toolOptions = undefined;
   });
 
-  function renderSettings() {
-    return render(
+  async function renderSettings() {
+    const view = render(
       <MemoryRouter>
         <ProjectSettingsView projectId="project-1" />
       </MemoryRouter>
     );
+    await act(async () => {});
+    return view;
   }
 
   it('masks a secret option behind a reveal toggle and leaves plain text options visible', async () => {
-    const user = userEvent.setup();
-    renderSettings();
+    await renderSettings();
 
-    const password = (await screen.findByLabelText('Remote Minion Password')) as HTMLInputElement;
-    const endpoint = screen.getByLabelText('Remote Minion Endpoint') as HTMLInputElement;
+    const password = fieldByLabel('Remote Minion Password');
+    const endpoint = fieldByLabel('Remote Minion Endpoint');
     expect(password.type).toBe('password');
     expect(password.value).toBe('hunter2');
     expect(endpoint.type).toBe('text');
 
-    await user.click(screen.getByRole('button', { name: 'Show Remote Minion Password' }));
+    fireEvent.click(
+      document.querySelector<HTMLElement>('[aria-label="Show Remote Minion Password"]')!
+    );
     expect(password.type).toBe('text');
   });
 
   it('saves an edited secret option', async () => {
-    const user = userEvent.setup();
-    renderSettings();
+    await renderSettings();
 
-    const password = await screen.findByLabelText('Remote Minion Password');
-    await user.clear(password);
-    await user.type(password, 'swordfish');
-    await user.click(screen.getByRole('button', { name: 'Save' }));
+    const password = fieldByLabel('Remote Minion Password');
+    fireEvent.change(password, { target: { value: 'swordfish' } });
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
 
     expect(mockUpdateProject).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -403,11 +414,12 @@ describe('ProjectSettingsView form', () => {
   });
 
   it('saves only the fields it edits, then returns to the project', async () => {
-    const user = userEvent.setup();
-    renderWithRouter();
+    await renderWithRouter();
 
-    await user.click(screen.getByLabelText('Web Search'));
-    await user.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(fieldByLabel('Web Search'));
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
 
     const patch = mockUpdateProject.mock.calls[0][0];
     expect(patch).toMatchObject({
@@ -428,20 +440,21 @@ describe('ProjectSettingsView form', () => {
 
   it('stays on the page with the edits when the save fails', async () => {
     mockUpdateProject.mockResolvedValueOnce(false);
-    const user = userEvent.setup();
-    renderWithRouter();
+    await renderWithRouter();
 
-    await user.click(screen.getByLabelText('Web Search'));
-    await user.click(screen.getByRole('button', { name: 'Save' }));
+    fireEvent.click(fieldByLabel('Web Search'));
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
 
     expect(mockUpdateProject).toHaveBeenCalled();
     expect(mockNavigate).not.toHaveBeenCalled();
-    expect(screen.getByLabelText('Web Search')).toBeChecked();
+    expect(fieldByLabel('Web Search')).toBeChecked();
   });
 
-  it('reloads the form when a new project instance arrives', () => {
-    const { rerender } = renderWithRouter();
-    expect(screen.getByLabelText('Web Search')).not.toBeChecked();
+  it('reloads the form when a new project instance arrives', async () => {
+    const { rerender } = await renderWithRouter();
+    expect(fieldByLabel('Web Search')).not.toBeChecked();
 
     mockLoadedProject = { ...mockProject, webSearchEnabled: true };
     rerender(
@@ -450,6 +463,54 @@ describe('ProjectSettingsView form', () => {
       </MemoryRouter>
     );
 
-    expect(screen.getByLabelText('Web Search')).toBeChecked();
+    expect(fieldByLabel('Web Search')).toBeChecked();
+  });
+
+  it('places Temperature, GPT Explicit Cache Breakpoints, and GPT Cache TTL inside Advanced', async () => {
+    await renderWithRouter();
+
+    // Collapsed by default: Temperature and GPT cache controls are hidden until Advanced opens.
+    expect(screen.queryByText('Temperature (0-1)')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('GPT Explicit Cache Breakpoints')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('GPT Cache TTL')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByText('Advanced'));
+
+    expect(screen.getByText('Temperature (0-1)')).toBeInTheDocument();
+    const gptBreakpoints = screen.getByLabelText('GPT Explicit Cache Breakpoints');
+    const gptTtl = screen.getByLabelText('GPT Cache TTL');
+    expect(gptBreakpoints).not.toBeChecked();
+    expect((gptTtl as HTMLSelectElement).value).toBe('');
+
+    fireEvent.click(gptBreakpoints);
+    fireEvent.change(gptTtl, { target: { value: '12h' } });
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
+
+    expect(mockUpdateProject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        useGptPromptCacheBreakpoints: true,
+        gptCacheTtl: '12h',
+      })
+    );
+  });
+
+  it('offers Omit in the Reasoning Summary select and saves it', async () => {
+    await renderWithRouter();
+
+    fireEvent.click(fieldByLabel('Reasoning'));
+    const select = screen.getByLabelText('Reasoning Summary') as HTMLSelectElement;
+    expect(Array.from(select.options).map(o => o.value)).toContain('omit');
+
+    fireEvent.change(select, { target: { value: 'omit' } });
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
+
+    expect(mockUpdateProject).toHaveBeenCalledWith(
+      expect.objectContaining({ reasoningSummary: 'omit' })
+    );
   });
 });

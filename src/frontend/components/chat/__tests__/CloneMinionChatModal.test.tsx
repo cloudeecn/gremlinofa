@@ -67,6 +67,13 @@ describe('notices', () => {
   it('says nothing about Claude Agent otherwise', () => {
     renderModal(minionChat());
     expect(screen.queryByText(/Claude Agent/)).toBeNull();
+    expect(screen.queryByText(/runs on agy/)).toBeNull();
+  });
+
+  it('warns about session forking for agy minions', () => {
+    renderModal(minionChat({ agySessionId: 'agy-sess-1' }));
+    expect(screen.getByText(/runs on agy/)).toBeTruthy();
+    expect(screen.getByText(/1\.5\.23\+/)).toBeTruthy();
   });
 });
 

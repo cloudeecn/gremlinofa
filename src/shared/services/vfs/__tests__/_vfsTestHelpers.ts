@@ -12,6 +12,46 @@
  */
 
 import { vi } from 'vitest';
+import type { VfsAdapter } from '../vfsAdapter';
+
+/** Create a mock `VfsAdapter` with every interface method stubbed via `vi.fn()`. */
+export function createMockVfsAdapter(): VfsAdapter {
+  return {
+    readDir: vi.fn(),
+    readFile: vi.fn(),
+    readFileWithMeta: vi.fn(),
+    writeFile: vi.fn(),
+    createFile: vi.fn(),
+    deleteFile: vi.fn(),
+    mkdir: vi.fn(),
+    rmdir: vi.fn(),
+    rename: vi.fn(),
+    exists: vi.fn(),
+    isFile: vi.fn(),
+    isDirectory: vi.fn(),
+    stat: vi.fn(),
+    hasVfs: vi.fn(),
+    clearVfs: vi.fn(),
+    strReplace: vi.fn(),
+    insert: vi.fn(),
+    appendFile: vi.fn(),
+    getFileMeta: vi.fn(),
+    getFileId: vi.fn(),
+    listVersions: vi.fn(),
+    getVersion: vi.fn(),
+    dropOldVersions: vi.fn(),
+    listOrphans: vi.fn(),
+    restoreOrphan: vi.fn(),
+    purgeOrphan: vi.fn(),
+    copyFile: vi.fn(),
+    deletePath: vi.fn(),
+    deletePaths: vi.fn(),
+    createFileGuarded: vi.fn(),
+    ensureDirAndWrite: vi.fn(),
+    writeFileWithHistory: vi.fn(),
+    compactProject: vi.fn(),
+  } as VfsAdapter;
+}
 
 export function buildStubVfsDeps() {
   const mockStorage = new Map<string, Map<string, { encryptedData: string; parentId?: string }>>();

@@ -10,10 +10,11 @@ import type {
   ColumnName,
   ExportPage,
   QueryFilters,
+  QueryRow,
   RecordMetadata,
   StorageAdapter,
 } from '../../shared/services/storage/StorageAdapter';
-import { Tables } from '../../shared/services/storage/StorageAdapter';
+import { assertPageableFilters, Tables } from '../../shared/services/storage/StorageAdapter';
 
 /** How long `/health` gets before boot reports the storage as unreachable. */
 const HEALTH_TIMEOUT_MS = 15_000;
@@ -106,11 +107,13 @@ export class RemoteStorageAdapter implements StorageAdapter {
       console.error('[RemoteStorage] Health check failed:', error);
       if ((error as { name?: string } | null)?.name === 'TimeoutError') {
         throw new Error(
-          `Remote storage at ${this.baseUrl || url} didn't answer within ${HEALTH_TIMEOUT_MS / 1000}s`
+          `Remote storage at ${this.baseUrl || url} didn't answer within ${HEALTH_TIMEOUT_MS / 1000}s`,
+          { cause: error }
         );
       }
       throw new Error(
-        `Failed to connect to storage backend: ${error instanceof Error ? error.message : 'Unknown error'}`
+        `Failed to connect to storage backend: ${error instanceof Error ? error.message : 'Unknown error'}`,
+        { cause: error }
       );
     }
   }
@@ -166,12 +169,13 @@ export class RemoteStorageAdapter implements StorageAdapter {
 
   /**
    * Query records with filters
-   * GET /api/{table}?parentId=...&orderBy=...&orderDirection=...
+   * GET /api/{table}?parentId=...&orderBy=...&orderDirection=...&limit=...&beforeTimestamp=...&beforeId=...
+   *
+   * A backend older than the paging params ignores them and answers with every
+   * row and no `id`. Callers read rows without `id` as the complete list.
    */
-  async query(
-    table: string,
-    filters?: QueryFilters
-  ): Promise<Array<{ encryptedData: string; unencryptedData?: string }>> {
+  async query(table: string, filters?: QueryFilters): Promise<QueryRow[]> {
+    assertPageableFilters(filters);
     const params = new URLSearchParams();
     if (filters?.parentId) {
       params.set('parentId', filters.parentId);
@@ -181,6 +185,13 @@ export class RemoteStorageAdapter implements StorageAdapter {
     }
     if (filters?.orderDirection) {
       params.set('orderDirection', filters.orderDirection);
+    }
+    if (filters?.limit !== undefined) {
+      params.set('limit', String(filters.limit));
+    }
+    if (filters?.before) {
+      params.set('beforeTimestamp', filters.before.timestamp);
+      params.set('beforeId', filters.before.id);
     }
 
     const queryString = params.toString();
@@ -192,10 +203,11 @@ export class RemoteStorageAdapter implements StorageAdapter {
 
     await this.handleResponse(response, `Failed to query ${table}`);
 
-    const data = await response.json();
-    return data.map((record: { encryptedData: string; unencryptedData?: string }) => ({
-      encryptedData: record.encryptedData,
-      unencryptedData: record.unencryptedData,
+    const rows: QueryRow[] = await response.json();
+    return rows.map(row => ({
+      encryptedData: row.encryptedData,
+      unencryptedData: row.unencryptedData,
+      ...(row.id !== undefined && { id: row.id, timestamp: row.timestamp }),
     }));
   }
 

@@ -13,6 +13,8 @@ import * as os from 'node:os';
 import * as nodePath from 'node:path';
 import {
   ClaudeAgentClient,
+  buildUserContentBlocks,
+  redactContentBlocks,
   classifyTurnError,
   describeFallback,
   parseExtraArgs,
@@ -641,6 +643,70 @@ describe('ClaudeAgentClient', () => {
       expect(r.error).toBeUndefined();
       expect(r.textContent).toBe('here is the answer');
     });
+
+    it('drops partial stream_event fallback chunks so coalesced assistant owns fallback once', async () => {
+      const makePartialAndCoalescedFallbackQuery = () =>
+        (() => {
+          async function* gen() {
+            yield {
+              type: 'stream_event',
+              event: {
+                type: 'content_block_start',
+                index: 0,
+                content_block: {
+                  type: 'fallback',
+                  from: { model: 'claude-fable-5' },
+                  to: { model: 'claude-opus-4-8' },
+                },
+              },
+            };
+            yield {
+              type: 'assistant',
+              uuid: 'u-fb',
+              session_id: 's1',
+              message: {
+                model: 'claude-opus-4-8',
+                stop_reason: 'end_turn',
+                content: [
+                  {
+                    type: 'fallback',
+                    from: { model: 'claude-fable-5' },
+                    to: { model: 'claude-opus-4-8' },
+                  },
+                  { type: 'text', text: 'ok' },
+                ],
+              },
+            };
+            yield {
+              type: 'result',
+              subtype: 'success',
+              session_id: 's1',
+              result: 'ok',
+              usage: { input_tokens: 10, output_tokens: 5 },
+            };
+          }
+          return gen();
+        }) as never;
+
+      const client = new ClaudeAgentClient(makeDeps(), {
+        query: makePartialAndCoalescedFallbackQuery(),
+        sessionDir: () => '/tmp',
+        generateSessionId: () => 'u',
+      });
+
+      const off = await consume(client, [userMessage('hi')], makeApiDef());
+      expect(off.chunks.filter(c => c.type === 'fallback')).toHaveLength(1);
+
+      const on = await consume(
+        client,
+        [userMessage('hi')],
+        makeApiDef({ advancedSettings: { treatFallbackAsError: true } })
+      );
+      expect(on.chunks.filter(c => c.type === 'fallback')).toHaveLength(0);
+      expect((on.result as { error?: { message: string } }).error?.message).toBe(
+        'claude-agent: request handled by claude-opus-4-8 instead of claude-fable-5'
+      );
+    });
   });
 
   describe('unknown blocks', () => {
@@ -852,12 +918,12 @@ describe('ClaudeAgentClient', () => {
     });
     const OPUS = 'claude-opus-4-8';
 
-    // Fixed budget + summary → display rides the enabled config.
+    // Fixed budget + detailed → display:'summarized' rides the enabled config.
     await consume(
       client,
       [userMessage('hey')],
       makeApiDef(),
-      { enableReasoning: true, reasoningBudgetTokens: 4000, reasoningSummary: 'auto' },
+      { enableReasoning: true, reasoningBudgetTokens: 4000, reasoningSummary: 'detailed' },
       OPUS
     );
     expect((optsSink.value as Record<string, unknown>).thinking).toEqual({
@@ -866,9 +932,7 @@ describe('ClaudeAgentClient', () => {
       display: 'summarized',
     });
 
-    // Adaptive (budget 0) + summary → the explicit adaptive form carries the
-    // display opt-in (without a summary, adaptive omits `thinking` entirely —
-    // covered by the mapping test above).
+    // Adaptive (budget 0) + detailed → explicit adaptive form carries display:'summarized'.
     optsSink.value = undefined;
     await consume(
       client,
@@ -882,17 +946,56 @@ describe('ClaudeAgentClient', () => {
       display: 'summarized',
     });
 
+    // Concise maps to 'updates' on direct API, which Agent SDK lacks → degrades to 'summarized'.
+    optsSink.value = undefined;
+    await consume(
+      client,
+      [userMessage('hey')],
+      makeApiDef(),
+      { enableReasoning: true, reasoningBudgetTokens: 0, reasoningSummary: 'concise' },
+      OPUS
+    );
+    expect((optsSink.value as Record<string, unknown>).thinking).toEqual({
+      type: 'adaptive',
+      display: 'summarized',
+    });
+
+    // Omit → explicit display:'omitted'.
+    optsSink.value = undefined;
+    await consume(
+      client,
+      [userMessage('hey')],
+      makeApiDef(),
+      { enableReasoning: true, reasoningBudgetTokens: 0, reasoningSummary: 'omit' },
+      OPUS
+    );
+    expect((optsSink.value as Record<string, unknown>).thinking).toEqual({
+      type: 'adaptive',
+      display: 'omitted',
+    });
+
+    // Auto → leaves display unset (adaptive omits `thinking` so SDK default applies).
+    optsSink.value = undefined;
+    await consume(
+      client,
+      [userMessage('hey')],
+      makeApiDef(),
+      { enableReasoning: true, reasoningBudgetTokens: 0, reasoningSummary: 'auto' },
+      OPUS
+    );
+    expect((optsSink.value as Record<string, unknown>).thinking).toBeUndefined();
+
     // Reasoning disabled → summary changes nothing.
     optsSink.value = undefined;
     await consume(client, [userMessage('hey')], makeApiDef(), {
       enableReasoning: false,
-      reasoningSummary: 'auto',
+      reasoningSummary: 'detailed',
     });
     expect((optsSink.value as Record<string, unknown>).thinking).toEqual({ type: 'disabled' });
 
     // Reasoning not configured at all → summary alone doesn't force thinking on.
     optsSink.value = undefined;
-    await consume(client, [userMessage('hey')], makeApiDef(), { reasoningSummary: 'auto' });
+    await consume(client, [userMessage('hey')], makeApiDef(), { reasoningSummary: 'detailed' });
     expect((optsSink.value as Record<string, unknown>).thinking).toBeUndefined();
   });
 
@@ -1241,6 +1344,167 @@ describe('ClaudeAgentClient', () => {
     ]);
   });
 
+  it('maps PDF, text, audio, and video attachments into Anthropic document content blocks', async () => {
+    const promptSink: { value?: unknown; messages?: unknown[] } = {};
+    const fakeQuery = makeFakeQuery({ text: 'ok' }, {}, promptSink);
+    const client = new ClaudeAgentClient(makeDeps(), {
+      query: fakeQuery as never,
+      sessionDir: () => '/tmp',
+      generateSessionId: () => 'u',
+    });
+    const utf8Code = 'const greet = "こんにちは";\n';
+    const msg: Message<unknown> = {
+      ...userMessage('review all of these'),
+      attachments: [
+        {
+          id: 'doc-1',
+          type: 'document',
+          mimeType: 'application/pdf',
+          data: 'JVBERi0xLjQ=',
+          filename: 'report.pdf',
+        },
+        {
+          id: 'txt-1',
+          type: 'text',
+          mimeType: 'text/typescript',
+          data: Buffer.from(utf8Code, 'utf8').toString('base64'),
+          filename: 'greet.ts',
+        },
+        {
+          id: 'aud-1',
+          type: 'audio',
+          mimeType: 'audio/mpeg',
+          data: 'SUQz',
+          filename: 'clip.mp3',
+        },
+        {
+          id: 'vid-1',
+          type: 'video',
+          mimeType: 'video/mp4',
+          data: 'AAAA',
+          filename: 'demo.mp4',
+        },
+      ],
+    };
+
+    await consume(client, [msg], makeApiDef());
+
+    expect(typeof promptSink.value).not.toBe('string');
+    const sdkMsg = promptSink.messages![0] as { message: { content: unknown[] } };
+    expect(sdkMsg.message.content).toEqual([
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0xLjQ=' },
+        title: 'report.pdf',
+      },
+      {
+        type: 'document',
+        source: { type: 'text', media_type: 'text/plain', data: utf8Code },
+        title: 'greet.ts',
+      },
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'audio/mpeg', data: 'SUQz' },
+        title: 'clip.mp3',
+      },
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'video/mp4', data: 'AAAA' },
+        title: 'demo.mp4',
+      },
+      { type: 'text', text: 'review all of these' },
+    ]);
+  });
+
+  it('omits document title when filename is absent on non-image attachments', () => {
+    const msg: Message<unknown> = {
+      ...userMessage(''),
+      attachments: [
+        { id: 'doc-1', type: 'document', mimeType: 'application/pdf', data: 'JVBERi0=' },
+        {
+          id: 'txt-1',
+          type: 'text',
+          mimeType: 'text/plain',
+          data: Buffer.from('plain text', 'utf8').toString('base64'),
+        },
+      ],
+    };
+
+    const blocks = buildUserContentBlocks(msg);
+    expect(blocks).toEqual([
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' },
+      },
+      {
+        type: 'document',
+        source: { type: 'text', media_type: 'text/plain', data: 'plain text' },
+      },
+    ]);
+    expect('title' in blocks[0]).toBe(false);
+    expect('title' in blocks[1]).toBe(false);
+  });
+
+  it('redactContentBlocks elides base64 images, base64 documents, and long text documents', () => {
+    const longText = 'a'.repeat(501);
+    const exactLimitText = 'b'.repeat(500);
+    const originalBlocks = buildUserContentBlocks({
+      ...userMessage('hello'),
+      attachments: [
+        { id: 'img-1', type: 'image', mimeType: 'image/png', data: 'ABCDEFGH' },
+        {
+          id: 'pdf-1',
+          type: 'document',
+          mimeType: 'application/pdf',
+          data: 'JVBERi0xLjQK',
+          filename: 'spec.pdf',
+        },
+        {
+          id: 'txt-long',
+          type: 'text',
+          mimeType: 'text/plain',
+          data: Buffer.from(longText, 'utf8').toString('base64'),
+          filename: 'large.log',
+        },
+        {
+          id: 'txt-short',
+          type: 'text',
+          mimeType: 'text/plain',
+          data: Buffer.from(exactLimitText, 'utf8').toString('base64'),
+          filename: 'small.txt',
+        },
+      ],
+    });
+
+    const redacted = redactContentBlocks(originalBlocks);
+
+    expect(redacted).toEqual([
+      {
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: '<8 base64 chars>' },
+      },
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'application/pdf', data: '<12 base64 chars>' },
+        title: 'spec.pdf',
+      },
+      {
+        type: 'document',
+        source: { type: 'text', media_type: 'text/plain', data: '<501 chars>' },
+        title: 'large.log',
+      },
+      {
+        type: 'document',
+        source: { type: 'text', media_type: 'text/plain', data: exactLimitText },
+        title: 'small.txt',
+      },
+      { type: 'text', text: 'hello' },
+    ]);
+    // Original blocks remain untouched so the outgoing payload keeps full data.
+    expect((originalBlocks[1] as { source: { data: string } }).source.data).toBe('JVBERi0xLjQK');
+    expect((originalBlocks[2] as { source: { data: string } }).source.data).toBe(longText);
+  });
+
   it('sends separate-block injected files bracketing the text', async () => {
     const promptSink: { value?: unknown; messages?: unknown[] } = {};
     const fakeQuery = makeFakeQuery({ text: 'ok' }, {}, promptSink);
@@ -1326,7 +1590,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const fsLike: ClientSideTool = {
       name: 'filesystem',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'fs',
       inputSchema: { type: 'object', properties: {}, required: [] },
       execute: async () => ({ content: '' }),
@@ -1368,7 +1632,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const echoTool: ClientSideTool = {
       name: 'echo',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'echo',
       inputSchema: {
         type: 'object',
@@ -1465,7 +1729,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const echoTool: ClientSideTool = {
       name: 'echo',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'echo',
       inputSchema: {
         type: 'object',
@@ -1605,7 +1869,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const returnTool: ClientSideTool = {
       name: 'return',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'return a result',
       inputSchema: {
         type: 'object',
@@ -1666,14 +1930,14 @@ describe('ClaudeAgentClient', () => {
     });
 
     const r = result as { providerExtra?: Record<string, unknown> };
-    expect(r.providerExtra?.claudeAgentReturnValue).toBe('the answer');
+    expect(r.providerExtra?.bridgedReturnValue).toBe('the answer');
   });
 
   it('surfaces a DUMMY hook (un)register on providerExtra (last-write-wins)', async () => {
     const registry = new ClientSideToolRegistry();
     const dummyish: ClientSideTool = {
       name: 'dummy',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: '(de)activate a hook',
       inputSchema: {
         type: 'object',
@@ -1735,8 +1999,8 @@ describe('ClaudeAgentClient', () => {
     });
 
     const r = result as { providerExtra?: Record<string, unknown> };
-    expect('claudeAgentActiveHook' in (r.providerExtra ?? {})).toBe(true);
-    expect(r.providerExtra?.claudeAgentActiveHook).toBeNull();
+    expect('bridgedActiveHook' in (r.providerExtra ?? {})).toBe(true);
+    expect(r.providerExtra?.bridgedActiveHook).toBeNull();
   });
 
   it('delivers toolContext + enabledTools through APIService to the SDK options', async () => {
@@ -1745,7 +2009,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const fsLike: ClientSideTool = {
       name: 'filesystem',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'fs',
       inputSchema: { type: 'object', properties: {}, required: [] },
       execute: async () => ({ content: '' }),
@@ -1835,7 +2099,7 @@ describe('ClaudeAgentClient', () => {
     const registry = new ClientSideToolRegistry();
     const fsLike: ClientSideTool = {
       name: 'filesystem',
-      claudeAgentBridgeable: true,
+      hostBridgeable: true,
       description: 'fs',
       inputSchema: { type: 'object', properties: {}, required: [] },
       execute: async () => ({ content: '' }),

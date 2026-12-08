@@ -3,9 +3,7 @@ import { APIService } from '../apiService';
 import { stubApiDeps } from './testStubs';
 import type { APIDefinition } from '../../../protocol/types';
 
-// Mock global fetch
 const mockFetch = vi.fn();
-global.fetch = mockFetch;
 
 // Construct a fresh service per file so this test no longer depends on
 // the (now-deleted) module-level `apiService` singleton. The deps are
@@ -27,9 +25,11 @@ describe('apiService.discoverModels with modelsEndpoint', () => {
 
   beforeEach(() => {
     mockFetch.mockReset();
+    vi.stubGlobal('fetch', mockFetch);
   });
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 

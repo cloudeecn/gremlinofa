@@ -4,6 +4,11 @@ export default defineConfig({
   test: {
     globals: true,
     environment: 'node',
+    // All 10 test files reset their own DB/mocks/servers, so sharing module graphs across
+    // a small thread pool avoids paying 10x cold Express/jsdom/better-sqlite3 import costs.
+    pool: 'threads',
+    isolate: false,
+    maxWorkers: 4,
     include: ['tests/**/*.test.ts'],
     // config.ts loads .env at import time and never overrides a variable that is already set,
     // so pin every variable here: a developer's .env must not leak into the tests.

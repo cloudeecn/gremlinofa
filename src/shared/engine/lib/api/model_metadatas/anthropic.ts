@@ -287,7 +287,7 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 1.5,
     webSearchPrice: 0.01,
     contextWindow: 200000,
-    maxOutputTokens: 64000,
+    maxOutputTokens: 32000,
   },
   {
     // Sonnet 5.5 — newest sonnet, so it carries the `claude-sonnet` catch-all in
@@ -416,7 +416,7 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.3,
     webSearchPrice: 0.01,
     contextWindow: 200000,
-    maxOutputTokens: 16384,
+    maxOutputTokens: 64000,
   },
   {
     matches: [

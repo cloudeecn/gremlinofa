@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * GremlinClient ↔ InProcessTransport ↔ GremlinServer end-to-end CRUD tests.
  *
@@ -44,6 +45,25 @@ function makeBackendDepsStub(storage: UnifiedStorage): BackendDeps {
       entry: '{"uuid":"u1"}',
       sessionId: 'sess-1',
       foundVia: 'stated' as const,
+    })),
+    getAccountUsage: vi.fn(async () => ({
+      description: 'Account quota',
+      fetchedAt: 1700000000000,
+      groups: [
+        {
+          name: 'Gemini Models',
+          description: 'Gemini quota',
+          buckets: [
+            {
+              id: 'gemini-5h',
+              name: '5h',
+              window: '5h',
+              remainingFraction: 0.8,
+              resetTime: '2026-12-04T05:00:00Z',
+            },
+          ],
+        },
+      ],
     })),
   } as unknown as APIService;
   return {
@@ -122,6 +142,7 @@ function makeStorageStub(): UnifiedStorage {
     patchProject: vi.fn(async (_id: string, fields: Record<string, unknown>) => ({ ...fields })),
     deleteProject: vi.fn(async () => {}),
     getChats: vi.fn(async () => []),
+    getChatsPage: vi.fn(async () => ({ chats: [] })),
     getChat: vi.fn(async () => null),
     saveChat: vi.fn(async () => {}),
     patchChat: vi.fn(async (_id: string, fields: Record<string, unknown>) => ({ ...fields })),
@@ -219,16 +240,28 @@ describe('GremlinClient (in-process contract)', () => {
 
   describe('chats', () => {
     it('getChats / getChat / saveChat / deleteChat round-trip', async () => {
-      const chat = mkChat('c1', 'p1');
-      vi.mocked(storage.getChats).mockResolvedValue([chat]);
+      const chat = { ...mkChat('c1', 'p1'), messageCount: 2 };
+      const position = { timestamp: chat.lastModifiedAt.toISOString(), id: 'c1' };
+      vi.mocked(storage.getChatsPage).mockResolvedValue({ chats: [chat], nextCursor: position });
       vi.mocked(storage.getChat).mockResolvedValue(chat);
 
-      expect(await client.getChats('p1')).toEqual([chat]);
+      expect(await client.getChats('p1', { limit: 1 })).toEqual({
+        chats: [
+          {
+            id: 'c1',
+            projectId: 'p1',
+            name: chat.name,
+            lastModifiedAt: chat.lastModifiedAt,
+            messageCount: 2,
+          },
+        ],
+        nextCursor: JSON.stringify([position.timestamp, 'c1']),
+      });
       expect(await client.getChat('c1')).toEqual(chat);
       await client.saveChat(chat);
       await client.deleteChat('c1');
 
-      expect(storage.getChats).toHaveBeenCalledWith('p1');
+      expect(storage.getChatsPage).toHaveBeenCalledWith('p1', { limit: 1, before: undefined });
       expect(storage.getChat).toHaveBeenCalledWith('c1');
       expect(storage.saveChat).toHaveBeenCalledWith(chat);
       expect(storage.deleteChat).toHaveBeenCalledWith('c1');
@@ -333,6 +366,25 @@ describe('GremlinClient (in-process contract)', () => {
       expect(storage.saveModels).toHaveBeenCalledWith('api_1', models);
       expect(storage.deleteModels).toHaveBeenCalledWith('api_1');
     });
+
+    it('getAgyUsage returns the server quota summary for agy definitions', async () => {
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue({
+        ...mkAPIDef('agy_1'),
+        apiType: 'agy',
+        apiKey: '',
+      });
+      const summary = await client.getAgyUsage('agy_1');
+      expect(summary.groups).toHaveLength(1);
+      expect(summary.groups[0].name).toBe('Gemini Models');
+      expect(summary.groups[0].buckets[0].remainingFraction).toBe(0.8);
+    });
+
+    it('getAgyUsage rejects non-agy definitions with INVALID_PARAMS', async () => {
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
+      await expect(client.getAgyUsage('api_1')).rejects.toMatchObject({
+        code: 'INVALID_PARAMS',
+      });
+    });
   });
 
   describe('storage / data', () => {
@@ -367,6 +419,14 @@ describe('GremlinClient (in-process contract)', () => {
     it('claudeAgentInspectMessage returns the provider entry', async () => {
       const found = await client.claudeAgentInspectMessage('sess-1', 'u1');
       expect(found).toEqual({ entry: '{"uuid":"u1"}', sessionId: 'sess-1', foundVia: 'stated' });
+    });
+
+    it('previewChatRequest reaches the server and surfaces its protocol errors', async () => {
+      vi.mocked(storage.getChat).mockResolvedValue(null);
+      await expect(client.previewChatRequest('chat_missing', 'msg_1')).rejects.toMatchObject({
+        code: 'CHAT_NOT_FOUND',
+      });
+      expect(storage.getChat).toHaveBeenCalledWith('chat_missing');
     });
   });
 

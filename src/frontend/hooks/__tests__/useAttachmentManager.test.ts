@@ -52,8 +52,22 @@ describe('useAttachmentManager', () => {
   ];
 
   const mockAttachments: MessageAttachment[] = [
-    { id: 'att_1', type: 'image', mimeType: 'image/jpeg', data: 'base64data1' },
-    { id: 'att_2', type: 'image', mimeType: 'image/png', data: 'base64data2' },
+    {
+      id: 'att_1',
+      type: 'image',
+      mimeType: 'image/jpeg',
+      data: 'base64data1',
+      filename: 'photo.jpg',
+      size: 1234,
+    },
+    {
+      id: 'att_2',
+      type: 'document',
+      mimeType: 'application/pdf',
+      data: 'base64data2',
+      filename: 'report.pdf',
+      size: 5678,
+    },
   ];
 
   beforeEach(() => {
@@ -169,8 +183,22 @@ describe('useAttachmentManager', () => {
 
       const loadedData = result.current.loadedData.get('chat_1');
       expect(loadedData).toHaveLength(2);
-      expect(loadedData?.[0].id).toBe('att_1');
-      expect(loadedData?.[0].data).toBe('base64data1');
+      expect(loadedData?.[0]).toMatchObject({
+        id: 'att_1',
+        type: 'image',
+        mimeType: 'image/jpeg',
+        data: 'base64data1',
+        filename: 'photo.jpg',
+        size: 1234,
+      });
+      expect(loadedData?.[1]).toMatchObject({
+        id: 'att_2',
+        type: 'document',
+        mimeType: 'application/pdf',
+        data: 'base64data2',
+        filename: 'report.pdf',
+        size: 5678,
+      });
     });
 
     it('should skip if already loaded', async () => {

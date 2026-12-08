@@ -26,6 +26,8 @@ import type { UnifiedStorage } from '../storage/unifiedStorage';
 import type {
   APIDefinition,
   APIType,
+  CacheDiagnostics,
+  GptCacheTtl,
   Message,
   MessageAttachment,
   Model,
@@ -44,7 +46,7 @@ import type {
   TokenTotals,
 } from '../../protocol/types';
 import { type ToolResultRenderBlock, type ToolUseRenderBlock } from '../../protocol/types/content';
-import { isSubscriptionApiDefinition } from '../../protocol/apiDefinition';
+import { isSubscriptionApiDefinition, ownsToolLoop } from '../../protocol/apiDefinition';
 import { generateUniqueId } from '../../protocol/idGenerator';
 import { sha256Hex } from '../../protocol/sha256Hex';
 import { createTokenTotals, addTokens, hasTokenUsage } from '../../engine/lib/tokenTotals';
@@ -126,6 +128,10 @@ export interface AgenticLoopOptions {
   // Use 1h cache TTL on Anthropic cache_control breakpoints (default 5m).
   // Only honored when apiDef.apiType === 'anthropic'.
   useAnthropicOneHourCache?: boolean;
+  // Explicit 4-slot prompt-cache breakpoints on GPT (Responses + Chat Completions).
+  useGptPromptCacheBreakpoints?: boolean;
+  // GPT prompt-cache TTL ('30m' or '12h'; '12h' is Responses API only).
+  gptCacheTtl?: GptCacheTtl;
   noLineNumbers?: boolean;
   // Loop-level override for line-number display (positive; true = show).
   // Wins over the project's noLineNumbers; a per-call tool `withLineNumbers`
@@ -225,6 +231,11 @@ export interface AgenticLoopOptions {
    */
   claudeAgentForkSession?: boolean;
 
+  /** agy — the chat's session id; unset until its first agy turn. */
+  agySessionId?: string;
+  /** agy — lazy fork source session id consumed on the first turn via ACP `session/fork`. */
+  agyForkFromSessionId?: string;
+
   /**
    * Hard-abort signal. When the controlling AbortController fires, the loop
    * unwinds, finalizes any in-flight assembler into a partial assistant
@@ -273,6 +284,15 @@ export type AgenticLoopEvent =
        * `claudeAgentResumeAt` since the SDK has already consumed it.
        */
       type: 'claude_agent_turn';
+      sessionId: string;
+    }
+  | {
+      /**
+       * Emitted as soon as an agy turn has opened its session, before any
+       * model output, so an aborted first turn still leaves the Chat/MinionChat
+       * row pointing at the conversation agy now holds.
+       */
+      type: 'agy_turn';
       sessionId: string;
     };
 
@@ -728,6 +748,8 @@ function buildAssistantMessage(
     fullContent: unknown;
     stopReason?: string;
     servedModel?: string;
+    providerResponseId?: string;
+    cacheDiagnostics?: CacheDiagnostics;
     error?: { message: string; status?: number; stack?: string };
     providerExtra?: Record<string, unknown>;
     contextWindowUsage?: number;
@@ -804,6 +826,8 @@ function buildAssistantMessage(
       costUnreliable: iterTokens.costUnreliable || undefined,
       ...(providerUuid ? { claudeAgentMessageUuid: providerUuid } : {}),
       ...(providerUuid && providerSessionId ? { claudeAgentSessionId: providerSessionId } : {}),
+      ...(result.providerResponseId ? { providerResponseId: result.providerResponseId } : {}),
+      ...(result.cacheDiagnostics ? { cacheDiagnostics: result.cacheDiagnostics } : {}),
     },
   };
 }
@@ -1475,6 +1499,83 @@ async function* executeToolUseBlocks(
 // Main Generator
 // ============================================================================
 
+/** Opaque cache-routing key for a run: sha256 of the chat id or the project id. */
+export function deriveCacheRoutingKey(
+  options: Pick<AgenticLoopOptions, 'cacheRoutingScope' | 'chatId' | 'projectId'>
+): Promise<string> {
+  // 'chat' scope falls back to projectId if the run has no chatId (e.g. some sub-agent paths).
+  const scopeSource =
+    options.cacheRoutingScope === 'chat' && options.chatId ? options.chatId : options.projectId;
+  return sha256Hex(scopeSource);
+}
+
+/** The parts of one API call's options that change between iterations of a run. */
+export interface StreamCallState {
+  iteration: number;
+  /** Checkpoints reached so far, oldest first. */
+  checkpointMessageIds: string[];
+  cacheRoutingKey: string;
+  claudeAgentSessionId?: string;
+  claudeAgentResumeAt?: string;
+  claudeAgentForkSession?: boolean;
+  agySessionId?: string;
+  agyForkFromSessionId?: string;
+  toolContext?: ToolContext;
+}
+
+/**
+ * Options for one `apiService.sendMessageStream` call. Shared with the request
+ * preview so a dumped request is assembled the way a real call is.
+ */
+export function buildStreamOptions(options: AgenticLoopOptions, call: StreamCallState) {
+  const { toolOptions } = options;
+
+  // The checkpoint ID that marks where trimming starts.
+  // keepSegments: -1 = keep all (disable tidy), 0 = tidy everything before latest, N = keep N previous segments.
+  const keepSegments = (toolOptions.checkpoint?.keepSegments as number) ?? 0;
+  let tidyBoundaryId: string | undefined;
+  if (keepSegments !== -1 && call.checkpointMessageIds.length > 0) {
+    const boundaryIdx = Math.max(0, call.checkpointMessageIds.length - 1 - keepSegments);
+    tidyBoundaryId = call.checkpointMessageIds[boundaryIdx];
+  }
+
+  return {
+    temperature: options.temperature,
+    maxTokens: options.maxTokens,
+    enableReasoning: options.enableReasoning,
+    reasoningBudgetTokens: options.reasoningBudgetTokens,
+    thinkingKeepTurns: options.thinkingKeepTurns,
+    pruneThinkingKeepTurns: options.pruneThinkingKeepTurns,
+    reasoningEffort: options.reasoningEffort,
+    reasoningSummary: options.reasoningSummary,
+    verbosity: options.verbosity,
+    systemPrompt: options.systemPrompt,
+    preFillResponse: call.iteration === 1 ? options.preFillResponse : undefined,
+    webSearchEnabled: options.webSearchEnabled,
+    enabledTools: options.enabledTools,
+    toolOptions,
+    disableStream: options.disableStream,
+    useAnthropicOneHourCache: options.useAnthropicOneHourCache,
+    useGptPromptCacheBreakpoints: options.useGptPromptCacheBreakpoints,
+    gptCacheTtl: options.gptCacheTtl,
+    flexTierEnabled: options.flexTierEnabled,
+    signal: options.signal,
+    checkpointMessageId: tidyBoundaryId,
+    tidyToolNames: deriveTidyToolNames(toolOptions),
+    nudgeThinking: options.nudgeThinking,
+    claudeAgentSessionId: call.claudeAgentSessionId,
+    claudeAgentResumeAt: call.claudeAgentResumeAt,
+    claudeAgentForkSession: call.claudeAgentForkSession,
+    agySessionId: call.agySessionId,
+    agyForkFromSessionId: call.agyForkFromSessionId,
+    cacheRoutingKey: call.cacheRoutingKey,
+    // Forwarded only for the claude-agent provider: its in-process MCP
+    // bridge dispatches our internal tools through `executeClientSideTool`
+    // using this same context. Ignored by every other client.
+    toolContext: call.toolContext,
+  };
+}
+
 /**
  * Run the agentic loop as an async generator.
  *
@@ -1554,8 +1655,7 @@ export async function* runAgenticLoop(
   // `prompt_cache_key` (OpenAI) or `metadata.user_id` (Anthropic).
   // Anthropic forbids PII in user_id, so we always hash. 'chat' scope falls
   // back to projectId if the run has no chatId (e.g. some sub-agent paths).
-  const routingScopeSource = options.cacheRoutingScope === 'chat' && chatId ? chatId : projectId;
-  const cacheRoutingKey = await sha256Hex(routingScopeSource);
+  const cacheRoutingKey = await deriveCacheRoutingKey(options);
 
   /** Convert a successful result to an error if mandateCoT is on and no CoT was seen in the run */
   function applyMandateCoT(result: AgenticLoopResult): AgenticLoopResult {
@@ -1659,6 +1759,8 @@ export async function* runAgenticLoop(
     let claudeAgentSessionId = options.claudeAgentSessionId;
     let claudeAgentResumeAt = options.claudeAgentResumeAt;
     let claudeAgentForkSession = options.claudeAgentForkSession;
+    let agySessionId = options.agySessionId;
+    let agyForkFromSessionId = options.agyForkFromSessionId;
 
     while (iteration < MAX_ITERATIONS) {
       // Hard-abort fast path: bail out before doing any more work for this
@@ -1738,47 +1840,17 @@ export async function* runAgenticLoop(
           options.deps.storage
         );
 
-        // Compute tidy boundary: the checkpoint ID that marks where trimming starts.
-        // keepSegments: -1 = keep all (disable tidy), 0 = tidy everything before latest, N = keep N previous segments.
-        const keepSegments = (toolOptions.checkpoint?.keepSegments as number) ?? 0;
-        let tidyBoundaryId: string | undefined;
-        if (keepSegments !== -1 && checkpointMessageIds.length > 0) {
-          const boundaryIdx = Math.max(0, checkpointMessageIds.length - 1 - keepSegments);
-          tidyBoundaryId = checkpointMessageIds[boundaryIdx];
-        }
-
-        // Build stream options
-        const streamOptions = {
-          temperature: options.temperature,
-          maxTokens: options.maxTokens,
-          enableReasoning: options.enableReasoning,
-          reasoningBudgetTokens: options.reasoningBudgetTokens,
-          thinkingKeepTurns: options.thinkingKeepTurns,
-          pruneThinkingKeepTurns: options.pruneThinkingKeepTurns,
-          reasoningEffort: options.reasoningEffort,
-          reasoningSummary: options.reasoningSummary,
-          verbosity: options.verbosity,
-          systemPrompt: options.systemPrompt,
-          preFillResponse: iteration === 1 ? options.preFillResponse : undefined,
-          webSearchEnabled: options.webSearchEnabled,
-          enabledTools,
-          toolOptions,
-          disableStream: options.disableStream,
-          useAnthropicOneHourCache: options.useAnthropicOneHourCache,
-          flexTierEnabled: options.flexTierEnabled,
-          signal: options.signal,
-          checkpointMessageId: tidyBoundaryId,
-          tidyToolNames: deriveTidyToolNames(toolOptions),
-          nudgeThinking: options.nudgeThinking,
+        const streamOptions = buildStreamOptions(options, {
+          iteration,
+          checkpointMessageIds,
+          cacheRoutingKey,
           claudeAgentSessionId,
           claudeAgentResumeAt,
           claudeAgentForkSession,
-          cacheRoutingKey,
-          // Forwarded only for the claude-agent provider: its in-process MCP
-          // bridge dispatches our internal tools through `executeClientSideTool`
-          // using this same context. Ignored by every other client.
+          agySessionId,
+          agyForkFromSessionId,
           toolContext,
-        };
+        });
 
         // Create assembler for streaming
         const assembler = new StreamingContentAssembler({
@@ -1816,6 +1888,17 @@ export async function* runAgenticLoop(
         let streamNext = await stream.next();
         while (!streamNext.done) {
           const chunk = streamNext.value;
+
+          if (chunk.type === 'agy_session') {
+            if (chunk.sessionId !== agySessionId || agyForkFromSessionId !== undefined) {
+              agySessionId = chunk.sessionId;
+              agyForkFromSessionId = undefined;
+              yield { type: 'agy_turn', sessionId: chunk.sessionId };
+            }
+            options.signal.throwIfAborted();
+            streamNext = await stream.next();
+            continue;
+          }
 
           if (!hasFirstChunk) {
             hasFirstChunk = true;
@@ -1935,7 +2018,8 @@ export async function* runAgenticLoop(
         );
 
         if (assistantMessage.metadata) {
-          assistantMessage.metadata.contextWindow = model.contextWindow || 0;
+          assistantMessage.metadata.contextWindow =
+            result.contextWindow || model.contextWindow || 0;
         }
 
         messages.push(assistantMessage);
@@ -1962,14 +2046,14 @@ export async function* runAgenticLoop(
         // storedReturnValue so the terminal `complete` return reports it as the
         // minion's result, exactly like the normal loop's return-tool path.
         if (
-          apiDef.apiType === 'claude-agent' &&
-          typeof result.providerExtra?.claudeAgentReturnValue === 'string'
+          ownsToolLoop(apiDef.apiType) &&
+          typeof result.providerExtra?.bridgedReturnValue === 'string'
         ) {
-          storedReturnValue = result.providerExtra.claudeAgentReturnValue;
+          storedReturnValue = result.providerExtra.bridgedReturnValue;
         }
 
-        // claude-agent: DUMMY hook (un)register from a bridged `dummy` tool. The
-        // SDK couldn't swap the outer-loop hook mid-turn, so the client surfaced
+        // DUMMY hook (un)register from a bridged `dummy` tool. The provider's
+        // CLI couldn't swap the outer-loop hook mid-turn, so the client surfaced
         // the change here. Apply it exactly like the break-result hook path
         // above: dispose the old runtime, load the new one, and emit the same
         // `active_hook_changed` event (ChatRunner persists chat.activeHook; the
@@ -1977,11 +2061,11 @@ export async function* runAgenticLoop(
         // fires on the next iteration, before the next SDK turn. Gate on key
         // presence, not `typeof === 'string'`, so `null` (deactivate) passes.
         if (
-          apiDef.apiType === 'claude-agent' &&
+          ownsToolLoop(apiDef.apiType) &&
           result.providerExtra &&
-          'claudeAgentActiveHook' in result.providerExtra
+          'bridgedActiveHook' in result.providerExtra
         ) {
-          const nextHook = result.providerExtra.claudeAgentActiveHook as string | null;
+          const nextHook = result.providerExtra.bridgedActiveHook as string | null;
           hookRuntime?.dispose();
           activeHookName = nextHook;
           hookRuntime = activeHookName
@@ -2257,6 +2341,9 @@ export async function* runAgenticLoop(
     // the `aborted` terminal status. The chat is then locked from
     // continuation via assertChatNotLockedByIncompleteTail() — the user must
     // delete the incomplete message or roll back to a checkpoint.
+    // agy is the exception: its history is append-only and lives in agy, where
+    // the cancelled reply is already dropped, so the partial stays as a plain
+    // message and the next send simply continues the session.
     if (options.signal.aborted || isAbortLikeError(error)) {
       if (inFlightAssembler) {
         const partialGroups = inFlightAssembler.finalize();
@@ -2274,11 +2361,10 @@ export async function* runAgenticLoop(
             stopReason: 'aborted',
           },
           timestamp: new Date(),
-          incomplete: true,
+          ...(apiDef.apiType === 'agy' ? {} : { incomplete: true }),
         };
         messages.push(partialMsg);
         yield { type: 'message_created', message: partialMsg };
-        inFlightAssembler = null;
       }
       console.debug('[agenticLoopGen] Hard-aborted at iteration', iteration);
       return {

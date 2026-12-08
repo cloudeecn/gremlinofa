@@ -23,10 +23,10 @@ function sectionWithAgesInDays(ages: number[]): AttachmentSection {
 
 const sections = [sectionWithAgesInDays([1, 4, 10, 30])];
 const daysInput = () => screen.getByLabelText('Delete attachments older than') as HTMLInputElement;
+const user = userEvent.setup({ delay: null });
 
 describe('DeleteOlderThanModal', () => {
   it('lets the day count be cleared and retyped', async () => {
-    const user = userEvent.setup();
     render(
       <DeleteOlderThanModal isOpen onClose={vi.fn()} onDelete={vi.fn()} sections={sections} />
     );
@@ -39,7 +39,6 @@ describe('DeleteOlderThanModal', () => {
   });
 
   it('raises a zero day count to 1 on blur', async () => {
-    const user = userEvent.setup();
     const onDelete = vi.fn(async () => 0);
     render(
       <DeleteOlderThanModal isOpen onClose={vi.fn()} onDelete={onDelete} sections={sections} />
@@ -55,7 +54,6 @@ describe('DeleteOlderThanModal', () => {
   });
 
   it('previews what Delete will remove while the day field holds an out-of-range draft', async () => {
-    const user = userEvent.setup();
     const onDelete = vi.fn(async () => 3);
     // Ages kept clear of the 1- and 7-day cutoffs so the counts can't flake
     const spacedSections = [sectionWithAgesInDays([0.5, 2, 10, 30])];

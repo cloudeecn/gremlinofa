@@ -72,10 +72,13 @@ function retryAfterSeconds(req: Request): number {
  * long-polls among them) count too: the limit has to stay well above a
  * client's concurrency. Each app builds its own, so each gets its own counts.
  */
-export function createAuthFailureLimiter(respond: AuthFailureResponder): RequestHandler {
+export function createAuthFailureLimiter(
+  respond: AuthFailureResponder,
+  limit = AUTH_FAILURE_LIMIT
+): RequestHandler {
   return rateLimit({
     windowMs: AUTH_FAILURE_WINDOW_MS,
-    limit: AUTH_FAILURE_LIMIT,
+    limit,
     skipSuccessfulRequests: true,
     requestWasSuccessful: (_req, res) => res.statusCode !== 401,
     standardHeaders: false,

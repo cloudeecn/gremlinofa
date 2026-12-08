@@ -533,6 +533,77 @@ describe('csvHelper', () => {
           ['a', 'b'],
         ]);
       });
+
+      it('should fall back to FileReader when blob.arrayBuffer is unavailable', async () => {
+        const bytes = new TextEncoder().encode('a,b\n"c,d",e');
+        interface LegacySlice {
+          readonly bytes: Uint8Array;
+        }
+        const legacyBlob = {
+          size: bytes.byteLength,
+          slice: (start = 0, end = bytes.byteLength): LegacySlice => ({
+            bytes: bytes.slice(start, end),
+          }),
+        } as unknown as Blob;
+
+        const originalFileReader = Object.getOwnPropertyDescriptor(globalThis, 'FileReader');
+        let readCalls = 0;
+
+        class MockFileReader {
+          result: ArrayBuffer | null = null;
+          error: Error | null = null;
+          onload: (() => void) | null = null;
+          onerror: (() => void) | null = null;
+
+          readAsArrayBuffer(blob: unknown): void {
+            readCalls++;
+            const slice = blob as LegacySlice;
+            const copy = new Uint8Array(slice.bytes.byteLength);
+            copy.set(slice.bytes);
+            this.result = copy.buffer;
+            queueMicrotask(() => this.onload?.());
+          }
+        }
+
+        Object.defineProperty(globalThis, 'FileReader', {
+          value: MockFileReader,
+          writable: true,
+          configurable: true,
+        });
+        try {
+          const rows = await collectRows(streamCSVRows(legacyBlob, 6));
+          expect(readCalls).toBe(2);
+          expect(rows).toEqual([
+            ['a', 'b'],
+            ['c,d', 'e'],
+          ]);
+
+          class FailingFileReader {
+            result: ArrayBuffer | null = null;
+            error: Error | null = null;
+            onload: (() => void) | null = null;
+            onerror: (() => void) | null = null;
+
+            readAsArrayBuffer(): void {
+              this.error = new Error('disk read failed');
+              queueMicrotask(() => this.onerror?.());
+            }
+          }
+
+          Object.defineProperty(globalThis, 'FileReader', {
+            value: FailingFileReader,
+            writable: true,
+            configurable: true,
+          });
+          await expect(collectRows(streamCSVRows(legacyBlob))).rejects.toThrow('disk read failed');
+        } finally {
+          if (originalFileReader) {
+            Object.defineProperty(globalThis, 'FileReader', originalFileReader);
+          } else {
+            delete (globalThis as { FileReader?: unknown }).FileReader;
+          }
+        }
+      });
     });
 
     describe('Streaming vs Non-streaming Parity', () => {

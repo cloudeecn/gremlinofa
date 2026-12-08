@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react';
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useIsMobile } from '../useIsMobile';
 
 describe('useIsMobile', () => {
@@ -13,6 +13,8 @@ describe('useIsMobile', () => {
       for (const listener of listeners) listener();
     });
   };
+
+  const originalMatchMedia = Object.getOwnPropertyDescriptor(window, 'matchMedia');
 
   beforeEach(() => {
     matches = false;
@@ -32,7 +34,19 @@ describe('useIsMobile', () => {
           },
         }) as unknown as MediaQueryList
     );
-    Object.defineProperty(window, 'matchMedia', { writable: true, value: mockMatchMedia });
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: mockMatchMedia,
+    });
+  });
+
+  afterEach(() => {
+    if (originalMatchMedia) {
+      Object.defineProperty(window, 'matchMedia', originalMatchMedia);
+    } else {
+      delete (window as { matchMedia?: unknown }).matchMedia;
+    }
   });
 
   it("queries Tailwind's md breakpoint in rem, not px", () => {

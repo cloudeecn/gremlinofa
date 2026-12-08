@@ -1,5 +1,5 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { act, render, screen, fireEvent } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { OOBEScreen } from '../OOBEScreen';
 
 // Mock gremlinClient — OOBEScreen is now a thin shell over the protocol.
@@ -80,18 +80,37 @@ vi.mock('../../lib/alerts', () => ({
 
 // Mock fetch for the /health probe in OOBEScreen's testRemoteConnection.
 const mockFetch = vi.fn();
-global.fetch = mockFetch;
 
 describe('OOBEScreen', () => {
   const mockOnComplete = vi.fn();
 
-  // Helper to get file input (since it doesn't have proper label association)
   const getFileInput = () => {
     return document.querySelector('input[type="file"]') as HTMLInputElement;
   };
+  const radioByLabel = (pattern: RegExp) => {
+    const label = Array.from(document.querySelectorAll<HTMLLabelElement>('label')).find(el =>
+      pattern.test(el.textContent ?? '')
+    );
+    const input = label?.querySelector<HTMLInputElement>('input[type="radio"]');
+    if (!input) throw new Error(`No radio matching ${String(pattern)}`);
+    return input;
+  };
+  const getStartedBtn = () => screen.getByText(/Get Started/i).closest('button')!;
+
+  function makeCsvFile(name = 'backup.csv', withArrayBuffer = false): File {
+    const file = new File(['col1,col2\nval1,val2'], name, { type: 'text/csv' });
+    Object.defineProperty(file, 'size', { value: 1024 });
+    if (withArrayBuffer) {
+      Object.defineProperty(file, 'arrayBuffer', {
+        value: () => Promise.resolve(new ArrayBuffer(8)),
+      });
+    }
+    return file;
+  }
 
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.stubGlobal('fetch', mockFetch);
     mockInit.mockResolvedValue({
       ok: true,
       subscriberId: 'sub_test',
@@ -107,347 +126,163 @@ describe('OOBEScreen', () => {
     mockHasStorageConfig.mockReturnValue(false);
   });
 
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
   describe('rendering', () => {
-    it('should render welcome header', () => {
+    it('renders welcome header, storage options, init options, enabled Get Started button, and local footer', () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
 
       expect(screen.getByText('Welcome to GremlinOFA')).toBeInTheDocument();
       expect(screen.getByText("Let's get your workspace set up")).toBeInTheDocument();
-    });
-
-    it('should render storage system section', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
       expect(screen.getByText('Storage System')).toBeInTheDocument();
       expect(screen.getByText('IndexedDB (Local)')).toBeInTheDocument();
       expect(screen.getByText('Data stored in your browser')).toBeInTheDocument();
-    });
-
-    it('should show Remote Storage option', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
       expect(screen.getByText('Remote Storage')).toBeInTheDocument();
       expect(screen.getByText('Sync across devices via storage-backend')).toBeInTheDocument();
-    });
-
-    it('should render initialize data section', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
+      expect(screen.getByText('Remote Backend')).toBeInTheDocument();
+      expect(screen.getByText('Full backend on a remote server (WebSocket)')).toBeInTheDocument();
       expect(screen.getByText('Initialize Data')).toBeInTheDocument();
       expect(screen.getByText('Start Fresh')).toBeInTheDocument();
       expect(screen.getByText('Import from Backup')).toBeInTheDocument();
-    });
-
-    it('should render Get Started button', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      expect(screen.getByRole('button', { name: /Get Started/i })).toBeInTheDocument();
-    });
-
-    it('should render footer note', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
+      expect(radioByLabel(/Start Fresh/i)).toBeChecked();
+      expect(getStartedBtn()).toBeEnabled();
       expect(
         screen.getByText('Your data is encrypted and stored locally in your browser')
       ).toBeInTheDocument();
     });
   });
 
-  describe('init mode selection', () => {
-    it('should have Start Fresh selected by default', () => {
+  describe('init mode, file input, CEK input, and import validation', () => {
+    it('toggles import fields when switching between Import from Backup and Start Fresh', () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
 
-      const startFreshRadio = screen.getByRole('radio', { name: /Start Fresh/i });
-      expect(startFreshRadio).toBeChecked();
-    });
-
-    it('should switch to Import from Backup mode', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
+      const importRadio = radioByLabel(/Import from Backup/i);
       fireEvent.click(importRadio);
-
       expect(importRadio).toBeChecked();
-    });
-
-    it('should show import options when Import from Backup is selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
       expect(screen.getByText('Backup File (CSV)')).toBeInTheDocument();
       expect(screen.getByText('Encryption Key')).toBeInTheDocument();
-    });
+      expect(getFileInput()).toHaveAttribute('accept', '.csv');
 
-    it('should hide import options when Start Fresh is selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      // First select import mode
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      expect(screen.getByText('Backup File (CSV)')).toBeInTheDocument();
-
-      // Then switch back to fresh mode
-      const freshRadio = screen.getByRole('radio', { name: /Start Fresh/i });
+      const freshRadio = radioByLabel(/Start Fresh/i);
       fireEvent.click(freshRadio);
-
+      expect(freshRadio).toBeChecked();
       expect(screen.queryByText('Backup File (CSV)')).not.toBeInTheDocument();
     });
-  });
 
-  describe('file input', () => {
-    it('should accept CSV files', () => {
+    it('rejects non-CSV files and accepts valid CSV files', () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      expect(fileInput).toHaveAttribute('accept', '.csv');
-    });
-
-    it('should show error for non-CSV file', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
+      fireEvent.click(radioByLabel(/Import from Backup/i));
 
       const fileInput = getFileInput();
       const invalidFile = new File(['content'], 'test.txt', { type: 'text/plain' });
-
       fireEvent.change(fileInput, { target: { files: [invalidFile] } });
-
       expect(screen.getByText('Please select a CSV file')).toBeInTheDocument();
-    });
 
-    it('should accept valid CSV file', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      Object.defineProperty(validFile, 'size', { value: 1024 });
-
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
+      fireEvent.change(fileInput, { target: { files: [makeCsvFile()] } });
       expect(screen.queryByText('Please select a CSV file')).not.toBeInTheDocument();
       expect(screen.getByText(/Selected: backup.csv/)).toBeInTheDocument();
     });
-  });
 
-  describe('CEK input', () => {
-    it('should have CEK input field in import mode', () => {
+    it('enables Get Started in import mode only when both file and CEK are provided', () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
+      fireEvent.click(radioByLabel(/Import from Backup/i));
 
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
+      const getStartedButton = getStartedBtn();
       const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
-      expect(cekInput).toBeInTheDocument();
-    });
 
-    it('should update CEK input value', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
+      // Neither file nor CEK
+      expect(getStartedButton).toBeDisabled();
 
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
+      // CEK only (no file)
       fireEvent.change(cekInput, { target: { value: 'test-cek' } });
-
       expect(cekInput).toHaveValue('test-cek');
-    });
-  });
+      expect(getStartedButton).toBeDisabled();
 
-  describe('validation - import mode', () => {
-    it('should disable button when file is missing', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
+      // File only (clear CEK)
+      fireEvent.change(cekInput, { target: { value: '' } });
+      fireEvent.change(getFileInput(), { target: { files: [makeCsvFile()] } });
+      expect(getStartedButton).toBeDisabled();
 
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
+      // Both file and CEK
       fireEvent.change(cekInput, { target: { value: 'test-cek' } });
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).toBeDisabled();
-    });
-
-    it('should disable button when CEK is missing', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).toBeDisabled();
-    });
-
-    it('should enable button only when both file and CEK are provided', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-
-      expect(getStartedButton).toBeDisabled();
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      expect(getStartedButton).toBeDisabled();
-
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
-      fireEvent.change(cekInput, { target: { value: 'test-cek' } });
-
-      expect(getStartedButton).not.toBeDisabled();
+      expect(getStartedButton).toBeEnabled();
     });
   });
 
   describe('fresh mode flow', () => {
-    it('should call onComplete with fresh mode result', async () => {
+    it('persists CEK + local storage config, inits the worker, and calls onComplete', async () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
 
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      fireEvent.click(getStartedButton);
-
-      await waitFor(() => {
-        expect(mockOnComplete).toHaveBeenCalledWith({
-          mode: 'fresh',
-          cek: 'generated_test_cek_base32',
-          storageType: 'indexeddb',
-        });
+      await act(async () => {
+        fireEvent.click(getStartedBtn());
       });
-    });
 
-    it('persists CEK + local storage config and inits the worker', async () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-
-      await waitFor(() => {
-        expect(mockSetCachedCEKString).toHaveBeenCalledWith('generated_test_cek_base32');
-        expect(mockSetStorageConfig).toHaveBeenCalledWith({ type: 'local' });
-        // Storage config flows through `configureWorker` (out-of-band),
-        // not the typed `init` envelope. `init` only carries `{cek}`.
-        expect(mockConfigureWorker).toHaveBeenCalledWith({ type: 'local' });
-        expect(mockInit).toHaveBeenCalledWith({
-          cek: 'generated_test_cek_base32',
-        });
+      expect(mockSetCachedCEKString).toHaveBeenCalledWith('generated_test_cek_base32');
+      expect(mockSetStorageConfig).toHaveBeenCalledWith({ type: 'local' });
+      // Storage config flows through `configureWorker` (out-of-band),
+      // not the typed `init` envelope. `init` only carries `{cek}`.
+      expect(mockConfigureWorker).toHaveBeenCalledWith({ type: 'local' });
+      expect(mockInit).toHaveBeenCalledWith({
+        cek: 'generated_test_cek_base32',
+      });
+      expect(mockOnComplete).toHaveBeenCalledWith({
+        mode: 'fresh',
+        cek: 'generated_test_cek_base32',
+        storageType: 'indexeddb',
       });
     });
   });
 
   describe('import mode flow', () => {
-    it('should call onComplete with import mode result', async () => {
+    async function startRestore() {
+      render(<OOBEScreen onComplete={mockOnComplete} />);
+      fireEvent.click(radioByLabel(/Import from Backup/i));
+      fireEvent.change(getFileInput(), { target: { files: [makeCsvFile('backup.csv', true)] } });
+      fireEvent.change(
+        screen.getByPlaceholderText('Enter the encryption key from your backup...'),
+        { target: { value: 'testcekbase32' } }
+      );
+      await act(async () => {
+        fireEvent.click(getStartedBtn());
+      });
+    }
+
+    it('streams the backup through importFromBytes in replace mode without asking on empty storage and calls onComplete', async () => {
       mockImportFromBytes.mockResolvedValue({
         imported: 15,
         skipped: 3,
         errors: [],
       });
 
-      render(<OOBEScreen onComplete={mockOnComplete} />);
+      await startRestore();
 
-      // Select import mode
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      // Add file
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      // jsdom's File polyfill omits arrayBuffer; stub it so OOBE's read works.
-      Object.defineProperty(validFile, 'arrayBuffer', {
-        value: () => Promise.resolve(new ArrayBuffer(8)),
-      });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      // Add CEK (use a base32 value so the format check passes)
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
-      fireEvent.change(cekInput, { target: { value: 'testcekbase32' } });
-
-      // Submit
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      fireEvent.click(getStartedButton);
-
-      await waitFor(() => {
-        expect(mockOnComplete).toHaveBeenCalledWith({
-          mode: 'import',
-          cek: 'testcekbase32',
-          storageType: 'indexeddb',
-          importStats: {
-            imported: 15,
-            skipped: 3,
-            errors: [],
-          },
-        });
-      });
-    });
-
-    it('streams the backup through importFromBytes in replace mode', async () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      Object.defineProperty(validFile, 'arrayBuffer', {
-        value: () => Promise.resolve(new ArrayBuffer(8)),
-      });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
-      fireEvent.change(cekInput, { target: { value: 'testcekbase32' } });
-
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-
-      await waitFor(() => {
-        expect(mockImportFromBytes).toHaveBeenCalled();
-      });
+      expect(mockShowDestructiveConfirm).not.toHaveBeenCalled();
+      expect(mockImportFromBytes).toHaveBeenCalledTimes(1);
       const [bytes, sourceCek, mode] = mockImportFromBytes.mock.calls[0];
       expect(bytes).toBeInstanceOf(Uint8Array);
       expect(sourceCek).toBe('testcekbase32');
       expect(mode).toBe('replace');
-    });
-
-    function startRestore() {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-      fireEvent.click(screen.getByRole('radio', { name: /Import from Backup/i }));
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      Object.defineProperty(validFile, 'arrayBuffer', {
-        value: () => Promise.resolve(new ArrayBuffer(8)),
+      expect(mockOnComplete).toHaveBeenCalledWith({
+        mode: 'import',
+        cek: 'testcekbase32',
+        storageType: 'indexeddb',
+        importStats: {
+          imported: 15,
+          skipped: 3,
+          errors: [],
+        },
       });
-      fireEvent.change(getFileInput(), { target: { files: [validFile] } });
-      fireEvent.change(
-        screen.getByPlaceholderText('Enter the encryption key from your backup...'),
-        { target: { value: 'testcekbase32' } }
-      );
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-    }
-
-    it('restores into empty storage without asking', async () => {
-      startRestore();
-
-      await waitFor(() => expect(mockImportFromBytes).toHaveBeenCalled());
-      expect(mockShowDestructiveConfirm).not.toHaveBeenCalled();
     });
 
     it('asks twice before restoring over existing data', async () => {
       mockIsStorageEmpty.mockResolvedValue(false);
       mockShowDestructiveConfirm.mockResolvedValue(true);
 
-      startRestore();
+      await startRestore();
 
-      await waitFor(() => expect(mockImportFromBytes).toHaveBeenCalled());
+      expect(mockImportFromBytes).toHaveBeenCalled();
       expect(mockShowDestructiveConfirm).toHaveBeenCalledTimes(2);
     });
 
@@ -455,12 +290,10 @@ describe('OOBEScreen', () => {
       mockIsStorageEmpty.mockResolvedValue(false);
       mockShowDestructiveConfirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
 
-      startRestore();
+      await startRestore();
 
-      await waitFor(() => expect(mockShowDestructiveConfirm).toHaveBeenCalledTimes(2));
-      await waitFor(() =>
-        expect(screen.getByRole('button', { name: /Get Started/i })).toBeEnabled()
-      );
+      expect(mockShowDestructiveConfirm).toHaveBeenCalledTimes(2);
+      expect(getStartedBtn()).toBeEnabled();
       expect(mockImportFromBytes).not.toHaveBeenCalled();
       expect(mockSetCachedCEKString).not.toHaveBeenCalled();
       expect(mockClearStorageConfig).toHaveBeenCalled();
@@ -470,213 +303,24 @@ describe('OOBEScreen', () => {
     });
   });
 
-  describe('button state', () => {
-    it('should enable Get Started button in fresh mode', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).not.toBeDisabled();
-    });
-
-    it('should disable Get Started button in import mode without file', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).toBeDisabled();
-    });
-
-    it('should disable Get Started button in import mode without CEK', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).toBeDisabled();
-    });
-
-    it('should enable Get Started button in import mode with file and CEK', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const importRadio = screen.getByRole('radio', { name: /Import from Backup/i });
-      fireEvent.click(importRadio);
-
-      const fileInput = getFileInput();
-      const validFile = new File(['col1,col2\nval1,val2'], 'backup.csv', { type: 'text/csv' });
-      fireEvent.change(fileInput, { target: { files: [validFile] } });
-
-      const cekInput = screen.getByPlaceholderText('Enter the encryption key from your backup...');
-      fireEvent.change(cekInput, { target: { value: 'test-cek' } });
-
-      const getStartedButton = screen.getByRole('button', { name: /Get Started/i });
-      expect(getStartedButton).not.toBeDisabled();
-    });
-  });
-
   describe('remote storage selection', () => {
-    it('should switch to remote storage mode', () => {
+    it('shows remote options and footer when selected, and hides them when switching back to IndexedDB', () => {
       render(<OOBEScreen onComplete={mockOnComplete} />);
 
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
+      const remoteRadio = radioByLabel(/Remote Storage/i);
       fireEvent.click(remoteRadio);
 
       expect(remoteRadio).toBeChecked();
-    });
-
-    it('should show remote storage options when selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
-      fireEvent.click(remoteRadio);
-
       expect(screen.getByText('Server URL')).toBeInTheDocument();
       expect(
         screen.getByPlaceholderText('https://example.com/storage or /storage')
       ).toBeInTheDocument();
-    });
-
-    it('should hide remote storage options when IndexedDB selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
-      fireEvent.click(remoteRadio);
-
-      expect(screen.getByText('Server URL')).toBeInTheDocument();
-
-      const localRadio = screen.getByRole('radio', { name: /IndexedDB/i });
-      fireEvent.click(localRadio);
-
-      expect(screen.queryByText('Server URL')).not.toBeInTheDocument();
-    });
-
-    it('should change footer note when remote is selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
-      fireEvent.click(remoteRadio);
-
       expect(
         screen.getByText('Your data is encrypted before being sent to the server')
       ).toBeInTheDocument();
-    });
-  });
 
-  describe('server (WebSocket) storage selection', () => {
-    it('should show Remote Backend option', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      expect(screen.getByText('Remote Backend')).toBeInTheDocument();
-      expect(screen.getByText('Full backend on a remote server (WebSocket)')).toBeInTheDocument();
-    });
-
-    it('should show WebSocket URL input when server is selected', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const serverRadio = screen.getByRole('radio', { name: /Remote Backend/i });
-      fireEvent.click(serverRadio);
-
-      expect(screen.getByText('WebSocket URL')).toBeInTheDocument();
-      expect(
-        screen.getByPlaceholderText('ws://localhost:3100 or wss://gremlin.example.com')
-      ).toBeInTheDocument();
-    });
-
-    it('should show Use Existing Data option for server mode', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const serverRadio = screen.getByRole('radio', { name: /Remote Backend/i });
-      fireEvent.click(serverRadio);
-
-      expect(screen.getByText('Use Existing Data')).toBeInTheDocument();
-    });
-
-    it('falls back to Start Fresh when switching back to IndexedDB from Use Existing Data', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      fireEvent.click(screen.getByRole('radio', { name: /Remote Backend/i }));
-      fireEvent.click(screen.getByRole('radio', { name: /Use Existing Data/i }));
-      fireEvent.click(screen.getByRole('radio', { name: /IndexedDB/i }));
-
-      expect(screen.queryByText('Use Existing Data')).not.toBeInTheDocument();
-      expect(screen.getByRole('radio', { name: /Start Fresh/i })).toBeChecked();
-    });
-
-    it('should disable Get Started until wsUrl is provided', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const serverRadio = screen.getByRole('radio', { name: /Remote Backend/i });
-      fireEvent.click(serverRadio);
-
-      expect(screen.getByRole('button', { name: /Get Started/i })).toBeDisabled();
-
-      const urlInput = screen.getByPlaceholderText(
-        'ws://localhost:3100 or wss://gremlin.example.com'
-      );
-      fireEvent.change(urlInput, { target: { value: 'ws://localhost:3100' } });
-
-      expect(screen.getByRole('button', { name: /Get Started/i })).not.toBeDisabled();
-    });
-
-    it('should change footer note for server mode', () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const serverRadio = screen.getByRole('radio', { name: /Remote Backend/i });
-      fireEvent.click(serverRadio);
-
-      const matches = screen.getAllByText(
-        'The server owns storage and runs the backend — your browser handles the UI'
-      );
-      expect(matches.length).toBeGreaterThanOrEqual(1);
-    });
-
-    it('persists server config and skips configureWorker in fresh mode', async () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-
-      const serverRadio = screen.getByRole('radio', { name: /Remote Backend/i });
-      fireEvent.click(serverRadio);
-
-      const urlInput = screen.getByPlaceholderText(
-        'ws://localhost:3100 or wss://gremlin.example.com'
-      );
-      fireEvent.change(urlInput, { target: { value: 'ws://localhost:3100' } });
-
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-
-      await waitFor(() => {
-        expect(mockSetStorageConfig).toHaveBeenCalledWith({
-          type: 'server',
-          wsUrl: 'ws://localhost:3100/',
-        });
-        expect(mockRebindGremlinTransport).toHaveBeenCalledWith({
-          type: 'server',
-          wsUrl: 'ws://localhost:3100/',
-        });
-        expect(mockConfigureWorker).not.toHaveBeenCalled();
-        expect(mockInit).toHaveBeenCalledWith({ cek: 'generated_test_cek_base32' });
-        expect(mockOnComplete).toHaveBeenCalledWith({
-          mode: 'fresh',
-          cek: 'generated_test_cek_base32',
-          storageType: 'server',
-        });
-      });
-    });
-  });
-
-  describe('storage config persistence', () => {
-    it('persists local storage config in fresh mode', async () => {
-      render(<OOBEScreen onComplete={mockOnComplete} />);
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-
-      await waitFor(() => {
-        expect(mockSetStorageConfig).toHaveBeenCalledWith({ type: 'local' });
-      });
+      fireEvent.click(radioByLabel(/IndexedDB/i));
+      expect(screen.queryByText('Server URL')).not.toBeInTheDocument();
     });
 
     it('persists remote storage config with hashed password and derived userId', async () => {
@@ -686,25 +330,23 @@ describe('OOBEScreen', () => {
       });
 
       render(<OOBEScreen onComplete={mockOnComplete} />);
+      fireEvent.click(radioByLabel(/Remote Storage/i));
+      fireEvent.change(screen.getByPlaceholderText('https://example.com/storage or /storage'), {
+        target: { value: 'https://my-server.com/storage' },
+      });
+      fireEvent.change(screen.getByPlaceholderText('Server password if configured'), {
+        target: { value: 'secret123' },
+      });
 
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
-      fireEvent.click(remoteRadio);
+      await act(async () => {
+        fireEvent.click(getStartedBtn());
+      });
 
-      const urlInput = screen.getByPlaceholderText('https://example.com/storage or /storage');
-      fireEvent.change(urlInput, { target: { value: 'https://my-server.com/storage' } });
-
-      const passwordInput = screen.getByPlaceholderText('Server password if configured');
-      fireEvent.change(passwordInput, { target: { value: 'secret123' } });
-
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
-
-      await waitFor(() => {
-        expect(mockSetStorageConfig).toHaveBeenCalledWith({
-          type: 'remote',
-          baseUrl: 'https://my-server.com/storage',
-          password: 'hashed_secret123',
-          userId: 'mock_user_id_64_chars_abcdef1234567890abcdef1234567890abcdef12',
-        });
+      expect(mockSetStorageConfig).toHaveBeenCalledWith({
+        type: 'remote',
+        baseUrl: 'https://my-server.com/storage',
+        password: 'hashed_secret123',
+        userId: 'mock_user_id_64_chars_abcdef1234567890abcdef1234567890abcdef12',
       });
     });
 
@@ -715,19 +357,76 @@ describe('OOBEScreen', () => {
       });
 
       render(<OOBEScreen onComplete={mockOnComplete} />);
+      fireEvent.click(radioByLabel(/Remote Storage/i));
+      fireEvent.change(screen.getByPlaceholderText('https://example.com/storage or /storage'), {
+        target: { value: 'https://my-server.com/storage' },
+      });
 
-      const remoteRadio = screen.getByRole('radio', { name: /Remote Storage/i });
-      fireEvent.click(remoteRadio);
+      await act(async () => {
+        fireEvent.click(getStartedBtn());
+      });
 
-      const urlInput = screen.getByPlaceholderText('https://example.com/storage or /storage');
-      fireEvent.change(urlInput, { target: { value: 'https://my-server.com/storage' } });
+      expect(
+        screen.getByText('Could not connect to storage backend. Please verify the URL.')
+      ).toBeInTheDocument();
+    });
+  });
 
-      fireEvent.click(screen.getByRole('button', { name: /Get Started/i }));
+  describe('server (WebSocket) storage selection', () => {
+    it('shows server options, validates wsUrl, updates footer, and resets Use Existing Data on IndexedDB switch', () => {
+      render(<OOBEScreen onComplete={mockOnComplete} />);
 
-      await waitFor(() => {
-        expect(
-          screen.getByText('Could not connect to storage backend. Please verify the URL.')
-        ).toBeInTheDocument();
+      fireEvent.click(radioByLabel(/Remote Backend/i));
+
+      expect(screen.getByText('WebSocket URL')).toBeInTheDocument();
+      const urlInput = screen.getByPlaceholderText(
+        'ws://localhost:3100 or wss://gremlin.example.com'
+      );
+      expect(urlInput).toBeInTheDocument();
+      expect(screen.getByText('Use Existing Data')).toBeInTheDocument();
+      expect(
+        screen.getAllByText(
+          'The server owns storage and runs the backend — your browser handles the UI'
+        ).length
+      ).toBeGreaterThanOrEqual(1);
+      expect(getStartedBtn()).toBeDisabled();
+
+      fireEvent.change(urlInput, { target: { value: 'ws://localhost:3100' } });
+      expect(getStartedBtn()).toBeEnabled();
+
+      fireEvent.click(radioByLabel(/Use Existing Data/i));
+      fireEvent.click(radioByLabel(/IndexedDB/i));
+      expect(screen.queryByText('Use Existing Data')).not.toBeInTheDocument();
+      expect(radioByLabel(/Start Fresh/i)).toBeChecked();
+    });
+
+    it('persists server config and skips configureWorker in fresh mode', async () => {
+      render(<OOBEScreen onComplete={mockOnComplete} />);
+
+      fireEvent.click(radioByLabel(/Remote Backend/i));
+      fireEvent.change(
+        screen.getByPlaceholderText('ws://localhost:3100 or wss://gremlin.example.com'),
+        { target: { value: 'ws://localhost:3100' } }
+      );
+
+      await act(async () => {
+        fireEvent.click(getStartedBtn());
+      });
+
+      expect(mockSetStorageConfig).toHaveBeenCalledWith({
+        type: 'server',
+        wsUrl: 'ws://localhost:3100/',
+      });
+      expect(mockRebindGremlinTransport).toHaveBeenCalledWith({
+        type: 'server',
+        wsUrl: 'ws://localhost:3100/',
+      });
+      expect(mockConfigureWorker).not.toHaveBeenCalled();
+      expect(mockInit).toHaveBeenCalledWith({ cek: 'generated_test_cek_base32' });
+      expect(mockOnComplete).toHaveBeenCalledWith({
+        mode: 'fresh',
+        cek: 'generated_test_cek_base32',
+        storageType: 'server',
       });
     });
   });

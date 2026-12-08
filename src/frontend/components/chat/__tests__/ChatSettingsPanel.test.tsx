@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent } from '@testing-library/react';
 import ChatSettingsPanel from '../ChatSettingsPanel';
 import type { APIDefinition, Chat, Project } from '../../../../shared/protocol/types';
 
@@ -76,17 +76,46 @@ function renderPanel(agentConfig?: Chat['agentConfig'], projectOverrides: Partia
   return { onSave, onClose };
 }
 
+function queryFieldByLabel(label: string | RegExp): HTMLInputElement | null {
+  for (const el of document.querySelectorAll<HTMLLabelElement>('label')) {
+    const text = el.textContent?.trim() ?? '';
+    const matched = typeof label === 'string' ? text === label : label.test(text);
+    if (!matched) continue;
+    if (el.htmlFor) {
+      const target = document.getElementById(el.htmlFor) as HTMLInputElement | null;
+      if (target) return target;
+    }
+    const nested = el.querySelector<HTMLInputElement>('input, textarea, select');
+    if (nested) return nested;
+  }
+  if (typeof label === 'string') {
+    const byAria = document.querySelector<HTMLInputElement>(`[aria-label="${label}"]`);
+    if (byAria) return byAria;
+  }
+  return null;
+}
+
+function fieldByLabel(label: string | RegExp): HTMLInputElement {
+  const found = queryFieldByLabel(label);
+  if (!found) throw new Error(`No form control with label ${String(label)}`);
+  return found;
+}
+
 /** The Inherit/Override control for one row. */
 function toggle(label: string, choice: 'Inherit' | 'Override') {
-  const group = screen.getByRole('radiogroup', { name: `${label} source` });
+  const group = document.querySelector<HTMLElement>(
+    `[role="radiogroup"][aria-label="${label} source"]`
+  )!;
   fireEvent.click(
     Array.from(group.querySelectorAll('button')).find(b => b.textContent === choice) as HTMLElement
   );
 }
 
 const save = async (onSave: ReturnType<typeof vi.fn>) => {
-  fireEvent.click(screen.getByText('Save'));
-  await waitFor(() => expect(onSave).toHaveBeenCalled());
+  await act(async () => {
+    fireEvent.click(screen.getByText('Save'));
+  });
+  expect(onSave).toHaveBeenCalled();
   return onSave.mock.calls[0][0];
 };
 
@@ -96,35 +125,24 @@ beforeEach(() => {
 });
 
 describe('inherit rows', () => {
-  it("shows the project's value and no control while inheriting", () => {
+  it("shows the project's value while inheriting, then seeds the control and hides the project value when overriding", () => {
     renderPanel();
     expect(screen.getByText('Project: 0.7')).toBeTruthy();
-    expect(screen.queryByLabelText('Temperature')).toBeNull();
-  });
+    expect(queryFieldByLabel('Temperature')).toBeNull();
 
-  it('seeds the control with the inherited value when overriding', () => {
-    renderPanel();
     toggle('Temperature', 'Override');
-    expect((screen.getByLabelText('Temperature') as HTMLInputElement).value).toBe('0.7');
-  });
-
-  it('hides the project value once overridden — it no longer applies', () => {
-    renderPanel();
-    toggle('Temperature', 'Override');
+    expect(fieldByLabel('Temperature').value).toBe('0.7');
     expect(screen.queryByText('Project: 0.7')).toBeNull();
   });
 });
 
 describe('save payload', () => {
-  it('Save is disabled until something changes', () => {
-    renderPanel();
-    expect((screen.getByText('Save') as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it('emits only the overridden key', async () => {
+  it('disables Save until changed, then emits only the overridden key', async () => {
     const { onSave } = renderPanel();
+    expect((screen.getByText('Save') as HTMLButtonElement).disabled).toBe(true);
+
     toggle('Temperature', 'Override');
-    fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.2' } });
+    fireEvent.change(fieldByLabel('Temperature'), { target: { value: '0.2' } });
     expect(await save(onSave)).toEqual({ temperature: 0.2 });
   });
 
@@ -136,7 +154,7 @@ describe('save payload', () => {
 
   it('drops a cleared numeric rather than emitting NaN', async () => {
     const { onSave } = renderPanel({ temperature: 0.2 });
-    fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '' } });
+    fireEvent.change(fieldByLabel('Temperature'), { target: { value: '' } });
     expect(await save(onSave)).toBeUndefined();
   });
 
@@ -148,59 +166,45 @@ describe('save payload', () => {
 });
 
 describe('system prompt section', () => {
-  it('disables the prompt sources under the project mode', () => {
+  it('disables prompt sources under project mode, enables them under replace, and auto-fills namespace from persona', () => {
     renderPanel();
-    expect((screen.getByLabelText('Persona') as HTMLInputElement).disabled).toBe(true);
-  });
+    expect(fieldByLabel('Persona').disabled).toBe(true);
 
-  it('enables them under replace', () => {
-    renderPanel();
-    fireEvent.click(screen.getByLabelText(/Replace it/));
-    expect((screen.getByLabelText('Persona') as HTMLInputElement).disabled).toBe(false);
-  });
+    fireEvent.click(fieldByLabel(/Replace it/));
+    expect(fieldByLabel('Persona').disabled).toBe(false);
 
-  it('auto-fills the namespace from the persona', () => {
-    renderPanel();
-    fireEvent.click(screen.getByLabelText(/Replace it/));
-    fireEvent.change(screen.getByLabelText('Persona'), { target: { value: 'researcher' } });
-    expect((screen.getByLabelText('VFS namespace') as HTMLInputElement).value).toBe(
-      '/minions/researcher'
-    );
+    fireEvent.change(fieldByLabel('Persona'), { target: { value: 'researcher' } });
+    expect(fieldByLabel('VFS namespace').value).toBe('/minions/researcher');
   });
 
   it('stops auto-filling once the namespace is touched', () => {
     renderPanel();
-    fireEvent.click(screen.getByLabelText(/Replace it/));
+    fireEvent.click(fieldByLabel(/Replace it/));
     toggle('VFS namespace', 'Override');
-    fireEvent.change(screen.getByLabelText('VFS namespace'), { target: { value: '/mine' } });
-    fireEvent.change(screen.getByLabelText('Persona'), { target: { value: 'researcher' } });
-    expect((screen.getByLabelText('VFS namespace') as HTMLInputElement).value).toBe('/mine');
+    fireEvent.change(fieldByLabel('VFS namespace'), { target: { value: '/mine' } });
+    fireEvent.change(fieldByLabel('Persona'), { target: { value: 'researcher' } });
+    expect(fieldByLabel('VFS namespace').value).toBe('/mine');
   });
 
   it('never auto-fills over a namespace the chat already had', () => {
     renderPanel({ systemPromptMode: 'replace', namespace: '/existing' });
-    fireEvent.change(screen.getByLabelText('Persona'), { target: { value: 'researcher' } });
-    expect((screen.getByLabelText('VFS namespace') as HTMLInputElement).value).toBe('/existing');
+    fireEvent.change(fieldByLabel('Persona'), { target: { value: 'researcher' } });
+    expect(fieldByLabel('VFS namespace').value).toBe('/existing');
   });
 
   it('offers default / off / custom for the pre-persona file', async () => {
     const { onSave } = renderPanel({ systemPromptMode: 'replace', systemPrompt: 'X' });
-    fireEvent.click(screen.getByLabelText('Off'));
+    fireEvent.click(fieldByLabel('Off'));
     expect(await save(onSave)).toMatchObject({ prePersonaSystemPromptFile: '' });
   });
 });
 
 describe('tools', () => {
-  it('lists only tools the project enables — the project is the ceiling', () => {
-    renderPanel();
-    toggle('Tools', 'Override');
-    expect(screen.getByLabelText('memory', { exact: false })).toBeTruthy();
-    expect(screen.queryByText('javascript')).toBeNull();
-  });
-
-  it('seeds the override with the full project set', async () => {
+  it('lists only tools the project enables and seeds the override with the full project set', async () => {
     const { onSave } = renderPanel();
     toggle('Tools', 'Override');
+    expect(fieldByLabel(/memory/)).toBeTruthy();
+    expect(screen.queryByText('javascript')).toBeNull();
     expect(await save(onSave)).toEqual({ enabledTools: ['memory', 'filesystem'] });
   });
 
@@ -211,7 +215,7 @@ describe('tools', () => {
 });
 
 describe('provider notes', () => {
-  it('marks the knobs Claude Agent ignores', () => {
+  it('marks the knobs Claude Agent ignores, including Verbosity', () => {
     render(
       <ChatSettingsPanel
         chat={chat()}
@@ -226,12 +230,39 @@ describe('provider notes', () => {
         onClose={vi.fn()}
       />
     );
-    expect(screen.getAllByText('Ignored by Claude Agent.').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Ignored by Claude Agent.')).toHaveLength(6);
+    const verbosityRow = document.querySelector(
+      '[role="radiogroup"][aria-label="Verbosity source"]'
+    )?.parentElement?.parentElement;
+    expect(verbosityRow).toHaveTextContent('Ignored by Claude Agent.');
+  });
+
+  it('marks the knobs agy ignores, including Verbosity', () => {
+    render(
+      <ChatSettingsPanel
+        chat={chat()}
+        project={project}
+        apiDefinitions={
+          [{ id: 'api_agy', name: 'agy', apiType: 'agy' }] as unknown as APIDefinition[]
+        }
+        currentApiDefId="api_agy"
+        currentModelId="m1"
+        onOpenModelSelector={vi.fn()}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.getAllByText('Ignored by agy.')).toHaveLength(6);
+    const verbosityRow = document.querySelector(
+      '[role="radiogroup"][aria-label="Verbosity source"]'
+    )?.parentElement?.parentElement;
+    expect(verbosityRow).toHaveTextContent('Ignored by agy.');
   });
 
   it('omits them for other providers', () => {
     renderPanel();
     expect(screen.queryByText('Ignored by Claude Agent.')).toBeNull();
+    expect(screen.queryByText('Ignored by agy.')).toBeNull();
   });
 });
 
@@ -243,21 +274,22 @@ describe('closing', () => {
     expect(confirmMock).not.toHaveBeenCalled();
   });
 
-  it('confirms before discarding unsaved changes', async () => {
+  it('confirms before discarding unsaved changes and stays open when declined', async () => {
+    confirmMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     const { onClose } = renderPanel();
     toggle('Temperature', 'Override');
-    fireEvent.click(screen.getByText('Close'));
-    await waitFor(() => expect(confirmMock).toHaveBeenCalled());
-    expect(onClose).toHaveBeenCalled();
-  });
 
-  it('stays open when the discard is declined', async () => {
-    confirmMock.mockResolvedValue(false);
-    const { onClose } = renderPanel();
-    toggle('Temperature', 'Override');
-    fireEvent.click(screen.getByText('Close'));
-    await waitFor(() => expect(confirmMock).toHaveBeenCalled());
+    await act(async () => {
+      fireEvent.click(screen.getByText('Close'));
+    });
+    expect(confirmMock).toHaveBeenCalledTimes(1);
     expect(onClose).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Close'));
+    });
+    expect(confirmMock).toHaveBeenCalledTimes(2);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -266,24 +298,24 @@ describe('dirty state', () => {
 
   it('does not count a temperature typed differently but equal', () => {
     renderPanel({ temperature: 1 });
-    fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '1.0' } });
+    fireEvent.change(fieldByLabel('Temperature'), { target: { value: '1.0' } });
     expect(saveButton().disabled).toBe(true);
   });
 
   it("does not count a persona left behind by switching back to the project's prompt", () => {
     renderPanel();
-    fireEvent.click(screen.getByLabelText(/Replace it/));
-    fireEvent.change(screen.getByLabelText('Persona'), { target: { value: 'researcher' } });
+    fireEvent.click(fieldByLabel(/Replace it/));
+    fireEvent.change(fieldByLabel('Persona'), { target: { value: 'researcher' } });
     expect(saveButton().disabled).toBe(false);
 
-    fireEvent.click(screen.getByLabelText(/Use the project's prompt/));
+    fireEvent.click(fieldByLabel(/Use the project's prompt/));
     toggle('VFS namespace', 'Inherit');
     expect(saveButton().disabled).toBe(true);
   });
 
   it('does not count a custom pre-persona file with no path yet', () => {
     renderPanel({ systemPromptMode: 'replace', systemPrompt: 'X' });
-    fireEvent.click(screen.getByLabelText('Custom'));
+    fireEvent.click(fieldByLabel('Custom'));
     expect(saveButton().disabled).toBe(true);
   });
 
@@ -296,12 +328,12 @@ describe('dirty state', () => {
   it('is clean after a successful save, and closes without asking', async () => {
     const { onSave, onClose } = renderPanel();
     toggle('Temperature', 'Override');
-    fireEvent.change(screen.getByLabelText('Temperature'), { target: { value: '0.20' } });
+    fireEvent.change(fieldByLabel('Temperature'), { target: { value: '0.20' } });
     await save(onSave);
-    await waitFor(() => expect(screen.getByText('Saved')).toBeTruthy());
+    expect(screen.getByText('Saved')).toBeTruthy();
 
     expect(saveButton().disabled).toBe(true);
-    expect((screen.getByLabelText('Temperature') as HTMLInputElement).value).toBe('0.2');
+    expect(fieldByLabel('Temperature').value).toBe('0.2');
     fireEvent.click(screen.getByText('Close'));
     expect(confirmMock).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalled();
@@ -312,7 +344,7 @@ describe('dirty state', () => {
     onSave.mockRejectedValueOnce(new Error('offline'));
     toggle('Temperature', 'Override');
     await save(onSave);
-    await waitFor(() => expect(screen.getByText('Save failed')).toBeTruthy());
+    expect(screen.getByText('Save failed')).toBeTruthy();
 
     expect(saveButton().disabled).toBe(false);
   });
@@ -333,7 +365,9 @@ describe('dirty state', () => {
     expect(onClose).not.toHaveBeenCalled();
     expect(confirmMock).not.toHaveBeenCalled();
 
-    finishSave();
-    await waitFor(() => expect(screen.getByText('Saved')).toBeTruthy());
+    await act(async () => {
+      finishSave();
+    });
+    expect(screen.getByText('Saved')).toBeTruthy();
   });
 });

@@ -1,7 +1,14 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { Part, GenerateContentResponse } from '@google/genai';
-import type { APIDefinition } from '../../../protocol/types';
-import { GoogleClient, resolveThinkingLevel, resolveThinkingOff } from '../googleClient';
+import type { APIDefinition, ClientSideTool } from '../../../protocol/types';
+import { ClientSideToolRegistry } from '../../tools/clientSideTools';
+import {
+  buildGoogleClientOptions,
+  GOOGLE_API_VERSION,
+  GoogleClient,
+  resolveThinkingLevel,
+  resolveThinkingOff,
+} from '../googleClient';
 import { ThinkingLevel } from '@google/genai';
 
 // Mock the SDK so discoverModels' pager can be driven deterministically. Only
@@ -210,6 +217,150 @@ describe('googleStreamMapper', () => {
       });
     });
 
+    it('gives each grounding query its own id and attaches the sources to the last one', () => {
+      const chunk = {
+        candidates: [
+          {
+            groundingMetadata: {
+              webSearchQueries: ['vancouver weather tomorrow', 'vancouver weather nov 29'],
+              groundingChunks: [
+                { web: { title: 'weather.gc.ca', uri: 'https://a.example' } },
+                { web: { title: 'ctvnews.ca', uri: 'https://b.example' } },
+              ],
+            },
+          },
+        ],
+      } as unknown as GenerateContentResponse;
+
+      const { chunks } = mapGoogleChunkToStreamChunks(chunk, createMapperState());
+
+      expect(chunks).toEqual([
+        { type: 'web_search.start', id: 'gs_0' },
+        { type: 'web_search', id: 'gs_0', query: 'vancouver weather tomorrow' },
+        { type: 'web_search.start', id: 'gs_1' },
+        { type: 'web_search', id: 'gs_1', query: 'vancouver weather nov 29' },
+        {
+          type: 'web_search.result',
+          tool_use_id: 'gs_1',
+          title: 'weather.gc.ca',
+          url: 'https://a.example',
+        },
+        {
+          type: 'web_search.result',
+          tool_use_id: 'gs_1',
+          title: 'ctvnews.ca',
+          url: 'https://b.example',
+        },
+      ]);
+    });
+
+    it('emits only the new part of grounding metadata that repeats across chunks', () => {
+      const withGrounding = (queries: string[], uris: string[]) =>
+        ({
+          candidates: [
+            {
+              groundingMetadata: {
+                webSearchQueries: queries,
+                groundingChunks: uris.map(uri => ({ web: { title: uri, uri } })),
+              },
+            },
+          ],
+        }) as unknown as GenerateContentResponse;
+
+      const first = mapGoogleChunkToStreamChunks(
+        withGrounding(['q1'], ['u1']),
+        createMapperState()
+      );
+      const second = mapGoogleChunkToStreamChunks(
+        withGrounding(['q1', 'q2'], ['u1', 'u2']),
+        first.state
+      );
+
+      expect(second.chunks).toEqual([
+        { type: 'web_search.start', id: 'gs_1' },
+        { type: 'web_search', id: 'gs_1', query: 'q2' },
+        { type: 'web_search.result', tool_use_id: 'gs_1', title: 'u2', url: 'u2' },
+      ]);
+    });
+
+    it('renders server-side search toolCall parts as they arrive', () => {
+      const thinking = {
+        candidates: [{ content: { parts: [{ text: 'planning', thought: true }] } }],
+      } as unknown as GenerateContentResponse;
+      const search = {
+        candidates: [
+          {
+            content: {
+              parts: [
+                {
+                  thoughtSignature: 'sig',
+                  toolCall: {
+                    toolType: 'GOOGLE_SEARCH_WEB',
+                    args: { queries: ['q1', 'q2'] },
+                    id: 'call_1',
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      } as unknown as GenerateContentResponse;
+      const finish = {
+        candidates: [
+          {
+            finishReason: 'STOP',
+            content: { parts: [{ text: 'answer' }] },
+            groundingMetadata: {
+              webSearchQueries: ['q2', 'q1'],
+              groundingChunks: [{ web: { title: 'site', uri: 'https://site.example' } }],
+            },
+          },
+        ],
+      } as unknown as GenerateContentResponse;
+
+      const afterThinking = mapGoogleChunkToStreamChunks(thinking, createMapperState());
+      const afterSearch = mapGoogleChunkToStreamChunks(search, afterThinking.state);
+      const afterFinish = mapGoogleChunkToStreamChunks(finish, afterSearch.state);
+
+      expect(afterSearch.chunks).toEqual([
+        { type: 'thinking.end' },
+        { type: 'web_search.start', id: 'gs_0' },
+        { type: 'web_search', id: 'gs_0', query: 'q1' },
+        { type: 'web_search.start', id: 'gs_1' },
+        { type: 'web_search', id: 'gs_1', query: 'q2' },
+      ]);
+      // The grounding queries repeat the toolCall ones, so only the sources are new.
+      expect(afterFinish.chunks).toEqual([
+        { type: 'content.start' },
+        { type: 'content', content: 'answer' },
+        {
+          type: 'web_search.result',
+          tool_use_id: 'gs_1',
+          title: 'site',
+          url: 'https://site.example',
+        },
+        { type: 'content.end' },
+      ]);
+    });
+
+    it('switches block type between two parts of one chunk', () => {
+      const chunk = {
+        candidates: [
+          { content: { parts: [{ text: 'thought', thought: true }, { text: 'answer' }] } },
+        ],
+      } as unknown as GenerateContentResponse;
+
+      const { chunks } = mapGoogleChunkToStreamChunks(chunk, createMapperState());
+
+      expect(chunks.map(c => c.type)).toEqual([
+        'thinking.start',
+        'thinking',
+        'thinking.end',
+        'content.start',
+        'content',
+      ]);
+    });
+
     it('closes blocks on STOP finish reason', () => {
       const textState = { ...createMapperState(), currentPartType: 'text' as const };
 
@@ -384,6 +535,14 @@ describe('GoogleClient', () => {
 
     it('clamps above-range efforts down to the highest supported', () => {
       expect(resolveThinkingLevel('max', flash37)).toBe(ThinkingLevel.HIGH);
+    });
+
+    it('sends XHIGH only to a model that advertises it (Gemini 4 Neon / Hydrogen)', () => {
+      const neon = ['low', 'medium', 'high', 'xhigh'] as const;
+      expect(resolveThinkingLevel('xhigh', neon)).toBe('XHIGH');
+      expect(resolveThinkingLevel('max', neon)).toBe('XHIGH');
+      expect(resolveThinkingLevel('xhigh', flash37)).toBe(ThinkingLevel.HIGH);
+      expect(resolveThinkingLevel('xhigh', undefined)).toBe(ThinkingLevel.HIGH);
     });
 
     it('rounds an in-between effort up (Gemini 3 Pro has low / high)', () => {
@@ -623,5 +782,347 @@ describe('GoogleClient thinking config', () => {
       thinkingBudget: 4096,
       includeThoughts: true,
     });
+  });
+});
+
+describe('GoogleClient buildRequest', () => {
+  const client = new GoogleClient(stubApiDeps);
+  const apiDef: APIDefinition = {
+    id: 'def_google',
+    apiType: 'google',
+    name: 'Google',
+    baseUrl: '',
+    apiKey: 'test-key',
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+
+  it('returns the generateContentStream argument, minus the abort signal', async () => {
+    mockGenerateContentStream.mockReset();
+    mockGenerateContentStream.mockRejectedValue(new Error('not sent'));
+    const messages: Parameters<typeof client.sendMessageStream>[0] = [
+      { id: 'u1', role: 'user', content: { type: 'text', content: 'Hi' }, timestamp: new Date(0) },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Hello',
+          modelFamily: 'google',
+          fullContent: [{ text: 'Hel' }, { text: 'lo', thoughtSignature: 'sig' }],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: { type: 'text', content: 'Again' },
+        timestamp: new Date(0),
+      },
+    ];
+    const options = {
+      maxTokens: 1024,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      systemPrompt: 'Be brief.',
+      signal: new AbortController().signal,
+    };
+
+    const generator = client.sendMessageStream(messages, 'gemini-4-carbon', apiDef, options);
+    let next = await generator.next();
+    while (!next.done) next = await generator.next();
+    const built = await client.buildRequest(messages, 'gemini-4-carbon', apiDef, options);
+
+    const { config, ...sent } = mockGenerateContentStream.mock.calls[0][0];
+    const { abortSignal, ...sentConfig } = config;
+    expect(abortSignal).toBe(options.signal);
+    expect(built.call).toBe('ai.models.generateContentStream');
+    expect(built.params).toEqual({ ...sent, config: sentConfig });
+    expect(built.params.contents[1]).toEqual({
+      role: 'model',
+      parts: [{ text: 'Hel' }, { text: 'lo', thoughtSignature: 'sig' }],
+    });
+    expect(built.params.config).not.toHaveProperty('abortSignal');
+  });
+});
+
+describe('GoogleClient tool config', () => {
+  const pingTool = {
+    name: 'ping',
+    description: 'Ping',
+    inputSchema: { type: 'object' as const, properties: {} },
+    execute: async function* () {
+      return { content: 'pong' };
+    },
+  };
+  const apiDef = { id: 'g1', name: 'Test Google', apiType: 'google', apiKey: 'k' } as APIDefinition;
+
+  const sentConfig = async (webSearchEnabled: boolean, enabledTools: string[]) => {
+    const toolRegistry = new ClientSideToolRegistry();
+    toolRegistry.registerAll([pingTool as unknown as ClientSideTool]);
+    const client = new GoogleClient({ ...stubApiDeps, toolRegistry });
+    mockGenerateContentStream.mockReset();
+    mockGenerateContentStream.mockResolvedValueOnce(
+      (async function* () {
+        yield { candidates: [{ content: { parts: [{ text: 'ok' }] }, finishReason: 'STOP' }] };
+      })()
+    );
+    const messages: Parameters<typeof client.sendMessageStream>[0] = [
+      { id: 'msg1', role: 'user', content: { type: 'text', content: 'Hi' }, timestamp: new Date() },
+    ];
+    const generator = client.sendMessageStream(messages, 'gemini-4-neon', apiDef, {
+      maxTokens: 2048,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      webSearchEnabled,
+      enabledTools,
+      signal: new AbortController().signal,
+    });
+    let next = await generator.next();
+    while (!next.done) next = await generator.next();
+    return mockGenerateContentStream.mock.calls[0][0].config;
+  };
+
+  it('asks for server-side tool invocations when search rides with function tools', async () => {
+    const config = await sentConfig(true, ['ping']);
+    expect(config.tools).toEqual([
+      { functionDeclarations: [expect.objectContaining({ name: 'ping' })] },
+      { googleSearch: {} },
+    ]);
+    expect(config.toolConfig).toEqual({ includeServerSideToolInvocations: true });
+  });
+
+  it('leaves toolConfig out for search alone', async () => {
+    const config = await sentConfig(true, []);
+    expect(config.tools).toEqual([{ googleSearch: {} }]);
+    expect(config.toolConfig).toBeUndefined();
+  });
+
+  it('leaves toolConfig out for function tools alone', async () => {
+    expect((await sentConfig(false, ['ping'])).toolConfig).toBeUndefined();
+  });
+});
+
+describe('GoogleClient multi-type attachments and context tidy', () => {
+  const client = new GoogleClient(stubApiDeps);
+  const apiDef: APIDefinition = {
+    id: 'def_google',
+    apiType: 'google',
+    name: 'Google',
+    baseUrl: '',
+    apiKey: 'test-key',
+    advancedSettings: { pruneThinking: true, pruneEmptyText: true },
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+
+  const baseOptions = {
+    maxTokens: 1024,
+    enableReasoning: false,
+    reasoningBudgetTokens: 0,
+    signal: new AbortController().signal,
+  };
+
+  it('maps all five AttachmentKinds to inlineData without displayName and normalizes unsupported text MIMEs', async () => {
+    const messages: Parameters<typeof client.buildRequest>[0] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: 'Inspect everything' },
+        attachments: [
+          { id: 'img1', type: 'image', mimeType: 'image/png', data: 'IMG_B64' },
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'paper.pdf',
+          },
+          {
+            id: 'txt_md',
+            type: 'text',
+            mimeType: 'text/markdown',
+            data: 'TUQ=',
+            filename: 'notes.md',
+          },
+          {
+            id: 'txt_ts',
+            type: 'text',
+            mimeType: 'text/typescript',
+            data: 'VFM=',
+            filename: 'app.ts',
+          },
+          {
+            id: 'txt_svg',
+            type: 'text',
+            mimeType: 'image/svg+xml',
+            data: 'U1ZH',
+            filename: 'icon.svg',
+          },
+          {
+            id: 'aud1',
+            type: 'audio',
+            mimeType: 'audio/mpeg',
+            data: 'MP3_B64',
+            filename: 'clip.mp3',
+          },
+          {
+            id: 'vid1',
+            type: 'video',
+            mimeType: 'video/mp4',
+            data: 'MP4_B64',
+            filename: 'movie.mp4',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'gemini-2.5-flash', apiDef, baseOptions);
+    const parts = built.params.contents[0].parts ?? [];
+
+    expect(parts).toEqual([
+      { inlineData: { mimeType: 'image/png', data: 'IMG_B64' } },
+      { inlineData: { mimeType: 'application/pdf', data: 'PDF_B64' } },
+      { inlineData: { mimeType: 'text/markdown', data: 'TUQ=' } },
+      { inlineData: { mimeType: 'text/plain', data: 'VFM=' } },
+      { inlineData: { mimeType: 'text/plain', data: 'U1ZH' } },
+      { inlineData: { mimeType: 'audio/mpeg', data: 'MP3_B64' } },
+      { inlineData: { mimeType: 'video/mp4', data: 'MP4_B64' } },
+      { text: 'Inspect everything' },
+    ]);
+
+    for (const part of parts) {
+      if (part.inlineData) {
+        expect(part.inlineData).not.toHaveProperty('displayName');
+      }
+    }
+  });
+
+  it('preserves attachment-only user messages across checkpoint tidying and thinking pruning', async () => {
+    const messages: Parameters<typeof client.buildRequest>[0] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [{ id: 'aud1', type: 'audio', mimeType: 'audio/ogg', data: 'OGG_B64' }],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Heard it.',
+          modelFamily: 'google',
+          fullContent: [{ text: 'Heard it.' }],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [{ id: 'vid2', type: 'video', mimeType: 'video/webm', data: 'WEBM_B64' }],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Saw it.',
+          modelFamily: 'google',
+          fullContent: [{ text: 'Saw it.' }],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u3',
+        role: 'user',
+        content: { type: 'text', content: 'Compare both' },
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'gemini-2.5-flash', apiDef, {
+      ...baseOptions,
+      checkpointMessageId: 'a1',
+      tidyToolNames: new Set(['filesystem']),
+      pruneThinkingKeepTurns: 1,
+    });
+
+    expect(built.params.contents).toHaveLength(5);
+    expect(built.params.contents[0]).toEqual({
+      role: 'user',
+      parts: [{ inlineData: { mimeType: 'audio/ogg', data: 'OGG_B64' } }],
+    });
+    expect(built.params.contents[2]).toEqual({
+      role: 'user',
+      parts: [{ inlineData: { mimeType: 'video/webm', data: 'WEBM_B64' } }],
+    });
+  });
+});
+
+describe('buildGoogleClientOptions', () => {
+  const def = (overrides: Partial<APIDefinition> = {}): APIDefinition => ({
+    id: 'g',
+    apiType: 'google',
+    name: 'Google',
+    baseUrl: '',
+    apiKey: 'gm-test-key',
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+    ...overrides,
+  });
+
+  // SDK 3.x defaults to `v1`, which drops preview models; drive the real SDK
+  // against a stub fetch so a future default or option-merging change fails loudly.
+  async function captureRealModelsList(apiDef: APIDefinition) {
+    const { GoogleGenAI: RealGoogleGenAI } =
+      await vi.importActual<typeof import('@google/genai')>('@google/genai');
+    const captured: { url: string; headers: Headers }[] = [];
+    vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+      captured.push({ url: String(input), headers: new Headers(init?.headers) });
+      return new Response(JSON.stringify({ models: [] }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+    try {
+      const ai = new RealGoogleGenAI(buildGoogleClientOptions(apiDef));
+      await ai.models.list();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    return captured;
+  }
+
+  it('pins v1beta on the default Gemini Developer API endpoint', async () => {
+    const captured = await captureRealModelsList(def());
+    expect(captured).toHaveLength(1);
+    expect(captured[0].url).toBe(
+      `https://generativelanguage.googleapis.com/${GOOGLE_API_VERSION}/models`
+    );
+    expect(captured[0].headers.get('x-goog-api-key')).toBe('gm-test-key');
+  });
+
+  it('keeps v1beta and proxy headers when routed through a CORS proxy', async () => {
+    const captured = await captureRealModelsList(
+      def({ proxyUrl: 'https://proxy.example', proxyAuthToken: 'proxy-secret' })
+    );
+    expect(captured).toHaveLength(1);
+    expect(captured[0].url).toBe(`https://proxy.example/${GOOGLE_API_VERSION}/models`);
+    expect(captured[0].headers.get('x-proxy-target')).toBe(
+      'https://generativelanguage.googleapis.com'
+    );
+    expect(captured[0].headers.get('x-proxy-auth')).toBe('proxy-secret');
+    expect(captured[0].headers.get('x-goog-api-key')).toBe('gm-test-key');
+  });
+
+  it('keeps v1beta when a custom baseUrl is configured', async () => {
+    const captured = await captureRealModelsList(def({ baseUrl: 'https://custom-gemini.example' }));
+    expect(captured).toHaveLength(1);
+    expect(captured[0].url).toBe(`https://custom-gemini.example/${GOOGLE_API_VERSION}/models`);
   });
 });

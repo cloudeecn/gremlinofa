@@ -53,8 +53,9 @@ export function extractToolUseBlocks(apiType: APIType, fullContent: unknown): To
       // did via the missing-client fallthrough.
       return [];
     case 'claude-agent':
-      // MVP has no tools wired through the SDK — claude-agent never produces
-      // tool_use blocks, so there's nothing to extract.
+    case 'agy':
+      // The provider's CLI runs tool calls itself (through the MCP bridge), so
+      // the loop has none to dispatch.
       return [];
   }
 }

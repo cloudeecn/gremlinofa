@@ -1,9 +1,15 @@
 import type {
   APIDefinition,
+  AgyUsageSummary,
+  CacheDiagnostics,
+  GptCacheTtl,
   Message,
   Model,
+  ReasoningSummary,
   RenderingBlockGroup,
   TokenTotals,
+  ToolContext,
+  ToolOptions,
   ToolUseBlock,
 } from '../../protocol/types';
 
@@ -32,15 +38,25 @@ export interface APIClient {
       // edit). Driven by the project's "Prune thinking blocks before API call"
       // checkbox and overridable per minion call.
       pruneThinkingKeepTurns?: number;
-      // OpenAI/Responses-specific reasoning
+      // OpenAI/Responses-specific reasoning (and Anthropic thinking.display)
       reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
+      reasoningSummary?: ReasoningSummary;
       // OpenAI response-length control (Responses + Chat Completions only)
       verbosity?: 'low' | 'medium' | 'high';
+      // Explicit 4-slot prompt-cache breakpoints on GPT (Responses + Chat Completions)
+      useGptPromptCacheBreakpoints?: boolean;
+      // GPT prompt-cache TTL ('30m' or '12h'; '12h' is Responses API only)
+      gptCacheTtl?: GptCacheTtl;
       // Common options
       systemPrompt?: string;
       preFillResponse?: string;
       webSearchEnabled?: boolean;
+      // The run's tools, read only by providers whose CLI owns the tool loop
+      // (claude-agent, agy): their MCP bridge serves `enabledTools` and
+      // dispatches calls with the loop's prebuilt `toolContext`.
+      enabledTools?: string[];
+      toolOptions?: Record<string, ToolOptions>;
+      toolContext?: ToolContext;
       // Hard-abort signal (frontend/backend split — see plan)
       signal: AbortSignal;
       // Context tidy (checkpoint tool)
@@ -51,8 +67,26 @@ export interface APIClient {
       claudeAgentResumeAt?: string;
       /** Branch into a new session instead of continuing `claudeAgentSessionId`. */
       claudeAgentForkSession?: boolean;
+      // agy — the chat's session id (server-mode only). Unset on the first turn.
+      agySessionId?: string;
+      // agy — source session id to fork via ACP `session/fork` on the first turn
+      // of a promoted minion or tip-cloned chat (server-mode only).
+      agyForkFromSessionId?: string;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown>;
+
+  /**
+   * Build the SDK request `sendMessageStream` would send, without sending it.
+   * `sendMessageStream` goes through the same builder, so the result is what
+   * hits the wire. Omitted by the CLI-backed providers (claude-agent, agy):
+   * they resume a provider-side session instead of replaying the context.
+   */
+  buildRequest?(
+    messages: Message<unknown>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: SendMessageOptions
+  ): Promise<BuiltRequest>;
 
   /**
    * Extract tool_use blocks from provider-specific fullContent.
@@ -80,6 +114,25 @@ export interface APIClient {
     sessionId: string | undefined,
     messageUuid: string
   ): Promise<ProviderMessageInspection | undefined>;
+
+  /**
+   * Fetch account-level quota/usage summary from the provider (agy:
+   * `agy usage --json`). Server-mode only; omitted by providers without an
+   * account usage query surface.
+   */
+  getAccountUsage?(apiDefinition: APIDefinition): Promise<AgyUsageSummary>;
+}
+
+export type SendMessageOptions = Parameters<APIClient['sendMessageStream']>[3];
+
+/** A provider request as handed to its SDK. */
+export interface BuiltRequest {
+  /** The SDK entry point the params go to, e.g. `ai.models.generateContentStream`. */
+  call: string;
+  /** First argument of that call. Abort signals are left out. */
+  params: unknown;
+  /** Per-request headers sent beside the params (not the client-wide ones). */
+  headers?: Record<string, string>;
 }
 
 /** Result of `inspectProviderMessage` — one raw provider session entry. */
@@ -106,7 +159,10 @@ export type StreamChunk =
   | { type: 'web_fetch.start'; id: string } // Emitted immediately when tool use starts
   | { type: 'web_fetch'; id: string; url: string } // Emitted when URL is known
   | { type: 'web_fetch.result'; tool_use_id: string; url: string; title?: string }
-  | { type: 'fallback'; fromModel?: string; toModel?: string } // claude-agent: request handed to a different model
+  | { type: 'fallback'; fromModel?: string; toModel?: string } // claude-agent / anthropic: request handed to a different model
+  // agy: the session this turn runs in, emitted before any model output so the
+  // loop can persist it even when the turn is aborted. Not rendered.
+  | { type: 'agy_session'; sessionId: string }
   | {
       // claude-agent: loop-side SDK notification (compaction error, quota/credit
       // warning, stop-hook error, …). Rendered inline, never folded into the
@@ -118,8 +174,10 @@ export type StreamChunk =
       color?: string;
     }
   | {
-      // claude-agent block we have no dedicated renderer for (unrecognized
-      // server_tool_use name, non-bridged tool_use, or a brand-new block type).
+      // Block from a provider that owns its tool loop, with no dedicated
+      // renderer: on claude-agent an unrecognized server_tool_use name, a
+      // non-bridged tool_use or a brand-new block type; on agy a call to one
+      // of agy's own tools.
       // `json` is the trimmed pretty-printed raw block.
       type: 'unknown_block';
       blockType: string;
@@ -131,8 +189,9 @@ export type StreamChunk =
   | { type: 'tool_use'; id: string; name: string; input: Record<string, unknown> } // Client-side tool invocation
   | {
       // Result of a client-side tool the provider ran inside its own turn.
-      // Only the claude-agent MCP bridge emits these (other providers route
-      // tool results through the agentic loop's tool_block_update events).
+      // Only the host-CLI tool bridge (claude-agent, agy) emits these; other
+      // providers route tool results through the agentic loop's
+      // tool_block_update events.
       type: 'tool_result';
       tool_use_id: string;
       name: string;
@@ -142,14 +201,14 @@ export type StreamChunk =
       tokenTotals?: TokenTotals; // sub-agent costs incurred by this tool call
     }
   | {
-      // Follow-up patch for an already-emitted `tool_result` (claude-agent only):
-      // the SDK delivered a different payload to the model than our bridge sent —
-      // truncated for size, or replaced with an error. We still render the full
+      // Follow-up patch for an already-emitted `tool_result` (claude-agent, agy):
+      // the CLI delivered a different payload to the model than our bridge sent:
+      // truncated for size, or replaced with an error or a notice. We still render the full
       // result; this just flags the divergence on that block. `tool_use_id` is
       // the bridge's synthetic id, matching the original `tool_result` chunk.
       type: 'tool_result_annotation';
       tool_use_id: string;
-      modelDelivery: { status: 'truncated' | 'error'; detail?: string };
+      modelDelivery: { status: 'truncated' | 'error' | 'replaced' | 'partial'; detail?: string };
     }
   | {
       type: 'token_usage';
@@ -175,6 +234,10 @@ export interface StreamResult<T> {
    * wire format has no such field (Bedrock Converse).
    */
   servedModel?: string;
+  /** Provider-assigned response ID (Anthropic `msg_...`, OpenAI `resp_...`). */
+  providerResponseId?: string;
+  /** Server-side prompt-cache diagnosis returned when `enableCacheDiagnostics` is on. */
+  cacheDiagnostics?: CacheDiagnostics;
   error?: {
     message: string;
     status?: number;
@@ -186,6 +249,12 @@ export interface StreamResult<T> {
   cacheCreationTokens?: number;
   cacheReadTokens?: number;
   webSearchCount?: number;
+  /**
+   * Authoritative context window size reported by the provider at runtime, in
+   * tokens (e.g. `agy` `usage_update.size`). Overrides or fills in static
+   * model metadata on the saved assistant message when set.
+   */
+  contextWindow?: number;
   /**
    * Context-fill snapshot after the last API call of this result, in tokens.
    * Only set by providers whose one StreamResult spans multiple API calls
@@ -202,21 +271,24 @@ export interface StreamResult<T> {
   /**
    * Provider-specific payload surfaced to ChatRunner for persistence on
    * the chat/message row. claude-agent populates this with
-   * `{ claudeAgentSessionId, claudeAgentMessageUuid }`.
+   * `{ claudeAgentSessionId, claudeAgentMessageUuid }`. Providers whose CLI
+   * owns the tool loop also report `bridgedReturnValue` (a bridged `return`
+   * call) and `bridgedActiveHook` (a bridged `dummy` call) here.
    */
   providerExtra?: Record<string, unknown>;
   /**
    * Token/cost totals incurred by client-side tools the provider executed
-   * inside its own turn (claude-agent MCP bridge: minion sub-agent costs).
+   * inside its own turn (the tool bridge of claude-agent and agy: minion
+   * sub-agent costs).
    * The agentic loop folds this into chat totals after the per-iteration
    * usage so subscription cost-zeroing doesn't wipe non-subscription tool costs.
    */
   toolTokenTotals?: TokenTotals;
   /**
    * Chat title/summary changes produced by bridged tools (the `metadata` tool)
-   * during the provider's own turn. The SDK owns the whole turn so these can't
-   * apply mid-turn; the agentic loop folds them in afterward via the
-   * `chat_metadata_updated` loop event. claude-agent only.
+   * during the provider's own turn. The provider's CLI owns the whole turn so
+   * these can't apply mid-turn; the agentic loop folds them in afterward via
+   * the `chat_metadata_updated` loop event. claude-agent and agy only.
    */
   chatMetadata?: { name?: string; summary?: string };
 }

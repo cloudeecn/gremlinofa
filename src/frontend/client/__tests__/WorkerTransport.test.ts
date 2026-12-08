@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { WorkerTransport } from '../transports/worker';
 
@@ -293,10 +294,15 @@ describe('WorkerTransport', () => {
 
     // Race against a short timer so a regression that hangs fails the
     // test instead of hanging the whole suite.
+    let timer: ReturnType<typeof setTimeout> | undefined;
     const settled = await Promise.race([
-      cekPromise.then(v => ({ ok: true, value: v })),
-      new Promise<{ ok: false }>(resolve => setTimeout(() => resolve({ ok: false }), 200)),
-    ]);
+      cekPromise.then(v => ({ ok: true as const, value: v })),
+      new Promise<{ ok: false }>(resolve => {
+        timer = setTimeout(() => resolve({ ok: false }), 200);
+      }),
+    ]).finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
     expect(settled).toEqual({ ok: true, value: 'mock_base32_cek' });
 
     // Sanity: a non-exempt method called in the same dormant state still

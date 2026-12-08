@@ -30,7 +30,13 @@ export interface QueryFilters {
   parentId?: string;
   orderBy?: 'timestamp' | 'createdAt';
   orderDirection?: 'asc' | 'desc';
+  /** Page size; switches to (timestamp DESC, id DESC) order and adds id + timestamp to rows. */
+  limit?: number;
+  /** Keyset cursor: only rows strictly after this one in page order. */
+  before?: { timestamp: string; id: string };
 }
+
+export const MAX_QUERY_LIMIT = 500;
 
 /**
  * Save request body (flat structure matching storage layer)
@@ -59,6 +65,8 @@ export interface StoredRecord {
  * Response format for get/query operations
  */
 export interface RecordResponse {
+  /** Paged queries only. */
+  id?: string;
   encryptedData: string;
   timestamp?: string;
   unencryptedData?: string;

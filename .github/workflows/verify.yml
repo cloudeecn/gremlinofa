@@ -16,13 +16,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      # touch-grass-backend (better-sqlite3 12) and vitest 4 need Node 20+
+      # better-sqlite3 13, @google/genai 3, and vitest 5 need Node 22+
       - name: Set up Node
         uses: actions/setup-node@v4
         with:
           node-version: 22
       # One lockfile for the root and its workspaces (storage-backend, cors-proxy,
-      # touch-grass-backend), so this installs all four
+      # touch-grass-backend, tools), so this installs all five
       - name: Install dependencies
         run: npm ci
       - name: Run verification storage-backend
@@ -64,6 +64,19 @@ jobs:
           kill "$server_pid" 2>/dev/null || true
           cat smoke.log
           exit $smoke_status
+      - name: Run verification tools
+        run: cd tools && npm run verify
+      - name: Run tests tools
+        run: cd tools && npm run test:silent
+      - name: Build tools
+        run: cd tools && npm run build
+      # The bundle must run from a bare directory: no node_modules, no repo around it
+      - name: Smoke test tools build
+        run: |
+          install_dir="$RUNNER_TEMP/gremlinofa-tools"
+          cp -r tools/dist/. "$install_dir"
+          cd "$install_dir"
+          node gremlin-tools.js --help
       - name: Run verification
         run: npm run verify
       - name: Run tests

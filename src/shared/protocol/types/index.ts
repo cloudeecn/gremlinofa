@@ -34,6 +34,7 @@ export type APIType =
   | 'google'
   | 'claude-agent'
   | 'chatgpt-subscription'
+  | 'agy'
   | 'ds01-dummy-system';
 
 /** Type-safe tool definition overrides for each API type */
@@ -64,6 +65,37 @@ export interface ChatgptOAuthTokens {
   email?: string;
 }
 
+/** One quota bucket reported by `agy usage --json`. */
+export interface AgyUsageBucket {
+  id: string;
+  name: string;
+  description?: string;
+  /** Quota window identifier (e.g. `'weekly'`, `'5h'`). */
+  window: string;
+  /** Remaining quota fraction in `[0, 1]`. */
+  remainingFraction: number;
+  /**
+   * ISO-8601 reset timestamp. `agy` reports Unix epoch zero
+   * (`'1970-01-01T00:00:00Z'`) when the bucket is untouched (`remainingFraction === 1`).
+   */
+  resetTime: string;
+}
+
+/** One model-family quota group reported by `agy usage --json`. */
+export interface AgyUsageGroup {
+  name: string;
+  description: string;
+  buckets: AgyUsageBucket[];
+}
+
+/** Account quota snapshot returned by `getAgyUsage`. */
+export interface AgyUsageSummary {
+  description?: string;
+  groups: AgyUsageGroup[];
+  /** Epoch ms when the summary was fetched on the server. */
+  fetchedAt?: number;
+}
+
 export interface APIDefinition {
   id: string;
   apiType: APIType;
@@ -78,8 +110,8 @@ export interface APIDefinition {
   proxyUrl?: string; // CORS proxy URL — when set, SDK traffic routes through this proxy
   proxyAuthToken?: string; // Shared secret sent as X-Proxy-Auth to the CORS proxy (its own auth, not the provider key)
   extraModelIds?: string[]; // Manually-added model IDs not returned by provider discovery
-  binaryPath?: string; // claude-agent: full path to the claude executable (empty = SDK bundled)
-  extraArgs?: string; // claude-agent: extra CLI flags, e.g. "--strict-mcp-config --settings /path"
+  binaryPath?: string; // claude-agent: full path to the claude executable (empty = SDK bundled). agy: path to the agy executable (empty = `agy` on PATH)
+  extraArgs?: string; // claude-agent: extra CLI flags, e.g. "--strict-mcp-config --settings /path". agy: extra `agy acp` flags, split on whitespace
   oauth?: ChatgptOAuthTokens; // chatgpt-subscription: Codex login tokens (see ChatgptOAuthTokens)
   advancedSettings?: {
     pruneThinking?: boolean; // Strip thinking/reasoning blocks from messages before latest user message
@@ -93,7 +125,9 @@ export interface APIDefinition {
     nudgeThinking?: boolean; // Append "<<WITH THINKING STEPS>>" to last user message
     mandateCoT?: boolean; // Reject responses without chain-of-thought reasoning tokens
     treatEmptyOutputAsError?: boolean; // Reject turns that produce empty text and no tool calls
-    treatFallbackAsError?: boolean; // claude-agent: surface a fallback content block as a turn error instead of an inline notice
+    treatFallbackAsError?: boolean; // claude-agent / anthropic: surface a fallback handoff as a turn error instead of an inline notice
+    useServerSideFallbacks?: boolean; // anthropic: opt into server-side model fallback (`fallbacks: 'default'`)
+    enableCacheDiagnostics?: boolean; // anthropic / responses_api: request server-side prompt-cache miss diagnostics
     useStreamAccumulator?: boolean; // Build result from stream events instead of stream.finalResponse() — for Responses API providers that return empty finalResponse
     // Provider accepts the flex/batch service tier param (OpenAI service_tier,
     // Gemini serviceTier). When false (default), the project's flex toggle is a
@@ -115,7 +149,24 @@ export type ModelReasoningMode =
 
 export type ReasoningEffort =
   'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined;
-export type ReasoningSummary = 'auto' | 'concise' | 'detailed' | undefined;
+export type ReasoningSummary = 'auto' | 'concise' | 'detailed' | 'omit' | undefined;
+export type GptCacheTtl = '30m' | '12h';
+
+/**
+ * Server-reported prompt-cache diagnosis for a single API turn (Anthropic
+ * `cache-diagnosis-2026-04-07` or OpenAI Responses `prompt_cache_diagnostics`).
+ */
+export interface CacheDiagnostics {
+  status: 'hit' | 'miss' | 'not_found' | 'unavailable';
+  /** Provider-reported miss reason (e.g. `system_changed`, `tools_changed`, `input_changed`). */
+  reason?: string;
+  /** Approximate input tokens that missed cache due to divergence. */
+  missedTokens?: number;
+  /** OpenAI Responses: raw token count of the reusable prefix in the compared response. */
+  comparisonReusableTokens?: number;
+  /** Provider response id this turn was compared against. */
+  comparedToId?: string;
+}
 
 /**
  * Reasoning wire shapes on the OpenAI-compatible Chat Completions transport.
@@ -373,7 +424,7 @@ export interface Project {
   pruneThinkingBeforeApiCall?: boolean;
   // OpenAI/Responses API reasoning
   reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'; // undefined = auto
-  reasoningSummary?: 'auto' | 'concise' | 'detailed'; // undefined = auto
+  reasoningSummary?: 'auto' | 'concise' | 'detailed' | 'omit'; // undefined = default
   // OpenAI response-length control. Only sent to models with `supportsVerbosity`.
   verbosity?: Verbosity;
   // Message metadata settings
@@ -394,6 +445,12 @@ export interface Project {
   // Use 1h cache TTL on Anthropic cache_control breakpoints (default 5m).
   // Only honored when apiType === 'anthropic'.
   useAnthropicOneHourCache?: boolean;
+  // Place explicit `prompt_cache_breakpoint` markers on OpenAI GPT requests
+  // (`prompt_cache_options.mode = 'explicit'`) using the same 4-slot layout as Anthropic.
+  useGptPromptCacheBreakpoints?: boolean;
+  // Minimum prompt-cache lifetime for OpenAI GPT (`prompt_cache_options.ttl`, gpt-5.6+).
+  // Undefined leaves it unset (provider default); '12h' is Responses API only.
+  gptCacheTtl?: GptCacheTtl;
   // Strip line numbers from filesystem/memory tool output
   noLineNumbers?: boolean;
   // Scope for the per-request cache-routing key (OpenAI `prompt_cache_key`,
@@ -570,6 +627,54 @@ export interface Chat {
    * rollback".
    */
   claudeAgentProtectedSessionIds?: string[];
+  /**
+   * agy (Antigravity CLI) session id. Set as soon as the first agy turn opens
+   * its session. agy owns that conversation and cannot rewind it, so a chat
+   * carrying this is append-only: no edit, rollback or retry. Tip clones and
+   * promoted minions carry `agyForkFromSessionId` instead — see `canUseAgy`.
+   */
+  agySessionId?: string;
+  /**
+   * Lazy fork source session id set on promoted agy minions and tip-cloned agy
+   * chats. Consumed on the first agy send via ACP `session/fork` and cleared
+   * once the new `agySessionId` arrives.
+   */
+  agyForkFromSessionId?: string;
+  /**
+   * Set on a chat mid-history forked out of an agy conversation (where earlier
+   * messages were dropped and ACP `session/fork` cannot rewind to the cut
+   * point). The clone has the transcript but agy never saw that truncated
+   * state, so the agy provider is off limits; any other provider continues
+   * from the stored messages.
+   */
+  agyUnavailable?: boolean;
+}
+
+/** What a chat list row shows. `listChats` sends these, not whole chats. */
+export type ChatSummary = Pick<
+  Chat,
+  | 'id'
+  | 'projectId'
+  | 'name'
+  | 'lastModifiedAt'
+  | 'messageCount'
+  | 'contextWindowUsage'
+  | 'totalCost'
+  | 'costUnreliable'
+>;
+
+/**
+ * Position in a project's chat list (newest first): pass a page's
+ * `nextCursor` back as `before` to get the following page. An opaque string
+ * on purpose. A structured cursor with a `timestamp` key would be revived
+ * into a Date by the WebSocket transport's `binaryReviver`.
+ */
+export type ChatListCursor = string;
+
+export interface ChatListPage {
+  chats: ChatSummary[];
+  /** Absent on the last page. */
+  nextCursor?: ChatListCursor;
 }
 
 export type MessageRole = 'user' | 'assistant' | 'system';
@@ -641,11 +746,15 @@ export interface CarriedInjection {
 }
 
 // Attachment types
+export type AttachmentKind = 'image' | 'document' | 'audio' | 'video' | 'text';
+
 export interface MessageAttachment {
   id: string;
-  type: 'image';
-  mimeType: 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
-  data: string; // base64 encoded image data
+  type: AttachmentKind;
+  mimeType: string;
+  data: string; // base64 encoded file data
+  filename?: string; // original filename; absent on legacy image rows
+  size?: number; // original decoded byte size; absent on legacy image rows
 }
 
 export interface MessageMetadata {
@@ -658,6 +767,10 @@ export interface MessageMetadata {
    * a dated snapshot or a gateway re-routed the call.
    */
   servedModel?: string;
+  /** Provider-assigned response id (Anthropic `msg_...`, OpenAI Responses `resp_...`). */
+  providerResponseId?: string;
+  /** Server-reported prompt-cache diagnosis when cache diagnostics are enabled. */
+  cacheDiagnostics?: CacheDiagnostics;
   inputTokens?: number;
   outputTokens?: number;
   reasoningTokens?: number;
@@ -1189,20 +1302,17 @@ export interface ClientSideTool {
     context: ToolContext
   ): string | Promise<string>;
   /**
-   * Opt this tool into the claude-agent SDK bridge. When set, a claude-agent
-   * chat exposes the tool to the host `claude` CLI as an in-process MCP tool
-   * (`mcp__gremlin__<name>`) and dispatches its calls through
-   * `executeClientSideTool`. Tools whose `ToolResult` only carries
+   * Opt this tool into the host-CLI tool bridge. Providers whose CLI owns the
+   * tool loop (claude-agent, agy) reach a bridged tool over MCP and its calls
+   * run through `executeToolSimple`. Tools whose `ToolResult` only carries
    * `content`/`isError`/`renderingGroups`/`tokenTotals` bridge cleanly. The
-   * `metadata` tool also bridges: its `chatMetadata` signal can't apply
-   * mid-turn (the SDK owns the whole turn) so the bridge collects it and the
-   * client surfaces it on `StreamResult.chatMetadata`, folded into the chat
-   * after the turn via the `chat_metadata_updated` loop event — available to
-   * the next turn and the user, just not the in-flight one. Loop-control tools
-   * (return/checkpoint/dummy) stay off — they steer the GremlinOFA loop the
-   * SDK replaces, so their signals have no meaning in a claude-agent turn.
+   * loop-control signals a CLI turn can't apply mid-flight are collected by
+   * the bridge and applied after the turn: `chatMetadata` (the `metadata`
+   * tool), `breakLoop.returnValue` (`return`, free-run only) and `activeHook`
+   * (`dummy`). `checkpoint` stays off: it restructures the context the CLI
+   * owns.
    */
-  claudeAgentBridgeable?: boolean;
+  hostBridgeable?: boolean;
   /** Tool description - can be static string or function for dynamic content */
   description: string | ((options: ToolOptions) => string);
   /** Input schema - can be static or function for dynamic content */
@@ -1343,6 +1453,8 @@ export interface MinionChat {
    * clone time. See `Chat.claudeAgentProtectedSessionIds`.
    */
   claudeAgentProtectedSessionIds?: string[];
+  /** agy session id. Set on the first agy turn; see `Chat.agySessionId`. */
+  agySessionId?: string;
   /**
    * Verify-hook rejection reason awaiting delivery (verifyFeedback tool option).
    * Appended to the next true-retry message so the model gets a corrective

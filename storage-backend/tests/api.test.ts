@@ -220,6 +220,103 @@ describe('Query Operations', () => {
   });
 });
 
+describe('Paged Query Operations', () => {
+  type PagedRecord = { id: string; timestamp: string; encryptedData: string };
+
+  // Seven chats in project_a; c3, c4 and c5 share one timestamp.
+  const timestamps: Record<string, string> = {
+    c1: '2024-01-01T00:00:00.000Z',
+    c2: '2024-01-02T00:00:00.000Z',
+    c3: '2024-01-03T00:00:00.000Z',
+    c4: '2024-01-03T00:00:00.000Z',
+    c5: '2024-01-03T00:00:00.000Z',
+    c6: '2024-01-04T00:00:00.000Z',
+    c7: '2024-01-05T00:00:00.000Z',
+  };
+
+  beforeEach(async () => {
+    for (const [id, timestamp] of Object.entries(timestamps)) {
+      await request('PUT', `/api/chats/${id}`, {
+        encryptedData: `blob_${id}`,
+        parentId: 'project_a',
+        timestamp,
+      });
+    }
+    await request('PUT', '/api/chats/other', {
+      encryptedData: 'blob_other',
+      parentId: 'project_b',
+      timestamp: '2024-01-06T00:00:00.000Z',
+    });
+  });
+
+  async function readAllPages(pageSize: number): Promise<string[]> {
+    const ids: string[] = [];
+    let cursor = '';
+    for (;;) {
+      const { status, body } = await request(
+        'GET',
+        `/api/chats?parentId=project_a&limit=${pageSize}${cursor}`
+      );
+      expect(status).toBe(200);
+      const page = body as PagedRecord[];
+      expect(page.length).toBeLessThanOrEqual(pageSize);
+      ids.push(...page.map(record => record.id));
+      if (page.length < pageSize) return ids;
+      const last = page[page.length - 1];
+      cursor = `&beforeTimestamp=${encodeURIComponent(last.timestamp)}&beforeId=${last.id}`;
+    }
+  }
+
+  it('returns the newest page with id and timestamp', async () => {
+    const { body } = await request('GET', '/api/chats?parentId=project_a&limit=2');
+    expect(body).toEqual([
+      { id: 'c7', timestamp: timestamps.c7, encryptedData: 'blob_c7' },
+      { id: 'c6', timestamp: timestamps.c6, encryptedData: 'blob_c6' },
+    ]);
+  });
+
+  it('covers every record once across pages, including timestamp ties', async () => {
+    const expected = ['c7', 'c6', 'c5', 'c4', 'c3', 'c2', 'c1'];
+    for (const pageSize of [1, 2, 3, 4, 7, 50]) {
+      expect(await readAllPages(pageSize)).toEqual(expected);
+    }
+  });
+
+  it('leaves id out of unpaged queries', async () => {
+    const { body } = await request('GET', '/api/chats?parentId=project_a');
+    expect((body as object[]).length).toBe(7);
+    expect((body as object[])[0]).toEqual({ encryptedData: 'blob_c7' });
+  });
+
+  it('rejects malformed paging params', async () => {
+    const badQueries = [
+      'limit=0',
+      'limit=501',
+      'limit=abc',
+      'limit=2&orderDirection=asc',
+      'limit=2&beforeId=c3',
+      'beforeTimestamp=x&beforeId=c3',
+    ];
+    for (const query of badQueries) {
+      const { status } = await request('GET', `/api/chats?parentId=project_a&${query}`);
+      expect(status, query).toBe(400);
+    }
+  });
+
+  it('serves pages from the parent/timestamp index', () => {
+    const plan = getDatabase()
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT id, timestamp, encryptedData, unencryptedData FROM records
+         WHERE userId = ? AND tableName = ? AND parentId = ? AND (timestamp, id) < (?, ?)
+         ORDER BY timestamp DESC, id DESC LIMIT ?`
+      )
+      .all('u', 'chats', 'project_a', timestamps.c3, 'c4', 2) as Array<{ detail: string }>;
+    const details = plan.map(step => step.detail).join('\n');
+    expect(details).toContain('idx_user_table_parent_ts');
+    expect(details).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/);
+  });
+});
+
 describe('Count Operations', () => {
   beforeEach(async () => {
     await request('PUT', '/api/messages/msg_1', {

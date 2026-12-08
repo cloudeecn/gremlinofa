@@ -1,8 +1,11 @@
 import type {
   APIDefinition,
   APIType,
+  AgyUsageSummary,
+  GptCacheTtl,
   Message,
   Model,
+  ReasoningSummary,
   ToolUseBlock,
   ToolOptions,
   ToolContext,
@@ -11,7 +14,13 @@ import type { EncryptionCore } from '../encryption/encryptionCore';
 import type { UnifiedStorage } from '../storage/unifiedStorage';
 import type { ClientSideToolRegistry } from '../tools/clientSideTools';
 import { AnthropicClient } from './anthropicClient';
-import type { APIClient, ProviderMessageInspection, StreamChunk, StreamResult } from './baseClient';
+import type {
+  APIClient,
+  BuiltRequest,
+  ProviderMessageInspection,
+  StreamChunk,
+  StreamResult,
+} from './baseClient';
 import { BedrockClient } from './bedrockClient';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
 import {
@@ -23,6 +32,7 @@ import { OpenAIClient } from './openaiClient';
 import { ResponsesClient } from './responsesClient';
 import { GoogleClient } from './googleClient';
 import { ClaudeAgentStubClient } from './claudeAgentStubClient';
+import { AgyStubClient } from './agyStubClient';
 import { ChatgptSubscriptionClient } from './chatgptSubscriptionClient';
 import { logCacheUsage } from './promptCacheDebug';
 
@@ -174,13 +184,14 @@ export class APIService {
     // Worker-safe default. Server entry replaces this with the real
     // ClaudeAgentClient via `setClient` during GremlinServer.init().
     this.clients.set('claude-agent', new ClaudeAgentStubClient());
+    this.clients.set('agy', new AgyStubClient());
   }
 
   /**
    * Swap the client registered for an API type. Used by the server-only
-   * bootstrap channel to install the real `ClaudeAgentClient` once
-   * GremlinServer.init() runs in Node — keeps the SDK out of the worker
-   * bundle.
+   * bootstrap channel to install the real `ClaudeAgentClient` / `AgyClient`
+   * once GremlinServer.init() runs in Node — keeps subprocess code out of the
+   * worker bundle.
    */
   setClient(apiType: APIType, client: APIClient): void {
     this.clients.set(apiType, client);
@@ -242,9 +253,9 @@ export class APIService {
       // thinking blocks older than the N-th-from-last user text msg before
       // sending. Driven by the project flag (and minion-tool overrides).
       pruneThinkingKeepTurns?: number;
-      // OpenAI/Responses-specific reasoning
+      // OpenAI/Responses-specific reasoning (and Anthropic thinking.display)
       reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
+      reasoningSummary?: ReasoningSummary;
       // OpenAI response-length control. Responses nests it under `text`,
       // Chat Completions takes it top-level. Both clients drop it for models
       // without `supportsVerbosity`; every other provider ignores it.
@@ -263,6 +274,10 @@ export class APIService {
       // Use 1h cache TTL on Anthropic cache_control blocks (default 5m).
       // Only honored by the Anthropic client.
       useAnthropicOneHourCache?: boolean;
+      // Explicit 4-slot prompt-cache breakpoints on GPT (Responses + Chat Completions).
+      useGptPromptCacheBreakpoints?: boolean;
+      // GPT prompt-cache TTL ('30m' or '12h'; '12h' is Responses API only).
+      gptCacheTtl?: GptCacheTtl;
       // Opt into the provider's discounted/lower-priority service tier.
       // OpenAI clients inject `service_tier: 'flex'`; Google client injects
       // `serviceTier: 'flex'`. Gated upstream by buildLoopOptions to only
@@ -281,6 +296,9 @@ export class APIService {
       // Thinking nudge: resolved upstream (buildLoopOptions / minion input).
       // Undefined or "" means no nudge.
       nudgeThinking?: string;
+      // agy — chat session id / lazy fork source session id (server-mode only)
+      agySessionId?: string;
+      agyForkFromSessionId?: string;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown> {
     const client = this.getClient(apiDefinition.apiType);
@@ -302,6 +320,25 @@ export class APIService {
       logCacheUsage(apiDefinition.apiType, options.cacheRoutingKey, result);
     }
     return result;
+  }
+
+  /**
+   * The SDK request `sendMessageStream` would send for these inputs, without
+   * sending it. Undefined for providers that replay no context (claude-agent, agy).
+   */
+  async buildRequest(
+    messages: Message<unknown>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: Parameters<APIService['sendMessageStream']>[3]
+  ): Promise<BuiltRequest | undefined> {
+    const client = this.getClient(apiDefinition.apiType);
+    if (!client?.buildRequest) return undefined;
+
+    if (options.nudgeThinking) {
+      messages = applyNudgeThinking(messages, options.nudgeThinking);
+    }
+    return client.buildRequest(messages, modelId, apiDefinition, options);
   }
 
   /**
@@ -341,5 +378,18 @@ export class APIService {
       throw new Error(`${apiType}: message inspection requires server mode`);
     }
     return client.inspectProviderMessage(sessionId, messageUuid);
+  }
+
+  /**
+   * Fetch account-level quota/usage summary for an API definition (agy:
+   * `agy usage --json`). Throws when the active client does not support
+   * account usage queries.
+   */
+  async getAccountUsage(apiDefinition: APIDefinition): Promise<AgyUsageSummary> {
+    const client = this.getClient(apiDefinition.apiType);
+    if (!client?.getAccountUsage) {
+      throw new Error(`${apiDefinition.apiType}: account usage is not supported`);
+    }
+    return client.getAccountUsage(apiDefinition);
   }
 }

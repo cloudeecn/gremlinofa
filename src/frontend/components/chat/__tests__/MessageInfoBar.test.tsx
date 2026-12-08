@@ -1,12 +1,7 @@
-import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { describe, it, expect } from 'vitest';
+import { fireEvent, render, screen } from '@testing-library/react';
 import MessageInfoBar from '../MessageInfoBar';
-
-vi.mock('../../../lib/messageFormatters', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../lib/messageFormatters')>()),
-  formatTimestamp: (date: Date) => date.toISOString().split('T')[0],
-}));
+import { formatTimestamp } from '../../../lib/messageFormatters';
 
 const timestamp = new Date('2026-09-10T12:00:00Z');
 
@@ -27,7 +22,7 @@ describe('MessageInfoBar', () => {
     );
 
     const row = trigger();
-    expect(row).toHaveTextContent('2026-09-10');
+    expect(row).toHaveTextContent(formatTimestamp(timestamp));
     expect(row).toHaveTextContent('gpt-5');
     expect(row).toHaveTextContent('12.5k/200k $0.012');
     expect(row).toHaveAttribute('aria-expanded', 'false');
@@ -51,7 +46,7 @@ describe('MessageInfoBar', () => {
     expect(modelEl).not.toHaveAttribute('title');
   });
 
-  it('reveals actions and token detail only after the trigger is clicked', async () => {
+  it('reveals actions and token detail only after the trigger is clicked', () => {
     render(
       <MessageInfoBar
         timestamp={timestamp}
@@ -63,13 +58,13 @@ describe('MessageInfoBar', () => {
     expect(screen.queryByTitle('Act')).not.toBeInTheDocument();
     expect(screen.queryByText(/↑100/)).not.toBeInTheDocument();
 
-    await userEvent.click(trigger());
+    fireEvent.click(trigger());
 
     expect(trigger()).toHaveAttribute('aria-expanded', 'true');
     expect(screen.getByTitle('Act')).toBeInTheDocument();
     expect(screen.getByText('↑100 ↓(50, R:10) 🔍2')).toBeInTheDocument();
 
-    await userEvent.click(trigger());
+    fireEvent.click(trigger());
     expect(screen.queryByTitle('Act')).not.toBeInTheDocument();
   });
 
@@ -123,11 +118,11 @@ describe('MessageInfoBar', () => {
     expect(trigger().textContent).not.toContain('|');
   });
 
-  it('right-aligns both rows for align="end"', async () => {
+  it('right-aligns both rows for align="end"', () => {
     render(<MessageInfoBar timestamp={timestamp} align="end" actions={<span>act</span>} />);
 
     expect(trigger().parentElement).toHaveClass('justify-end');
-    await userEvent.click(trigger());
+    fireEvent.click(trigger());
     expect(screen.getByText('act').parentElement).toHaveClass('justify-end');
   });
 
@@ -155,5 +150,89 @@ describe('MessageInfoBar', () => {
     );
 
     expect(trigger()).toContainElement(screen.getByTestId('badge'));
+  });
+
+  describe('cacheDiagnostics', () => {
+    it('shows an amber warning on the trigger row and detailed miss info when expanded', () => {
+      render(
+        <MessageInfoBar
+          timestamp={timestamp}
+          tokens={{
+            inputTokens: 500,
+            outputTokens: 50,
+            cacheDiagnostics: {
+              status: 'miss',
+              reason: 'system_changed',
+              missedTokens: 12500,
+              comparisonReusableTokens: 15000,
+              comparedToId: 'resp_prev',
+            },
+          }}
+          actions={null}
+        />
+      );
+
+      const triggerBadge = screen.getByTestId('info-bar-cache-miss');
+      expect(triggerBadge).toHaveTextContent('⚠ cache miss');
+      expect(triggerBadge).toHaveAttribute(
+        'title',
+        'Prompt cache miss: system_changed (-12.5k), reusable prefix 15.0k (vs resp_prev)'
+      );
+
+      fireEvent.click(trigger());
+      const detail = screen.getByTestId('info-bar-cache-diag');
+      expect(detail).toHaveTextContent('⚠ cache miss: system_changed (-12.5k)');
+    });
+
+    it('keeps the trigger row clean on cache hit and shows hit detail when expanded', () => {
+      render(
+        <MessageInfoBar
+          timestamp={timestamp}
+          tokens={{
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheDiagnostics: { status: 'hit', comparedToId: 'msg_01' },
+          }}
+          actions={null}
+        />
+      );
+
+      expect(screen.queryByTestId('info-bar-cache-miss')).not.toBeInTheDocument();
+
+      fireEvent.click(trigger());
+      const detail = screen.getByTestId('info-bar-cache-diag');
+      expect(detail).toHaveTextContent('✓ cache hit');
+      expect(detail).toHaveAttribute('title', 'Prompt cache hit (vs msg_01)');
+    });
+
+    it('renders not_found and unavailable diagnostics in the expanded row', () => {
+      const { rerender } = render(
+        <MessageInfoBar
+          timestamp={timestamp}
+          tokens={{
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheDiagnostics: { status: 'not_found', comparedToId: 'msg_old' },
+          }}
+          actions={null}
+        />
+      );
+
+      fireEvent.click(trigger());
+      expect(screen.getByTestId('info-bar-cache-diag')).toHaveTextContent('cache diag: not_found');
+
+      rerender(
+        <MessageInfoBar
+          timestamp={timestamp}
+          tokens={{
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheDiagnostics: { status: 'unavailable', reason: 'pending', comparedToId: 'msg_old' },
+          }}
+          actions={null}
+        />
+      );
+      expect(screen.getByTestId('info-bar-cache-diag')).toHaveTextContent('cache diag: pending');
+    });
   });
 });

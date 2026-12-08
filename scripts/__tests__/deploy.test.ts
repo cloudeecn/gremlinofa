@@ -1,6 +1,8 @@
 // @vitest-environment node
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import {
+  accessSync,
+  constants,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -297,106 +299,144 @@ describe('planDeploy', () => {
   });
 });
 
-const hasRsync = spawnSync('rsync', ['--version']).status === 0;
+function hasExecutableOnPath(binary: string): boolean {
+  const dirs = (process.env.PATH ?? '').split(path.delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    try {
+      accessSync(path.join(dir, binary), constants.X_OK);
+      return true;
+    } catch {
+      // keep searching PATH
+    }
+  }
+  return false;
+}
+
+function runRsync(argv: string[]): Promise<{ status: number | null; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(argv[0], argv.slice(1), { encoding: 'utf8' }, (err, _stdout, stderr) => {
+      if (!err) {
+        resolve({ status: 0, stderr });
+        return;
+      }
+      if (typeof err.code === 'number') {
+        resolve({ status: err.code, stderr });
+        return;
+      }
+      reject(err);
+    });
+  });
+}
+
+const hasRsync = hasExecutableOnPath('rsync');
 
 describe.skipIf(!hasRsync)('planned rsync against a real destination', () => {
-  let scratch: string;
-  beforeEach(() => {
-    scratch = mkdtempSync(path.join(tmpdir(), 'deploy-rsync-'));
+  let scratchRoot: string;
+  beforeAll(() => {
+    scratchRoot = mkdtempSync(path.join(tmpdir(), 'deploy-rsync-'));
   });
-  afterEach(() => {
-    rmSync(scratch, { recursive: true, force: true });
-  });
-
-  it('keeps runtime state, including symlinked data and node_modules, and deletes stale files', () => {
-    const repoRoot = path.join(scratch, 'repo');
-    const distDir = path.join(repoRoot, 'touch-grass-backend/dist');
-    mkdirSync(path.join(distDir, 'static'), { recursive: true });
-    writeFileSync(path.join(distDir, 'index.js'), 'new');
-    writeFileSync(path.join(distDir, 'static/app.js'), 'new');
-    writeFileSync(path.join(distDir, '.env.example'), 'new');
-
-    const dest = path.join(scratch, 'dest');
-    const elsewhere = path.join(scratch, 'elsewhere');
-    mkdirSync(path.join(elsewhere, 'data'), { recursive: true });
-    mkdirSync(path.join(elsewhere, 'node_modules'), { recursive: true });
-    mkdirSync(path.join(dest, 'static'), { recursive: true });
-    symlinkSync(path.join(elsewhere, 'data'), path.join(dest, 'data'));
-    symlinkSync(path.join(elsewhere, 'node_modules'), path.join(dest, 'node_modules'));
-    const operatorFiles = [
-      '.env',
-      '.env.local',
-      '.env.production',
-      'prod.env',
-      'touch-grass.db',
-      'package-lock.json',
-    ];
-    for (const file of [...operatorFiles, '.env.example', 'index.js', 'stale.js']) {
-      writeFileSync(path.join(dest, file), 'old');
-    }
-    writeFileSync(path.join(dest, 'static/removed.css'), 'old');
-
-    const { steps } = planDeploy({ 'touch-grass': { dest } }, ['touch-grass'], {
-      repoRoot,
-      configPath: path.join(repoRoot, 'deploy.config.json'),
-      build: false,
-      dryRun: false,
-    });
-    const [sync] = steps;
-    const rsync = spawnSync(sync.argv[0], sync.argv.slice(1), { encoding: 'utf8' });
-    expect(rsync.stderr).toBe('');
-    expect(rsync.status).toBe(0);
-
-    expect(readlinkSync(path.join(dest, 'data'))).toBe(path.join(elsewhere, 'data'));
-    expect(readlinkSync(path.join(dest, 'node_modules'))).toBe(
-      path.join(elsewhere, 'node_modules')
-    );
-    for (const file of operatorFiles) {
-      expect(readFileSync(path.join(dest, file), 'utf8')).toBe('old');
-    }
-    expect(readFileSync(path.join(dest, '.env.example'), 'utf8')).toBe('new');
-    expect(readFileSync(path.join(dest, 'index.js'), 'utf8')).toBe('new');
-    expect(readFileSync(path.join(dest, 'static/app.js'), 'utf8')).toBe('new');
-    expect(existsSync(path.join(dest, 'stale.js'))).toBe(false);
-    expect(existsSync(path.join(dest, 'static/removed.css'))).toBe(false);
+  afterAll(() => {
+    rmSync(scratchRoot, { recursive: true, force: true });
   });
 
-  it('keeps the storage database and its WAL files at the top of the install dir', () => {
-    const repoRoot = path.join(scratch, 'repo');
-    const distDir = path.join(repoRoot, 'storage-backend/dist');
-    mkdirSync(distDir, { recursive: true });
-    writeFileSync(path.join(distDir, 'index.js'), 'new');
-    const dest = path.join(scratch, 'dest');
-    mkdirSync(dest);
-    const databaseFiles = ['data.db', 'data.db-wal', 'data.db-shm'];
-    for (const file of [...databaseFiles, 'index.js', 'stale.js']) {
-      writeFileSync(path.join(dest, file), 'old');
-    }
+  it.concurrent(
+    'keeps runtime state, including symlinked data and node_modules, and deletes stale files',
+    async () => {
+      const scratch = path.join(scratchRoot, 'touch-grass');
+      const repoRoot = path.join(scratch, 'repo');
+      const distDir = path.join(repoRoot, 'touch-grass-backend/dist');
+      mkdirSync(path.join(distDir, 'static'), { recursive: true });
+      writeFileSync(path.join(distDir, 'index.js'), 'new');
+      writeFileSync(path.join(distDir, 'static/app.js'), 'new');
+      writeFileSync(path.join(distDir, '.env.example'), 'new');
 
-    const { steps } = planDeploy({ storage: { dest } }, ['storage'], {
-      repoRoot,
-      configPath: path.join(repoRoot, 'deploy.config.json'),
-      build: false,
-      dryRun: false,
-    });
-    const rsync = spawnSync(steps[0].argv[0], steps[0].argv.slice(1), { encoding: 'utf8' });
-    expect(rsync.stderr).toBe('');
-    expect(rsync.status).toBe(0);
-    for (const file of databaseFiles) {
-      expect(readFileSync(path.join(dest, file), 'utf8')).toBe('old');
-    }
-    expect(readFileSync(path.join(dest, 'index.js'), 'utf8')).toBe('new');
-    expect(existsSync(path.join(dest, 'stale.js'))).toBe(false);
-  });
+      const dest = path.join(scratch, 'dest');
+      const elsewhere = path.join(scratch, 'elsewhere');
+      mkdirSync(path.join(elsewhere, 'data'), { recursive: true });
+      mkdirSync(path.join(elsewhere, 'node_modules'), { recursive: true });
+      mkdirSync(path.join(dest, 'static'), { recursive: true });
+      symlinkSync(path.join(elsewhere, 'data'), path.join(dest, 'data'));
+      symlinkSync(path.join(elsewhere, 'node_modules'), path.join(dest, 'node_modules'));
+      const operatorFiles = [
+        '.env',
+        '.env.local',
+        '.env.production',
+        'prod.env',
+        'touch-grass.db',
+        'package-lock.json',
+      ];
+      for (const file of [...operatorFiles, '.env.example', 'index.js', 'stale.js']) {
+        writeFileSync(path.join(dest, file), 'old');
+      }
+      writeFileSync(path.join(dest, 'static/removed.css'), 'old');
 
-  it('lets a user exclude keep .env.example out of the sync', () => {
+      const { steps } = planDeploy({ 'touch-grass': { dest } }, ['touch-grass'], {
+        repoRoot,
+        configPath: path.join(repoRoot, 'deploy.config.json'),
+        build: false,
+        dryRun: false,
+      });
+      const [sync] = steps;
+      const rsync = await runRsync(sync.argv);
+      expect(rsync.stderr).toBe('');
+      expect(rsync.status).toBe(0);
+
+      expect(readlinkSync(path.join(dest, 'data'))).toBe(path.join(elsewhere, 'data'));
+      expect(readlinkSync(path.join(dest, 'node_modules'))).toBe(
+        path.join(elsewhere, 'node_modules')
+      );
+      for (const file of operatorFiles) {
+        expect(readFileSync(path.join(dest, file), 'utf8')).toBe('old');
+      }
+      expect(readFileSync(path.join(dest, '.env.example'), 'utf8')).toBe('new');
+      expect(readFileSync(path.join(dest, 'index.js'), 'utf8')).toBe('new');
+      expect(readFileSync(path.join(dest, 'static/app.js'), 'utf8')).toBe('new');
+      expect(existsSync(path.join(dest, 'stale.js'))).toBe(false);
+      expect(existsSync(path.join(dest, 'static/removed.css'))).toBe(false);
+    }
+  );
+
+  it.concurrent(
+    'keeps the storage database and its WAL files at the top of the install dir',
+    async () => {
+      const scratch = path.join(scratchRoot, 'storage');
+      const repoRoot = path.join(scratch, 'repo');
+      const distDir = path.join(repoRoot, 'storage-backend/dist');
+      mkdirSync(distDir, { recursive: true });
+      writeFileSync(path.join(distDir, 'index.js'), 'new');
+      const dest = path.join(scratch, 'dest');
+      mkdirSync(dest, { recursive: true });
+      const databaseFiles = ['data.db', 'data.db-wal', 'data.db-shm'];
+      for (const file of [...databaseFiles, 'index.js', 'stale.js']) {
+        writeFileSync(path.join(dest, file), 'old');
+      }
+
+      const { steps } = planDeploy({ storage: { dest } }, ['storage'], {
+        repoRoot,
+        configPath: path.join(repoRoot, 'deploy.config.json'),
+        build: false,
+        dryRun: false,
+      });
+      const rsync = await runRsync(steps[0].argv);
+      expect(rsync.stderr).toBe('');
+      expect(rsync.status).toBe(0);
+      for (const file of databaseFiles) {
+        expect(readFileSync(path.join(dest, file), 'utf8')).toBe('old');
+      }
+      expect(readFileSync(path.join(dest, 'index.js'), 'utf8')).toBe('new');
+      expect(existsSync(path.join(dest, 'stale.js'))).toBe(false);
+    }
+  );
+
+  it.concurrent('lets a user exclude keep .env.example out of the sync', async () => {
+    const scratch = path.join(scratchRoot, 'server');
     const repoRoot = path.join(scratch, 'repo');
     const distDir = path.join(repoRoot, 'dist/server');
     mkdirSync(distDir, { recursive: true });
     writeFileSync(path.join(distDir, 'server.js'), 'new');
     writeFileSync(path.join(distDir, '.env.example'), 'new');
     const dest = path.join(scratch, 'dest');
-    mkdirSync(dest);
+    mkdirSync(dest, { recursive: true });
     writeFileSync(path.join(dest, '.env.example'), 'old');
 
     const { steps } = planDeploy({ server: { dest, exclude: ['.env.example'] } }, ['server'], {
@@ -405,7 +445,7 @@ describe.skipIf(!hasRsync)('planned rsync against a real destination', () => {
       build: false,
       dryRun: false,
     });
-    const rsync = spawnSync(steps[0].argv[0], steps[0].argv.slice(1), { encoding: 'utf8' });
+    const rsync = await runRsync(steps[0].argv);
     expect(rsync.status).toBe(0);
     expect(readFileSync(path.join(dest, '.env.example'), 'utf8')).toBe('old');
     expect(readFileSync(path.join(dest, 'server.js'), 'utf8')).toBe('new');

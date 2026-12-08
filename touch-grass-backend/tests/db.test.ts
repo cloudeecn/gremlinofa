@@ -806,9 +806,12 @@ describe('schema', () => {
     function openLegacyFile(schema = V1_SCHEMA): void {
       const dbPath = path.join(tempDir, 'legacy.db');
       const legacy = new Database(dbPath);
-      legacy.exec(schema);
+      // Seed the legacy fixture in a single non-synced transaction to avoid per-statement fsyncs.
+      legacy.pragma('synchronous = OFF');
+      legacy.exec(`BEGIN;\n${schema}\nCOMMIT;`);
       legacy.close();
       db.initDatabase(dbPath);
+      db.getDatabase().pragma('synchronous = OFF');
     }
 
     it('migrates an existing v1 file and keeps its data usable', () => {

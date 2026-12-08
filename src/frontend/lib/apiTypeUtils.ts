@@ -9,6 +9,7 @@ const API_TYPE_DISPLAY_NAMES: Record<APIType, string> = {
   google: 'Google Gemini',
   'claude-agent': 'Claude Agent (subscription)',
   'chatgpt-subscription': 'ChatGPT (subscription)',
+  agy: 'Antigravity CLI (agy)',
   'ds01-dummy-system': 'DUMMY',
 };
 
@@ -21,6 +22,7 @@ const API_TYPE_DEFAULT_ICONS: Record<APIType, string> = {
   google: '💎',
   'claude-agent': '🅒',
   'chatgpt-subscription': '🅖',
+  agy: '🅐',
   'ds01-dummy-system': '✨',
 };
 

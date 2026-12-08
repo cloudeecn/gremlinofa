@@ -11,23 +11,32 @@ import Spinner from '../ui/Spinner';
 import { useApiDefinitions } from '../../hooks/useApp';
 import { useProject } from '../../hooks/useProject';
 import { getApiDefinitionIcon } from '../../lib/apiTypeUtils';
-import type { Chat, MessageAttachment, Project } from '../../../shared/protocol/types';
+import type { ChatSummary, MessageAttachment, Project } from '../../../shared/protocol/types';
 import { useAlert } from '../../hooks/useAlert';
 import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useIsTouchDevice } from '../../hooks/useIsTouchDevice';
 import { clearDraft, useDraftPersistence } from '../../hooks/useDraftPersistence';
-import { useImageDropZone } from '../../hooks/useImageDropZone';
-import { clipboardImageFiles, pickImageFiles } from '../../lib/imageFiles';
-import { processImages } from '../../lib/imageProcessor';
+import { useFileDropZone } from '../../hooks/useFileDropZone';
+import { clipboardAttachmentFiles, pickAttachmentFiles } from '../../lib/attachmentFiles';
+import { processAttachments } from '../../lib/attachmentProcessor';
 import { describeLoopStartError } from '../../lib/loopStartError';
+import {
+  ATTACHMENT_ACCEPT_ATTRIBUTE,
+  attachmentByteSize,
+  MAX_ATTACHMENTS,
+} from '../../../shared/protocol/attachments';
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
 import { activeLoopsStore, gremlinClient } from '../../client';
+import AttachmentTile from '../AttachmentTile';
 import ModelSelector from './ModelSelector';
 import ProjectNameIconModal from './ProjectNameIconModal';
 import SystemPromptModal from './SystemPromptModal';
 import CompactModal from './CompactModal';
 import ExportProjectModal from './ExportProjectModal';
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSeparator } from '../ui/DropdownMenu';
+
+// Building a formatter per row is the slow part of toLocaleDateString.
+const chatDateFormatter = new Intl.DateTimeFormat();
 
 // Memoized chat list item to prevent re-renders when parent state changes
 const ChatListItem = React.memo(function ChatListItem({
@@ -36,7 +45,7 @@ const ChatListItem = React.memo(function ChatListItem({
   onNavigate,
   onDelete,
 }: {
-  chat: Chat;
+  chat: ChatSummary;
   /** An agent loop is running on this chat: green breathing border */
   isRunning: boolean;
   onNavigate: (chatId: string) => void;
@@ -63,7 +72,7 @@ const ChatListItem = React.memo(function ChatListItem({
         <h3 className="mb-1 truncate font-semibold text-gray-900">{chat.name}</h3>
         {isRunning && <span className="sr-only">Agent loop running.</span>}
         <p className="text-xs text-gray-600">
-          {chat.lastModifiedAt.toLocaleDateString()}
+          {chatDateFormatter.format(chat.lastModifiedAt)}
           {' • '}
           {chat.messageCount || 0} msgs
           {' • '}
@@ -102,6 +111,10 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
   const {
     project,
     chats,
+    isLoading,
+    hasMoreChats,
+    isLoadingMoreChats,
+    loadMoreChats,
     createNewChat,
     deleteChat: deleteProjectChat,
     updateProject,
@@ -127,7 +140,7 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
   const [isProcessingAttachments, setIsProcessingAttachments] = useState(false);
   const [validationError, setValidationError] = useState<string>('');
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const maxAttachments = 10;
+  const maxAttachments = MAX_ATTACHMENTS;
 
   // Covers creating the chat and starting its loop. The ref answers a second
   // Enter that arrives before the state update renders.
@@ -168,38 +181,46 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     resetModelOverride();
   }, [projectId]);
 
-  // Process files immediately when added (fixes performance with large HDR images)
+  // Process files immediately when added (fixes performance with large images/files)
   const handleFilesAdded = useCallback(
     async (files: File[]) => {
       setIsProcessingAttachments(true);
       try {
-        const result = await processImages(files, maxAttachments - attachments.length);
+        const existingBytes = attachments.reduce((sum, att) => sum + attachmentByteSize(att), 0);
+        const processed = await processAttachments(files, {
+          maxAttachments: maxAttachments - attachments.length,
+          existingBytes,
+        });
 
-        if (result.errors.length > 0) {
-          setValidationError(result.errors.join('; '));
+        if (processed.errors.length > 0) {
+          setValidationError(processed.errors.join('; '));
         }
 
-        if (result.attachments.length > 0) {
-          setAttachments(prev => [...prev, ...result.attachments]);
+        if (processed.attachments.length > 0) {
+          setAttachments(prev => [...prev, ...processed.attachments]);
           console.debug(
             '[ProjectView] Processed and added attachments:',
-            result.attachments.length
+            processed.attachments.length
           );
         }
       } finally {
         setIsProcessingAttachments(false);
       }
     },
-    [attachments.length]
+    [attachments, maxAttachments]
   );
 
-  // One entry for the 📎 picker, pasted images and dropped files
+  // One entry for the 📎 picker, pasted files and dropped files
   const addFiles = (files: File[]) => {
-    const { images, error } = pickImageFiles(files, attachments.length, maxAttachments);
+    const { files: accepted, error } = pickAttachmentFiles(
+      files,
+      attachments.length,
+      maxAttachments
+    );
     setValidationError(error ?? '');
-    if (images.length > 0) handleFilesAdded(images);
+    if (accepted.length > 0) handleFilesAdded(accepted);
   };
-  const { isDragging, dropZoneProps } = useImageDropZone(addFiles);
+  const { isDragging, dropZoneProps } = useFileDropZone(addFiles);
 
   // Clear validation error after 5 seconds
   useEffect(() => {
@@ -208,6 +229,25 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
       return () => clearTimeout(timer);
     }
   }, [validationError]);
+
+  // Scrolling near the end of the list fetches the next page. The button
+  // inside the sentinel covers browsers without IntersectionObserver.
+  // Re-armed after each page so a sentinel still in view keeps loading.
+  const chatListScrollRef = useRef<HTMLDivElement>(null);
+  const loadMoreSentinelRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const sentinel = loadMoreSentinelRef.current;
+    if (!sentinel || isLoadingMoreChats || typeof IntersectionObserver === 'undefined') return;
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) void loadMoreChats();
+      },
+      // The margin only extends a root that is the list's own scroll container
+      { root: chatListScrollRef.current, rootMargin: '600px' }
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [hasMoreChats, isLoadingMoreChats, loadMoreChats, chats.length]);
 
   // Stable callbacks for memoized ChatListItem
   const handleNavigateToChat = useCallback(
@@ -232,11 +272,16 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     [showDestructiveConfirm, deleteProjectChat]
   );
 
+  const handleRemoveAttachment = useCallback((id: string) => {
+    setAttachments(prev => prev.filter(a => a.id !== id));
+    setValidationError('');
+  }, []);
+
   if (!project) return null;
 
   const handleAttachClick = () => {
     if (attachments.length >= maxAttachments) {
-      setValidationError(`Maximum ${maxAttachments} images allowed`);
+      setValidationError(`Maximum ${maxAttachments} attachments allowed`);
       return;
     }
     fileInputRef.current?.click();
@@ -251,16 +296,11 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
   };
 
   const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const images = clipboardImageFiles(e.clipboardData);
-    if (images.length === 0) return;
-    // Rich copies (a web page) carry text alongside the image: let the text paste too
+    const pastedFiles = clipboardAttachmentFiles(e.clipboardData);
+    if (pastedFiles.length === 0) return;
+    // Rich copies (a web page) carry text alongside the file: let the text paste too
     if (!e.clipboardData.getData('text/plain')) e.preventDefault();
-    addFiles(images);
-  };
-
-  const handleRemoveAttachment = (id: string) => {
-    setAttachments(prev => prev.filter(a => a.id !== id));
-    setValidationError('');
+    addFiles(pastedFiles);
   };
 
   /**
@@ -359,12 +399,12 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
   };
 
   return (
-    // The whole page takes dropped images for the new-chat composer, so a drop
+    // The whole page takes dropped files for the new-chat composer, so a drop
     // a few pixels off the textarea doesn't navigate the browser to the file
     <div className="relative flex min-h-0 flex-1 flex-col" {...dropZoneProps}>
       {isDragging && (
         <div className="pointer-events-none absolute inset-0 z-[60] flex items-center justify-center border-4 border-dashed border-blue-400 bg-blue-50/80 text-lg font-medium text-blue-700">
-          Drop images to attach
+          Drop files to attach
         </div>
       )}
       {/* Header with safe area */}
@@ -516,33 +556,22 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
             <input
               ref={fileInputRef}
               type="file"
-              accept="image/*"
+              accept={ATTACHMENT_ACCEPT_ATTRIBUTE}
               multiple
               onChange={handleFileSelect}
               className="hidden"
             />
 
-            {/* Thumbnail Preview Grid - uses processed MessageAttachment data: URLs */}
+            {/* Staged attachment previews */}
             {(attachments.length > 0 || isProcessingAttachments) && (
               <div className="flex flex-wrap gap-2">
                 {attachments.map(attachment => (
-                  <div
+                  <AttachmentTile
                     key={attachment.id}
-                    className="relative h-20 w-20 overflow-hidden rounded-lg border border-gray-300"
-                  >
-                    <img
-                      src={`data:${attachment.mimeType};base64,${attachment.data}`}
-                      alt="Attachment preview"
-                      className="h-full w-full object-cover"
-                    />
-                    <button
-                      onClick={() => handleRemoveAttachment(attachment.id)}
-                      className="absolute top-1 right-1 flex h-5 w-5 items-center justify-center rounded-full bg-red-500 text-xs text-white hover:bg-red-600"
-                      title="Remove image"
-                    >
-                      ✕
-                    </button>
-                  </div>
+                    attachment={attachment}
+                    variant="composer"
+                    onRemove={handleRemoveAttachment}
+                  />
                 ))}
                 {/* Processing indicator */}
                 {isProcessingAttachments && (
@@ -593,9 +622,10 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
                 className="rounded-lg bg-gray-200 px-4 py-2 font-semibold text-gray-700 transition-colors hover:bg-gray-300 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
                 title={
                   attachments.length >= maxAttachments
-                    ? `Maximum ${maxAttachments} images`
-                    : 'Attach images'
+                    ? `Maximum ${maxAttachments} files`
+                    : 'Attach files'
                 }
+                aria-label="Attach files"
               >
                 📎
               </button>
@@ -631,9 +661,16 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
       )}
 
       {/* Chat List */}
-      <div className="ios-scroll flex-1 overflow-y-auto overscroll-y-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]">
+      <div
+        ref={chatListScrollRef}
+        className="ios-scroll flex-1 overflow-y-auto overscroll-y-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+      >
         <h2 className="mb-3 text-base font-semibold text-gray-900">Recent Chats</h2>
-        {chats.length === 0 ? (
+        {chats.length === 0 && isLoading ? (
+          <div className="flex justify-center py-12" role="status" aria-label="Loading chats">
+            <Spinner size={24} />
+          </div>
+        ) : chats.length === 0 ? (
           <div className="flex flex-col items-center justify-center py-12 text-center">
             <p className="mb-2 text-base text-gray-600">No chats yet</p>
             <p className="text-sm text-gray-500">Start a conversation by typing above</p>
@@ -649,6 +686,18 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
                 onDelete={handleDeleteChat}
               />
             ))}
+            {hasMoreChats && (
+              <div ref={loadMoreSentinelRef} className="flex justify-center py-2">
+                <button
+                  onClick={loadMoreChats}
+                  disabled={isLoadingMoreChats}
+                  className="flex items-center gap-2 rounded-lg px-4 py-2 text-sm text-gray-600 transition-colors hover:bg-gray-100 disabled:opacity-60"
+                >
+                  {isLoadingMoreChats && <Spinner size={14} />}
+                  {isLoadingMoreChats ? 'Loading...' : 'Load older chats'}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

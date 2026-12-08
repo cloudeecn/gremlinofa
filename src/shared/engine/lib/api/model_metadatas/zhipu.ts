@@ -47,6 +47,9 @@ const GLM_5_3: Partial<ModelKnowledge> = {
   ...CLEAR_THINKING,
 };
 
+/** Every GLM from 4.6 up caps output at 128K; 5.1 and older have a 200K window. */
+const GLM_200K: Partial<ModelKnowledge> = { contextWindow: 200000, maxOutputTokens: 131072 };
+
 export const ZHIPU_MODELS: ModelKnowledge[] = [
   // GLM-5.3-Flash list price; the launch promo (0.075 / 0.015 / 0.25) ended 2026-09-09.
   glm('glm-5.3-flashx', 0.37, 0.075, 1.25, GLM_5_3),
@@ -54,14 +57,20 @@ export const ZHIPU_MODELS: ModelKnowledge[] = [
   glm('glm-5.3', 1.4, 0.26, 4.4, GLM_5_3),
   // GLM-5.2's documented effort ladder is high / max (default max); `low` and
   // `medium` map to high, `none` and `minimal` skip thinking.
-  glm('glm-5.2', 1.4, 0.26, 4.4, { ...CLEAR_THINKING, supportedReasoningEfforts: ['high', 'max'] }),
-  glm('glm-5.1', 1.4, 0.26, 4.4, CLEAR_THINKING),
-  glm('glm-5-turbo', 1.2, 0.24, 4.0, CLEAR_THINKING),
-  glm('glm-5', 1.0, 0.2, 3.2, CLEAR_THINKING),
+  glm('glm-5.2', 1.4, 0.26, 4.4, {
+    ...CLEAR_THINKING,
+    contextWindow: 1048576,
+    maxOutputTokens: 131072,
+    supportedReasoningEfforts: ['high', 'max'],
+  }),
+  glm('glm-5.1', 1.4, 0.26, 4.4, { ...CLEAR_THINKING, ...GLM_200K }),
+  // No longer on Z.ai's price list (checked 2026-11-19); last known price.
+  glm('glm-5-turbo', 1.2, 0.24, 4.0, { ...CLEAR_THINKING, ...GLM_200K }),
+  glm('glm-5', 1.0, 0.2, 3.2, { ...CLEAR_THINKING, ...GLM_200K }),
   glm('glm-4.7-flashx', 0.07, 0.01, 0.4, CLEAR_THINKING),
   glm('glm-4.7-flash', 0, 0, 0, CLEAR_THINKING), // free
-  glm('glm-4.7', 0.6, 0.11, 2.2, CLEAR_THINKING),
-  glm('glm-4.6', 0.6, 0.11, 2.2),
+  glm('glm-4.7', 0.6, 0.11, 2.2, { ...CLEAR_THINKING, ...GLM_200K }),
+  glm('glm-4.6', 0.6, 0.11, 2.2, GLM_200K),
   glm('glm-4.5-airx', 1.1, 0.22, 4.5),
   glm('glm-4.5-air', 0.2, 0.03, 1.1),
   glm('glm-4.5-x', 2.2, 0.45, 8.9),

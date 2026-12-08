@@ -17,7 +17,8 @@ export const USAGE = `Usage: node server.js [options]
 Options:
   --instance-env <path>  Load environment from <path> instead of ./.env.
                          Relative STORAGE_PATH / VFS_BASE_PATH /
-                         CLAUDE_AGENT_SESSION_DIR values resolve against
+                         CLAUDE_AGENT_SESSION_DIR / AGY_SESSION_DIR values
+                         resolve against
                          the file's directory, so one env file fully
                          describes one instance.
   -h, --help             Show this help and exit.
@@ -80,7 +81,7 @@ export function applyEnvFile(
   } catch (e) {
     if (!opts.required) return false;
     const msg = e instanceof Error ? e.message : String(e);
-    throw new Error(`Cannot read env file "${filePath}": ${msg}`);
+    throw new Error(`Cannot read env file "${filePath}": ${msg}`, { cause: e });
   }
   for (const [key, value] of Object.entries(parseEnvFile(content))) {
     if (!(key in env)) {

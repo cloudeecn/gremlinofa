@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import type { DirEntry, VfsAdapter } from '../../../shared/protocol/types/vfs';
 import { flattenVisibleRows, useVfsTree } from '../useVfsTree';
 
@@ -35,6 +35,8 @@ const names = (rows: ReturnType<typeof flattenVisibleRows>) =>
     row.kind === 'entry' ? `${row.level}:${row.name}` : `${row.level}:<${row.kind}>`
   );
 
+const flush = () => act(async () => {});
+
 describe('useVfsTree', () => {
   it('loads the root on mount and sorts folders first, then names naturally', async () => {
     const adapter = adapterWith({
@@ -48,7 +50,8 @@ describe('useVfsTree', () => {
     const { result } = renderHook(() => useVfsTree(adapter));
 
     expect(result.current.dirs.get('/')?.status).toBe('loading');
-    await waitFor(() => expect(result.current.dirs.get('/')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/')?.status).toBe('ready');
     expect(result.current.dirs.get('/')?.entries?.map(e => e.name)).toEqual([
       'Alpha',
       'zeta',
@@ -66,7 +69,8 @@ describe('useVfsTree', () => {
     const { result } = renderHook(() => useVfsTree(adapter, { reveal: '/a/b/c.md' }));
 
     expect(adapter.readDir.mock.calls.map(([path]) => path)).toEqual(['/', '/a', '/a/b']);
-    await waitFor(() => expect(result.current.dirs.get('/a/b')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/a/b')?.status).toBe('ready');
     expect([...result.current.expanded]).toEqual(['/', '/a', '/a/b']);
     expect(result.current.entryKind('/a/b/c.md')).toBe('file');
     expect(result.current.entryKind('/a/b')).toBe('dir');
@@ -91,7 +95,8 @@ describe('useVfsTree', () => {
   it('keeps the old entries on screen while a refresh is in flight', async () => {
     const adapter = adapterWith({ '/': [entry('a.md', 'file')] });
     const { result } = renderHook(() => useVfsTree(adapter));
-    await waitFor(() => expect(result.current.dirs.get('/')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/')?.status).toBe('ready');
 
     const pending = deferred<DirEntry[]>();
     adapter.readDir.mockReturnValueOnce(pending.promise);
@@ -106,24 +111,29 @@ describe('useVfsTree', () => {
   it('records a failed listing and loads it again on expand', async () => {
     const adapter = adapterWith({ '/': [entry('a', 'dir')] });
     const { result } = renderHook(() => useVfsTree(adapter));
-    await waitFor(() => expect(result.current.dirs.get('/')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/')?.status).toBe('ready');
 
     act(() => result.current.expand('/a'));
-    await waitFor(() => expect(result.current.dirs.get('/a')?.status).toBe('error'));
+    await flush();
+    expect(result.current.dirs.get('/a')?.status).toBe('error');
     expect(result.current.dirs.get('/a')?.error).toMatch(/Path not found/);
 
     act(() => result.current.collapse('/a'));
     act(() => result.current.expand('/a'));
+    await flush();
     expect(adapter.readDir).toHaveBeenCalledTimes(3);
   });
 
   it('toggles without reloading a loaded folder', async () => {
     const adapter = adapterWith({ '/': [entry('a', 'dir')], '/a': [] });
     const { result } = renderHook(() => useVfsTree(adapter));
-    await waitFor(() => expect(result.current.dirs.get('/')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/')?.status).toBe('ready');
 
     act(() => result.current.toggle('/a'));
-    await waitFor(() => expect(result.current.dirs.get('/a')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/a')?.status).toBe('ready');
     act(() => result.current.toggle('/a'));
     expect(result.current.expanded.has('/a')).toBe(false);
     act(() => result.current.toggle('/a'));
@@ -140,7 +150,8 @@ describe('useVfsTree', () => {
       result.current.ensureLoaded('/a');
       result.current.ensureLoaded('/');
     });
-    await waitFor(() => expect(result.current.dirs.get('/a')?.status).toBe('ready'));
+    await flush();
+    expect(result.current.dirs.get('/a')?.status).toBe('ready');
     expect(adapter.readDir).toHaveBeenCalledTimes(2);
     expect(result.current.expanded.has('/a')).toBe(false);
   });

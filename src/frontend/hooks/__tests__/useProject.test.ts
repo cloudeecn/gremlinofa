@@ -1,9 +1,9 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useProject } from '../useProject';
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
 import * as alerts from '../../lib/alerts';
-import type { Chat, Project } from '../../../shared/protocol/types';
+import type { Chat, ChatListPage, Project } from '../../../shared/protocol/types';
 
 // Mock app actions
 const mockSaveProject = vi.fn();
@@ -41,6 +41,8 @@ vi.mock('../useApp', () => ({
 
 import { activeLoopsStore, gremlinClient } from '../../client';
 
+const flush = () => act(async () => {});
+
 describe('useProject', () => {
   const mockProject: Project = {
     id: 'proj_123',
@@ -75,7 +77,7 @@ describe('useProject', () => {
 
     // Default mock implementations
     vi.mocked(gremlinClient.getProject).mockResolvedValue(mockProject);
-    vi.mocked(gremlinClient.getChats).mockResolvedValue([mockChat]);
+    vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats: [mockChat] });
     vi.mocked(gremlinClient.saveChat).mockResolvedValue(undefined);
     vi.mocked(gremlinClient.deleteChat).mockResolvedValue(undefined);
     vi.mocked(generateUniqueId).mockReturnValue('chat_new_123');
@@ -100,7 +102,8 @@ describe('useProject', () => {
   describe('Live chat rows', () => {
     const loaded = async () => {
       const hook = renderHook(() => useProject({ projectId: 'proj_123' }));
-      await waitFor(() => expect(hook.result.current.isLoading).toBe(false));
+      await flush();
+      expect(hook.result.current.isLoading).toBe(false);
       return hook;
     };
 
@@ -124,19 +127,20 @@ describe('useProject', () => {
     });
 
     it('keeps a row that arrived while the list was loading', async () => {
-      let resolveChats: (chats: Chat[]) => void = () => {};
+      let resolveChats: (page: ChatListPage) => void = () => {};
       vi.mocked(gremlinClient.getChats).mockReturnValue(
         new Promise(resolve => {
           resolveChats = resolve;
         })
       );
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
-      await waitFor(() => expect(gremlinClient.getChats).toHaveBeenCalled());
+      await flush();
+      expect(gremlinClient.getChats).toHaveBeenCalled();
       const live = { ...mockChat, messageCount: 9 };
 
       act(() => liveRows.emit(live));
       // The list was read before that update landed
-      await act(async () => resolveChats([mockChat]));
+      await act(async () => resolveChats({ chats: [mockChat] }));
 
       expect(result.current.chats).toEqual([live]);
     });
@@ -149,7 +153,142 @@ describe('useProject', () => {
 
       vi.mocked(activeLoopsStore.onChatUpdated).mockClear();
       renderHook(() => useProject({ projectId: 'proj_123', withChats: false }));
+      await flush();
       expect(activeLoopsStore.onChatUpdated).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Chat paging', () => {
+    const chat = (id: string): Chat => ({ ...mockChat, id, name: id });
+    const cursor = (id: string) => `cursor-after-${id}`;
+
+    const loadedFirstPage = async () => {
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+        chats: [chat('c1'), chat('c2')],
+        nextCursor: cursor('c2'),
+      });
+      const hook = renderHook(() => useProject({ projectId: 'proj_123' }));
+      await flush();
+      expect(hook.result.current.isLoading).toBe(false);
+      return hook;
+    };
+
+    it('reports no further pages when the first one has no cursor', async () => {
+      const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+
+      expect(result.current.hasMoreChats).toBe(false);
+      await act(() => result.current.loadMoreChats());
+      expect(gremlinClient.getChats).toHaveBeenCalledTimes(1);
+    });
+
+    it('appends the next page and follows its cursor to the end', async () => {
+      const { result } = await loadedFirstPage();
+      expect(result.current.hasMoreChats).toBe(true);
+
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+        chats: [chat('c3')],
+        nextCursor: cursor('c3'),
+      });
+      await act(() => result.current.loadMoreChats());
+      expect(gremlinClient.getChats).toHaveBeenLastCalledWith('proj_123', {
+        before: cursor('c2'),
+      });
+      expect(result.current.chats.map(c => c.id)).toEqual(['c1', 'c2', 'c3']);
+
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: [chat('c4')] });
+      await act(() => result.current.loadMoreChats());
+      expect(gremlinClient.getChats).toHaveBeenLastCalledWith('proj_123', {
+        before: cursor('c3'),
+      });
+      expect(result.current.chats.map(c => c.id)).toEqual(['c1', 'c2', 'c3', 'c4']);
+      expect(result.current.hasMoreChats).toBe(false);
+    });
+
+    it('skips chats already listed', async () => {
+      const { result } = await loadedFirstPage();
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+        chats: [chat('c2'), chat('c3')],
+      });
+
+      await act(() => result.current.loadMoreChats());
+
+      expect(result.current.chats.map(c => c.id)).toEqual(['c1', 'c2', 'c3']);
+    });
+
+    it('fetches one page for overlapping calls', async () => {
+      const { result } = await loadedFirstPage();
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: [chat('c3')] });
+
+      await act(async () => {
+        await Promise.all([result.current.loadMoreChats(), result.current.loadMoreChats()]);
+      });
+
+      expect(gremlinClient.getChats).toHaveBeenCalledTimes(2);
+      expect(result.current.isLoadingMoreChats).toBe(false);
+    });
+
+    it('uses the live row for a chat that changed before its page arrived', async () => {
+      const { result } = await loadedFirstPage();
+      const live = { ...chat('c3'), messageCount: 42 };
+      act(() => liveRows.emit(live));
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: [chat('c3')] });
+
+      await act(() => result.current.loadMoreChats());
+
+      expect(result.current.chats[2]).toEqual(live);
+    });
+
+    it('drops a page answered after the project changed', async () => {
+      const { result, rerender } = renderHook(({ projectId }) => useProject({ projectId }), {
+        initialProps: { projectId: 'proj_123' },
+      });
+      vi.mocked(gremlinClient.getChats).mockReset();
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+        chats: [chat('c1')],
+        nextCursor: cursor('c1'),
+      });
+      rerender({ projectId: 'proj_456' });
+      await flush();
+      expect(result.current.hasMoreChats).toBe(true);
+
+      let resolveStale: (page: ChatListPage) => void = () => {};
+      vi.mocked(gremlinClient.getChats).mockReturnValueOnce(
+        new Promise(resolve => {
+          resolveStale = resolve;
+        })
+      );
+      let stalePage: Promise<void> = Promise.resolve();
+      act(() => {
+        stalePage = result.current.loadMoreChats();
+      });
+
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: [chat('other')] });
+      rerender({ projectId: 'proj_789' });
+      await flush();
+      expect(result.current.chats.map(c => c.id)).toEqual(['other']);
+
+      await act(async () => {
+        resolveStale({ chats: [chat('stale')], nextCursor: cursor('stale') });
+        await stalePage;
+      });
+
+      expect(result.current.chats.map(c => c.id)).toEqual(['other']);
+      expect(result.current.hasMoreChats).toBe(false);
+    });
+
+    it('alerts and keeps the list when a page fails', async () => {
+      const { result } = await loadedFirstPage();
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.mocked(gremlinClient.getChats).mockRejectedValueOnce(new Error('offline'));
+
+      await act(() => result.current.loadMoreChats());
+
+      expect(alerts.showAlert).toHaveBeenCalledWith('Error', 'Failed to load more chats');
+      expect(result.current.chats.map(c => c.id)).toEqual(['c1', 'c2']);
+      expect(result.current.hasMoreChats).toBe(true);
+      expect(result.current.isLoadingMoreChats).toBe(false);
     });
   });
 
@@ -159,9 +298,8 @@ describe('useProject', () => {
 
       expect(result.current.isLoading).toBe(true);
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       expect(result.current.project).toEqual(mockProject);
       expect(result.current.chats).toEqual([mockChat]);
@@ -170,19 +308,14 @@ describe('useProject', () => {
     });
 
     it('skips the chat list with withChats: false', async () => {
-      const onChatsLoaded = vi.fn();
-      const { result } = renderHook(() =>
-        useProject({ projectId: 'proj_123', withChats: false, callbacks: { onChatsLoaded } })
-      );
+      const { result } = renderHook(() => useProject({ projectId: 'proj_123', withChats: false }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       expect(result.current.project).toEqual(mockProject);
       expect(result.current.chats).toEqual([]);
       expect(gremlinClient.getChats).not.toHaveBeenCalled();
-      expect(onChatsLoaded).not.toHaveBeenCalled();
     });
 
     it('does not reload when the caller passes a new callbacks object each render', async () => {
@@ -190,9 +323,8 @@ describe('useProject', () => {
         useProject({ projectId: 'proj_123', callbacks: { onProjectLoaded: () => {} } })
       );
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
       rerender();
       rerender();
 
@@ -216,11 +348,9 @@ describe('useProject', () => {
       );
 
       rerender({ onProjectLoaded: latest });
-      resolveProject(mockProject);
+      await act(async () => resolveProject(mockProject));
 
-      await waitFor(() => {
-        expect(latest).toHaveBeenCalledWith('proj_123', mockProject);
-      });
+      expect(latest).toHaveBeenCalledWith('proj_123', mockProject);
       expect(first).not.toHaveBeenCalled();
     });
 
@@ -234,24 +364,26 @@ describe('useProject', () => {
         })
       );
 
-      await waitFor(() => {
-        expect(onProjectLoaded).toHaveBeenCalledWith('proj_123', mockProject);
-      });
+      await flush();
+      expect(onProjectLoaded).toHaveBeenCalledWith('proj_123', mockProject);
     });
 
-    it('should call onChatsLoaded callback when chats load', async () => {
-      const onChatsLoaded = vi.fn();
-
-      renderHook(() =>
-        useProject({
-          projectId: 'proj_123',
-          callbacks: { onChatsLoaded },
+    it('requests the first chat page without waiting for the project', async () => {
+      let resolveProject: (project: Project) => void = () => {};
+      vi.mocked(gremlinClient.getProject).mockReturnValue(
+        new Promise(resolve => {
+          resolveProject = resolve;
         })
       );
+      const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(onChatsLoaded).toHaveBeenCalledWith('proj_123', [mockChat]);
-      });
+      expect(gremlinClient.getChats).toHaveBeenCalledWith('proj_123');
+      expect(result.current.project).toBeNull();
+
+      await act(async () => resolveProject(mockProject));
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+      expect(result.current.chats).toEqual([mockChat]);
     });
 
     it('should handle project not found', async () => {
@@ -260,9 +392,8 @@ describe('useProject', () => {
 
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       expect(consoleError).toHaveBeenCalled();
       expect(alerts.showAlert).toHaveBeenCalledWith('Error', 'Failed to load project data');
@@ -275,8 +406,8 @@ describe('useProject', () => {
 
       unmount();
 
-      // Wait a bit to ensure no state updates occur after unmount
-      await new Promise(resolve => setTimeout(resolve, 10));
+      // Drain pending promises to ensure no state updates occur after unmount
+      await flush();
     });
   });
 
@@ -290,11 +421,13 @@ describe('useProject', () => {
         })
       );
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
-      const newChat = await result.current.createNewChat('Hello world');
+      let newChat: Chat | null = null;
+      await act(async () => {
+        newChat = await result.current.createNewChat('Hello world');
+      });
 
       expect(newChat).toMatchObject({
         id: 'chat_new_123',
@@ -303,7 +436,7 @@ describe('useProject', () => {
       });
       // pendingState is no longer set on the chat — the project view fires
       // gremlinClient.startLoop directly after createNewChat returns.
-      expect(newChat?.pendingState).toBeUndefined();
+      expect(newChat!.pendingState).toBeUndefined();
 
       expect(gremlinClient.saveChat).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -312,46 +445,45 @@ describe('useProject', () => {
       );
 
       expect(onChatCreated).toHaveBeenCalledWith('proj_123', newChat);
-
-      // Wait for state update to reflect new chat in array
-      await waitFor(() => {
-        expect(result.current.chats).toContainEqual(newChat);
-      });
+      expect(result.current.chats).toContainEqual(newChat);
     });
 
     it('should truncate long chat names to 50 characters', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       const longMessage = 'A'.repeat(100);
-      const newChat = await result.current.createNewChat(longMessage);
+      let newChat: Chat | null = null;
+      await act(async () => {
+        newChat = await result.current.createNewChat(longMessage);
+      });
 
-      expect(newChat?.name).toHaveLength(50);
-      expect(newChat?.name).toBe('A'.repeat(50));
+      expect(newChat!.name).toHaveLength(50);
+      expect(newChat!.name).toBe('A'.repeat(50));
     });
 
     it('should support model override', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+
+      let newChat: Chat | null = null;
+      await act(async () => {
+        newChat = await result.current.createNewChat('Test', 'api_456', 'claude-3');
       });
 
-      const newChat = await result.current.createNewChat('Test', 'api_456', 'claude-3');
-
-      expect(newChat?.apiDefinitionId).toBe('api_456');
-      expect(newChat?.modelId).toBe('claude-3');
+      expect(newChat!.apiDefinitionId).toBe('api_456');
+      expect(newChat!.modelId).toBe('claude-3');
     });
 
     it('should reject empty messages', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       const newChat = await result.current.createNewChat('   ');
 
@@ -372,9 +504,8 @@ describe('useProject', () => {
 
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       const newChat = await result.current.createNewChat('Test');
 
@@ -397,13 +528,15 @@ describe('useProject', () => {
     it('should handle creation errors gracefully', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       vi.mocked(gremlinClient.saveChat).mockRejectedValueOnce(new Error('Save failed'));
 
-      const newChat = await result.current.createNewChat('Test');
+      let newChat: Chat | null = null;
+      await act(async () => {
+        newChat = await result.current.createNewChat('Test');
+      });
 
       expect(newChat).toBeNull();
       expect(alerts.showAlert).toHaveBeenCalledWith(
@@ -415,17 +548,14 @@ describe('useProject', () => {
     it('should set isCreatingChat during creation', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       expect(result.current.isCreatingChat).toBe(false);
 
-      const createPromise = result.current.createNewChat('Test');
-
-      // Should be true during creation (but hard to test due to speed)
-      // Just verify it returns to false after completion
-      await createPromise;
+      await act(async () => {
+        await result.current.createNewChat('Test');
+      });
 
       expect(result.current.isCreatingChat).toBe(false);
     });
@@ -435,58 +565,66 @@ describe('useProject', () => {
     it('should delete chat from gremlinClient and state', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.chats).toHaveLength(1);
-      });
+      await flush();
+      expect(result.current.chats).toHaveLength(1);
 
-      await result.current.deleteChat('chat_123');
+      await act(async () => {
+        await result.current.deleteChat('chat_123');
+      });
 
       expect(gremlinClient.deleteChat).toHaveBeenCalledWith('chat_123');
-
-      // Wait for state update to reflect deleted chat
-      await waitFor(() => {
-        expect(result.current.chats).toHaveLength(0);
-      });
+      expect(result.current.chats).toHaveLength(0);
     });
 
     it('should handle deletion errors', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       vi.mocked(gremlinClient.deleteChat).mockRejectedValueOnce(new Error('Delete failed'));
 
-      await result.current.deleteChat('chat_123');
+      await act(async () => {
+        await result.current.deleteChat('chat_123');
+      });
 
       expect(alerts.showAlert).toHaveBeenCalledWith('Error', 'Failed to delete chat');
     });
 
     it('keeps both of two quick updates', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
-      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       // Same render, so both calls see the same `project`
       const { updateProject } = result.current;
-      await Promise.all([updateProject({ name: 'Renamed' }), updateProject({ icon: '🦊' })]);
-
-      await waitFor(() => {
-        expect(result.current.project?.name).toBe('Renamed');
-        expect(result.current.project?.icon).toBe('🦊');
+      await act(async () => {
+        await Promise.all([updateProject({ name: 'Renamed' }), updateProject({ icon: '🦊' })]);
       });
+
+      expect(result.current.project?.name).toBe('Renamed');
+      expect(result.current.project?.icon).toBe('🦊');
     });
 
     it('returns true once saved, and false with an alert when the save fails', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
-      await waitFor(() => expect(result.current.isLoading).toBe(false));
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
-      expect(await result.current.updateProject({ name: 'Saved' })).toBe(true);
+      let firstOk = false;
+      await act(async () => {
+        firstOk = await result.current.updateProject({ name: 'Saved' });
+      });
+      expect(firstOk).toBe(true);
 
       mockPatchProject.mockRejectedValueOnce(new Error('offline'));
-      expect(await result.current.updateProject({ name: 'Lost' })).toBe(false);
+      let secondOk = true;
+      await act(async () => {
+        secondOk = await result.current.updateProject({ name: 'Lost' });
+      });
+      expect(secondOk).toBe(false);
       expect(alerts.showAlert).toHaveBeenCalledWith('Project not saved', 'offline');
-      await waitFor(() => expect(result.current.project?.name).toBe('Saved'));
+      expect(result.current.project?.name).toBe('Saved');
     });
 
     it('should do nothing when no project loaded', async () => {
@@ -494,9 +632,8 @@ describe('useProject', () => {
 
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       await result.current.deleteChat('chat_123');
 
@@ -508,89 +645,85 @@ describe('useProject', () => {
     it('should update project with new values', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+
+      await act(async () => {
+        await result.current.updateProject({
+          name: 'Updated Name',
+          temperature: 0.7,
+        });
       });
 
-      await result.current.updateProject({
-        name: 'Updated Name',
-        temperature: 0.7,
-      });
-
-      await waitFor(() => {
-        // Surgical patch: only the changed fields are sent (+ touch), not the
-        // whole project object.
-        expect(mockPatchProject).toHaveBeenCalledWith(
-          'proj_123',
-          expect.objectContaining({
-            name: 'Updated Name',
-            temperature: 0.7,
-          }),
-          { touch: true }
-        );
-        expect(result.current.project?.name).toBe('Updated Name');
-      });
+      // Surgical patch: only the changed fields are sent (+ touch), not the
+      // whole project object.
+      expect(mockPatchProject).toHaveBeenCalledWith(
+        'proj_123',
+        expect.objectContaining({
+          name: 'Updated Name',
+          temperature: 0.7,
+        }),
+        { touch: true }
+      );
+      expect(result.current.project?.name).toBe('Updated Name');
     });
 
     it('should route cleared fields through unset so they cross the wire', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+
+      await act(async () => {
+        await result.current.updateProject({
+          name: 'x',
+          thinkingKeepTurns: undefined,
+          pruneThinkingBeforeApiCall: undefined,
+        });
       });
 
-      await result.current.updateProject({
-        name: 'x',
-        thinkingKeepTurns: undefined,
-        pruneThinkingBeforeApiCall: undefined,
-      });
-
-      await waitFor(() => {
-        expect(mockPatchProject).toHaveBeenCalledWith(
-          'proj_123',
-          expect.objectContaining({ name: 'x' }),
-          {
-            touch: true,
-            unset: expect.arrayContaining(['thinkingKeepTurns', 'pruneThinkingBeforeApiCall']),
-          }
-        );
-      });
+      expect(mockPatchProject).toHaveBeenCalledWith(
+        'proj_123',
+        expect.objectContaining({ name: 'x' }),
+        {
+          touch: true,
+          unset: expect.arrayContaining(['thinkingKeepTurns', 'pruneThinkingBeforeApiCall']),
+        }
+      );
     });
 
     it('should omit unset when no fields are cleared', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
+      await flush();
+      expect(result.current.isLoading).toBe(false);
+
+      await act(async () => {
+        await result.current.updateProject({ name: 'Defined Only' });
       });
 
-      await result.current.updateProject({ name: 'Defined Only' });
-
-      await waitFor(() => {
-        expect(mockPatchProject).toHaveBeenCalledWith(
-          'proj_123',
-          expect.objectContaining({ name: 'Defined Only' }),
-          { touch: true }
-        );
-      });
+      expect(mockPatchProject).toHaveBeenCalledWith(
+        'proj_123',
+        expect.objectContaining({ name: 'Defined Only' }),
+        { touch: true }
+      );
     });
 
     it('should update lastUsedAt timestamp', async () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       const beforeUpdate = new Date();
 
-      await result.current.updateProject({ name: 'New Name' });
-
-      await waitFor(() => {
-        expect(result.current.project?.lastUsedAt.getTime()).toBeGreaterThanOrEqual(
-          beforeUpdate.getTime()
-        );
+      await act(async () => {
+        await result.current.updateProject({ name: 'New Name' });
       });
+
+      expect(result.current.project?.lastUsedAt.getTime()).toBeGreaterThanOrEqual(
+        beforeUpdate.getTime()
+      );
     });
 
     it('should do nothing when no project loaded', async () => {
@@ -598,9 +731,8 @@ describe('useProject', () => {
 
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       await result.current.updateProject({ name: 'New Name' });
 
@@ -618,9 +750,8 @@ describe('useProject', () => {
       );
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       let settled = false;
       const deleting = result.current.deleteProject().then(() => {
@@ -639,9 +770,8 @@ describe('useProject', () => {
       mockDeleteProject.mockRejectedValueOnce(new Error('Delete failed'));
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       await expect(result.current.deleteProject()).rejects.toThrow('Delete failed');
     });
@@ -651,9 +781,8 @@ describe('useProject', () => {
 
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       await result.current.deleteProject();
 
@@ -666,9 +795,8 @@ describe('useProject', () => {
       const { result, rerender } = renderHook(() => useProject({ projectId: 'proj_123' }));
       const initial = result.current;
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
       rerender();
 
       expect(result.current.createNewChat).toBe(initial.createNewChat);
@@ -681,10 +809,11 @@ describe('useProject', () => {
       const { result } = renderHook(() => useProject({ projectId: 'proj_123' }));
       const deleteChatFromFirstRender = result.current.deleteChat;
 
-      await waitFor(() => {
-        expect(result.current.project).not.toBeNull();
+      await flush();
+      expect(result.current.project).not.toBeNull();
+      await act(async () => {
+        await deleteChatFromFirstRender('chat_123');
       });
-      await deleteChatFromFirstRender('chat_123');
 
       expect(gremlinClient.deleteChat).toHaveBeenCalledWith('chat_123');
     });
@@ -696,26 +825,21 @@ describe('useProject', () => {
         initialProps: { projectId: 'proj_123' },
       });
 
-      await waitFor(() => {
-        expect(result.current.isLoading).toBe(false);
-      });
+      await flush();
+      expect(result.current.isLoading).toBe(false);
 
       expect(gremlinClient.getProject).toHaveBeenCalledWith('proj_123');
 
       // Change projectId
       const newProject = { ...mockProject, id: 'proj_456', name: 'New Project' };
       vi.mocked(gremlinClient.getProject).mockResolvedValue(newProject);
-      vi.mocked(gremlinClient.getChats).mockResolvedValue([]);
+      vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats: [] });
 
       rerender({ projectId: 'proj_456' });
 
-      await waitFor(() => {
-        expect(gremlinClient.getProject).toHaveBeenCalledWith('proj_456');
-      });
-
-      await waitFor(() => {
-        expect(result.current.project?.id).toBe('proj_456');
-      });
+      await flush();
+      expect(gremlinClient.getProject).toHaveBeenCalledWith('proj_456');
+      expect(result.current.project?.id).toBe('proj_456');
     });
   });
 });

@@ -1,4 +1,4 @@
-import type { Model, ReasoningEffort } from '../../protocol/types';
+import type { Model, ReasoningEffort, ReasoningSummary } from '../../protocol/types';
 
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   'none',
@@ -97,4 +97,39 @@ export function mapAnthropicEffort(
   const levels = (supportedEfforts ?? []).filter(isAnthropicEffort);
   if (levels.length === 0) return undefined;
   return mapReasoningEffort(effort, levels);
+}
+
+export type AnthropicThinkingDisplay = 'summarized' | 'updates' | 'omitted';
+
+/**
+ * Map the shared `reasoningSummary` setting to Anthropic's `thinking.display`:
+ * - `'detailed'` → `'summarized'`
+ * - `'concise'`  → `'updates'` (requires the `thinking-display-updates-2026-08-18` beta)
+ * - `'omit'`     → `'omitted'`
+ * - `'auto'` / `undefined` → `undefined` (unset; model default applies)
+ */
+export function mapAnthropicThinkingDisplay(
+  summary: ReasoningSummary
+): AnthropicThinkingDisplay | undefined {
+  switch (summary) {
+    case 'detailed':
+      return 'summarized';
+    case 'concise':
+      return 'updates';
+    case 'omit':
+      return 'omitted';
+    case 'auto':
+    case undefined:
+      return undefined;
+  }
+}
+
+/**
+ * Map `reasoningSummary` to OpenAI Responses `reasoning.summary`:
+ * `'omit'` leaves the field unset; `'auto'`, `'concise'`, and `'detailed'` pass through.
+ */
+export function mapOpenAIReasoningSummary(
+  summary: ReasoningSummary
+): 'auto' | 'concise' | 'detailed' | undefined {
+  return summary === 'omit' ? undefined : summary;
 }

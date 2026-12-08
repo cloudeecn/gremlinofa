@@ -167,9 +167,9 @@ export function AttachmentManagerView({ onMenuPress }: AttachmentManagerViewProp
               <div className="mb-4 text-6xl">📎</div>
               <h2 className="mb-2 text-xl font-semibold text-gray-800">No attachments</h2>
               <p className="text-gray-600">
-                Your chats don&apos;t have any image attachments yet.
+                Your chats don&apos;t have any attachments yet.
                 <br />
-                Attachments will appear here after you send messages with images.
+                Attachments will appear here after you send messages with files.
               </p>
             </div>
           </div>

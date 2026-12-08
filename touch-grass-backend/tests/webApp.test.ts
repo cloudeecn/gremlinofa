@@ -24,6 +24,31 @@ const APP_JS = fs.readFileSync(
   'utf8'
 );
 
+/**
+ * Compiled once instead of passing `runScripts: 'outside-only'` to every JSDOM instance, which
+ * would spin up a fresh V8 vm.Context per test. Binds every browser global app.js reads.
+ */
+const runAppJs = new Function(
+  'window',
+  'document',
+  'location',
+  'history',
+  'fetch',
+  'setTimeout',
+  'setInterval',
+  'Notification',
+  APP_JS
+) as (
+  window: Window,
+  document: Document,
+  location: Location,
+  history: History,
+  fetch: unknown,
+  setTimeout: unknown,
+  setInterval: unknown,
+  notification: unknown
+) => void;
+
 const ORIGIN = 'https://grass.example';
 const ADMIN: WebPrincipal = { role: 'admin', username: 'Admin' };
 const SESSION: Session = {
@@ -122,9 +147,8 @@ function settle() {
 function openPage(html: string, options: OpenOptions) {
   const { window } = new JSDOM(html, {
     url: ORIGIN + options.url,
-    runScripts: 'outside-only',
   });
-  // app.js arrives through window.eval below, so the page's own tag goes.
+  // app.js runs through runAppJs below, so the page's own tag goes.
   window.document.querySelectorAll('script').forEach(script => script.remove());
   for (const [key, value] of Object.entries(options.sessionStorage ?? {})) {
     window.sessionStorage.setItem(key, value);
@@ -142,17 +166,29 @@ function openPage(html: string, options: OpenOptions) {
   const scheduled: Array<{ callback: () => void; delay: number }> = [];
   const replies: unknown[] = [];
   const network = { fetches: 0 };
+  const fakeSetTimeout = (callback: () => void, delay = 0) => scheduled.push({ callback, delay });
+  const fakeSetInterval = () => 0;
+  const fakeFetch = async () => {
+    network.fetches += 1;
+    const reply = replies.shift();
+    return { status: 200, ok: true, json: async () => reply };
+  };
   Object.assign(window, {
-    setTimeout: (callback: () => void, delay = 0) => scheduled.push({ callback, delay }),
-    setInterval: () => 0,
-    fetch: async () => {
-      network.fetches += 1;
-      const reply = replies.shift();
-      return { status: 200, ok: true, json: async () => reply };
-    },
+    setTimeout: fakeSetTimeout,
+    setInterval: fakeSetInterval,
+    fetch: fakeFetch,
   });
 
-  window.eval(APP_JS);
+  runAppJs(
+    window as unknown as Window,
+    window.document,
+    window.location,
+    window.history,
+    fakeFetch,
+    fakeSetTimeout,
+    fakeSetInterval,
+    (window as unknown as { Notification?: unknown }).Notification
+  );
 
   return {
     window,

@@ -31,7 +31,7 @@ function parseBase64DataUrlHeader(url: string): DataUrlHeader | null {
   const base64SuffixMatch = /^(.*);base64$/i.exec(header);
   if (!base64SuffixMatch) return null;
   const meta = base64SuffixMatch[1];
-  const match = /^([^;,]+)(?:;[^,]+)*$/.exec(meta);
+  const match = /^([^;,]+)(?:;[^;,]+)*$/.exec(meta);
   if (!match) return null;
   return { mimeType: match[1], payloadStart: commaIndex + 1 };
 }

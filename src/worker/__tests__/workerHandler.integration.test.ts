@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Bridged integration test — wires `WorkerTransport` to `createWorkerHandler`
  * in-process so the full chain is exercised without a real Web Worker:
@@ -12,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { WorkerTransport } from '../../frontend/client/transports/worker';
 import { GremlinClient } from '../../frontend/client/GremlinClient';
 import { createWorkerHandler, type WorkerScope } from '../workerHandler';
@@ -103,9 +105,8 @@ interface TestContext {
 
 /**
  * Stand up the full bridged stack. Uses `{ type: 'local' }` so the worker
- * handler creates an `IndexedDBAdapter` backed by `fake-indexeddb` (wired
- * up by the global test setup). The real `EncryptionCore` + real
- * `UnifiedStorage` run end-to-end.
+ * handler creates an `IndexedDBAdapter` backed by a fresh `fake-indexeddb`
+ * instance. The real `EncryptionCore` + real `UnifiedStorage` run end-to-end.
  */
 async function setup(): Promise<TestContext> {
   const bridge = new BridgedFakeWorker();
@@ -136,6 +137,8 @@ describe('workerHandler (bridged integration)', () => {
   let ctx: TestContext;
 
   beforeEach(async () => {
+    globalThis.indexedDB = new IDBFactory();
+    globalThis.IDBKeyRange = IDBKeyRange;
     ctx = await setup();
   });
 

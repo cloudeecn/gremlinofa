@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Cross-CEK re-encryption with REAL crypto.
  *

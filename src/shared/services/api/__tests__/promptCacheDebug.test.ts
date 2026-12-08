@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import type { Message } from '../../../protocol/types';
 import {
+  findPreviousProviderResponseId,
   isCacheDebugEnabled,
   logCacheUsage,
   probePrefixDivergence,
@@ -50,6 +52,63 @@ describe('promptCacheDebug', () => {
       logCacheUsage('responses_api', undefined, {});
 
       expect(lastPayload(debug)).toMatchObject({ key: '<none>', hitPct: 0 });
+      expect(lastPayload(debug)).not.toHaveProperty('diagnostics');
+    });
+
+    it('includes diagnostics in the log payload when present', () => {
+      logCacheUsage('anthropic', KEY, {
+        inputTokens: 500,
+        cacheReadTokens: 0,
+        cacheDiagnostics: {
+          status: 'miss',
+          reason: 'system_changed',
+          missedTokens: 450,
+          comparedToId: 'msg_01',
+        },
+      });
+
+      expect(lastPayload(debug)).toMatchObject({
+        diagnostics: {
+          status: 'miss',
+          reason: 'system_changed',
+          missedTokens: 450,
+          comparedToId: 'msg_01',
+        },
+      });
+    });
+  });
+
+  describe('findPreviousProviderResponseId', () => {
+    const mkMsg = (
+      id: string,
+      role: 'user' | 'assistant',
+      modelFamily?: Message<unknown>['content']['modelFamily'],
+      providerResponseId?: string
+    ): Message<unknown> => ({
+      id,
+      role,
+      content: { type: 'text', content: 'hi', modelFamily },
+      timestamp: new Date(0),
+      ...(providerResponseId ? { metadata: { providerResponseId } } : {}),
+    });
+
+    it('returns the most recent matching own-family assistant providerResponseId', () => {
+      const messages = [
+        mkMsg('u1', 'user'),
+        mkMsg('a1', 'assistant', 'anthropic', 'msg_old'),
+        mkMsg('u2', 'user'),
+        mkMsg('a2', 'assistant', 'responses_api', 'resp_other'),
+        mkMsg('a3', 'assistant', 'anthropic', 'msg_latest'),
+        mkMsg('a4', 'assistant', 'anthropic'),
+        mkMsg('u3', 'user'),
+      ];
+      expect(findPreviousProviderResponseId(messages, 'anthropic')).toBe('msg_latest');
+      expect(findPreviousProviderResponseId(messages, 'responses_api')).toBe('resp_other');
+    });
+
+    it('returns undefined when no matching prior response ID exists', () => {
+      const messages = [mkMsg('u1', 'user'), mkMsg('a1', 'assistant', 'chatgpt', 'chatcmpl_1')];
+      expect(findPreviousProviderResponseId(messages, 'anthropic')).toBeUndefined();
     });
   });
 

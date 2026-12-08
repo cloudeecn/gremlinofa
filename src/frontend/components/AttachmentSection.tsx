@@ -7,6 +7,7 @@
 import { memo, useEffect, useRef } from 'react';
 import type { AttachmentSection as AttachmentSectionType } from '../../shared/protocol/types';
 import type { AttachmentWithData } from '../hooks/useAttachmentManager';
+import AttachmentTile from './AttachmentTile';
 
 // Callbacks take the chatId so the parent can pass one stable function to every
 // section; an inline closure per section would recreate each IntersectionObserver
@@ -139,26 +140,25 @@ export const AttachmentSection = memo(function AttachmentSection({
             ))}
           </div>
         ) : (
-          // Actual thumbnails
+          // Actual tiles
           <div className="grid grid-cols-4 gap-2 sm:grid-cols-6 md:grid-cols-8 lg:grid-cols-10">
             {section.attachments.map(att => {
-              const data = loadedDataMap.get(att.id);
+              const loadedAttachment = loadedDataMap.get(att.id);
               const isSelected = selectedIds.has(att.id);
+              const dateLabel = att.timestamp.toLocaleDateString();
+              const tileTitle = loadedAttachment?.filename
+                ? `${loadedAttachment.filename} · ${dateLabel}`
+                : `Attachment from ${dateLabel}`;
 
               return (
                 <button
                   key={att.id}
                   onClick={() => onToggleSelection(att.id)}
                   className={`relative aspect-square overflow-hidden rounded-lg focus:ring-2 focus:ring-blue-500 focus:ring-offset-1 focus:outline-none ${isSelected ? 'ring-2 ring-blue-500 ring-offset-1' : 'hover:ring-2 hover:ring-gray-300'} `}
-                  title={`Attachment from ${att.timestamp.toLocaleDateString()}`}
+                  title={tileTitle}
                 >
-                  {data ? (
-                    <img
-                      src={`data:${data.mimeType};base64,${data.data}`}
-                      alt="Attachment"
-                      className="h-full w-full object-cover"
-                      loading="lazy"
-                    />
+                  {loadedAttachment ? (
+                    <AttachmentTile attachment={loadedAttachment} variant="manager" />
                   ) : (
                     <div className="flex h-full w-full items-center justify-center bg-gray-100">
                       <span className="text-xs text-gray-400">?</span>

@@ -5,16 +5,18 @@ import { useApiDefinitions } from '../../hooks/useApp';
 import { showAlert, showConfirm, showDestructiveConfirm } from '../../lib/alerts';
 import { formatTokenGroup, messagePreviewLine, userMessageText } from '../../lib/messageFormatters';
 import { clearDraft, useDraftPersistence } from '../../hooks/useDraftPersistence';
-import { useImageDropZone } from '../../hooks/useImageDropZone';
+import { useFileDropZone } from '../../hooks/useFileDropZone';
 import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useStableCallback } from '../../hooks/useStableCallback';
 import { useViewOptions } from '../../hooks/useViewOptions';
-import { processImages } from '../../lib/imageProcessor';
+import { processAttachments } from '../../lib/attachmentProcessor';
 import { gremlinClient } from '../../client';
 import { getApiDefinitionIcon } from '../../lib/apiTypeUtils';
 import { hookFilePath, hookNameFromPath, hooksDir } from '../../lib/dummyHook';
+import { attachmentByteSize, MAX_ATTACHMENTS } from '../../../shared/protocol/attachments';
 import { hasChatAgentOverrides } from '../../../shared/protocol/types';
-import type { CarriedInjection, MessageAttachment } from '../../../shared/protocol/types';
+import type { APIType, CarriedInjection, MessageAttachment } from '../../../shared/protocol/types';
+import { canUseAgy } from '../../../shared/protocol/apiDefinition';
 import { carriesFiles, extractCarriedInjection } from '../../../shared/protocol/carriedInjection';
 import ModelSelector from '../project/ModelSelector';
 import ChatSettingsPanel from './ChatSettingsPanel';
@@ -30,6 +32,9 @@ import MinionChatView from './MinionChatView';
 import { MinionChatOverlayContext } from './MinionChatOverlayContext';
 
 const ignoreClose = () => {};
+/** agy chats are append-only (agy can't rewind its conversation); forking still works. */
+const AGY_CHAT_ACTIONS: ReadonlySet<MessageAction> = new Set(['fork']);
+const AGY_ONLY: readonly APIType[] = ['agy'];
 
 interface ChatViewProps {
   chatId: string;
@@ -81,7 +86,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
   // is deleted until the edit is sent
   const [editing, setEditing] = useState<{ messageId: string; preview: string } | null>(null);
 
-  const { isDragging, dropZoneProps } = useImageDropZone(files =>
+  const { isDragging, dropZoneProps } = useFileDropZone(files =>
     chatInputRef.current?.addFiles(files)
   );
 
@@ -272,26 +277,33 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     });
   };
 
-  // Process files immediately when added (fixes performance with large HDR images)
+  // Process files immediately when added (fixes performance with large images/files)
   const handleFilesAdded = useCallback(
     async (files: File[]) => {
       setIsProcessingAttachments(true);
       try {
-        const result = await processImages(files, 10 - attachments.length);
+        const existingBytes = attachments.reduce((sum, att) => sum + attachmentByteSize(att), 0);
+        const processed = await processAttachments(files, {
+          maxAttachments: MAX_ATTACHMENTS - attachments.length,
+          existingBytes,
+        });
 
-        if (result.errors.length > 0) {
-          showAlert('Image Processing Error', result.errors.join('\n'));
+        if (processed.errors.length > 0) {
+          showAlert('Attachment Error', processed.errors.join('\n'));
         }
 
-        if (result.attachments.length > 0) {
-          setAttachments(prev => [...prev, ...result.attachments]);
-          console.debug('[ChatView] Processed and added attachments:', result.attachments.length);
+        if (processed.attachments.length > 0) {
+          setAttachments(prev => [...prev, ...processed.attachments]);
+          console.debug(
+            '[ChatView] Processed and added attachments:',
+            processed.attachments.length
+          );
         }
       } finally {
         setIsProcessingAttachments(false);
       }
     },
-    [attachments.length]
+    [attachments]
   );
 
   // Remove attachment by ID
@@ -488,7 +500,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
 
   return (
     <MinionChatOverlayContext.Provider value={minionChatOverlay}>
-      {/* The whole view takes dropped images, so a drop a few pixels off the
+      {/* The whole view takes dropped files, so a drop a few pixels off the
           composer doesn't navigate the browser to the file */}
       <div className="relative flex h-full flex-col bg-white" {...dropZoneProps}>
         {/* Header with safe area */}
@@ -653,12 +665,14 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
         <MessageList
           ref={messageListRef}
           messages={messages}
+          chatId={chatId}
           onAction={handleMessageAction}
           isLoading={isLoading}
           streamingGroups={streamingGroups}
           currentApiDefId={currentApiDefId}
           currentModelId={currentModelId}
           isClaudeAgentChat={!!chat?.claudeAgentSessionId}
+          actions={chat?.agySessionId || chat?.agyForkFromSessionId ? AGY_CHAT_ACTIONS : undefined}
           pendingToolCount={unresolvedToolCalls?.length}
           onPendingToolReject={handlePendingToolReject}
           onPendingToolAccept={handlePendingToolAccept}
@@ -762,7 +776,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           attachments={attachments}
           onFilesAdded={handleFilesAdded}
           onRemoveAttachment={handleRemoveAttachment}
-          maxAttachments={10}
+          maxAttachments={MAX_ATTACHMENTS}
           isProcessing={isProcessingAttachments}
           showSendSpinner={loopPhase === 'pending'}
           hasPendingToolCalls={!editing && !!unresolvedToolCalls && unresolvedToolCalls.length > 0}
@@ -783,6 +797,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
             onSelect={handleModelSelect}
             title="Configure Chat"
             showResetOption={true}
+            excludedApiTypes={chat && !canUseAgy(chat, messages) ? AGY_ONLY : undefined}
           />
         )}
 
@@ -885,7 +900,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
 
         {isDragging && (
           <div className="pointer-events-none absolute inset-0 z-[60] flex items-center justify-center border-4 border-dashed border-blue-400 bg-blue-50/80 text-lg font-medium text-blue-700">
-            Drop images to attach
+            Drop files to attach
           </div>
         )}
       </div>

@@ -1,9 +1,8 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { RemoteVfsAdapter } from '../../../shared/services/vfs/RemoteVfsAdapter';
 
-// Mock fetch globally
 const mockFetch = vi.fn();
-vi.stubGlobal('fetch', mockFetch);
 
 function jsonResponse(data: unknown, status = 200) {
   return Promise.resolve({
@@ -39,12 +38,17 @@ describe('RemoteVfsAdapter', () => {
 
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.stubGlobal('fetch', mockFetch);
     adapter = new RemoteVfsAdapter({
       baseUrl: 'http://localhost:3003',
       userId: 'testuser',
       password: 'pass',
       projectId: 'proj1',
     });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
   });
 
   describe('readDir', () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { renderHook, waitFor, act } from '@testing-library/react';
+import { renderHook, act } from '@testing-library/react';
 import { LIVE_REFRESH_MS, useMinionChat } from '../useMinionChat';
 import type { MinionChat, Message } from '../../../shared/protocol/types';
 
@@ -48,6 +48,8 @@ const mockMessages: Message<unknown>[] = [
   },
 ];
 
+const flush = () => act(async () => {});
+
 describe('useMinionChat', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -62,7 +64,8 @@ describe('useMinionChat', () => {
     // Initially loading
     expect(result.current.isLoading).toBe(true);
 
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.minionChat).toEqual(mockMinionChat);
     expect(result.current.messages).toEqual(mockMessages);
@@ -75,7 +78,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue([]);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.tokenUsage).toEqual({
       input: 5000,
@@ -97,7 +101,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue([]);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.tokenUsage.reasoning).toBeUndefined();
     expect(result.current.tokenUsage.cacheCreation).toBeUndefined();
@@ -109,7 +114,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue([]);
 
     const { result } = renderHook(() => useMinionChat('nonexistent'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.minionChat).toBeNull();
     expect(result.current.messages).toEqual([]);
@@ -122,7 +128,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.deleteSingleMessage).mockResolvedValue(undefined);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
     expect(result.current.messages).toHaveLength(2);
 
     await act(async () => {
@@ -139,7 +146,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue(mockMessages);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     await act(async () => {
       await result.current.deleteMessage('nonexistent');
@@ -155,7 +163,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.deleteMessageAndAfter).mockResolvedValue(undefined);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
     expect(result.current.messages).toHaveLength(2);
 
     await act(async () => {
@@ -172,7 +181,8 @@ describe('useMinionChat', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue(mockMessages);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     await act(async () => {
       await result.current.rollbackToMessage('msg_2');
@@ -313,7 +323,8 @@ describe('useMinionChat remote (human) minion', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue(mockMessages);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.isRemote).toBe(true);
   });
@@ -323,7 +334,8 @@ describe('useMinionChat remote (human) minion', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue(mockMessages);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     expect(result.current.isRemote).toBe(false);
   });
@@ -333,7 +345,8 @@ describe('useMinionChat remote (human) minion', () => {
     vi.mocked(gremlinClient.getMinionMessages).mockResolvedValue(mockMessages);
 
     const { result } = renderHook(() => useMinionChat('mc_1'));
-    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    await flush();
+    expect(result.current.isLoading).toBe(false);
 
     await act(async () => {
       await result.current.deleteMessage('msg_1');

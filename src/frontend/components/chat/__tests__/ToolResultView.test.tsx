@@ -321,26 +321,52 @@ describe('ToolResultView', () => {
     });
 
     it('copies JSON to clipboard on button click', async () => {
+      const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       const mockClipboard = { writeText: vi.fn().mockResolvedValue(undefined) };
-      Object.assign(navigator, { clipboard: mockClipboard });
+      Object.defineProperty(navigator, 'clipboard', {
+        value: mockClipboard,
+        writable: true,
+        configurable: true,
+      });
 
-      renderWithOverlay(<ToolResultView block={complexBlock} />);
-      fireEvent.click(screen.getByRole('button', { name: /🤖/ }));
-      fireEvent.click(screen.getByText('📋 Copy JSON'));
+      try {
+        renderWithOverlay(<ToolResultView block={complexBlock} />);
+        fireEvent.click(screen.getByRole('button', { name: /🤖/ }));
+        fireEvent.click(screen.getByText('📋 Copy JSON'));
 
-      expect(mockClipboard.writeText).toHaveBeenCalledWith(JSON.stringify(complexBlock, null, 2));
+        expect(mockClipboard.writeText).toHaveBeenCalledWith(JSON.stringify(complexBlock, null, 2));
+      } finally {
+        if (originalClipboard) {
+          Object.defineProperty(navigator, 'clipboard', originalClipboard);
+        } else {
+          delete (navigator as { clipboard?: unknown }).clipboard;
+        }
+      }
     });
 
     it('handles clipboard error gracefully', () => {
+      const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
       const mockClipboard = {
         writeText: vi.fn().mockRejectedValue(new Error('denied')),
       };
-      Object.assign(navigator, { clipboard: mockClipboard });
+      Object.defineProperty(navigator, 'clipboard', {
+        value: mockClipboard,
+        writable: true,
+        configurable: true,
+      });
 
-      renderWithOverlay(<ToolResultView block={complexBlock} />);
-      fireEvent.click(screen.getByRole('button', { name: /🤖/ }));
+      try {
+        renderWithOverlay(<ToolResultView block={complexBlock} />);
+        fireEvent.click(screen.getByRole('button', { name: /🤖/ }));
 
-      expect(() => fireEvent.click(screen.getByText('📋 Copy JSON'))).not.toThrow();
+        expect(() => fireEvent.click(screen.getByText('📋 Copy JSON'))).not.toThrow();
+      } finally {
+        if (originalClipboard) {
+          Object.defineProperty(navigator, 'clipboard', originalClipboard);
+        } else {
+          delete (navigator as { clipboard?: unknown }).clipboard;
+        }
+      }
     });
 
     it('hides View Chat when no chatId', () => {
@@ -634,6 +660,39 @@ describe('ToolResultView', () => {
         // No file bars rendered
         expect(screen.queryByText('📄')).not.toBeInTheDocument();
       });
+    });
+  });
+
+  describe('model delivery badge', () => {
+    const delivered = (modelDelivery: ToolResultRenderBlock['modelDelivery']) =>
+      render(
+        <ToolResultView
+          block={{
+            type: 'tool_result',
+            tool_use_id: 'tool_1',
+            name: 'echo',
+            content: 'full',
+            modelDelivery,
+          }}
+        />
+      );
+
+    it('says the model read only part of a paged result', () => {
+      delivered({ status: 'partial', detail: '2 of 4 parts, 19,600 of 30,000 bytes' });
+      expect(
+        screen.getByText(
+          'The model read only part of this result. (2 of 4 parts, 19,600 of 30,000 bytes)'
+        )
+      ).toBeInTheDocument();
+    });
+
+    it('warns when the model got something else in place of the result', () => {
+      delivered({ status: 'replaced' });
+      expect(
+        screen.getByText(
+          'The model received a notice instead of this result — it may have acted on incomplete data.'
+        )
+      ).toBeInTheDocument();
     });
   });
 });

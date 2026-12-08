@@ -1,4 +1,4 @@
-import { act, renderHook, waitFor } from '@testing-library/react';
+import { act, renderHook } from '@testing-library/react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { useVirtualScroll } from '../useVirtualScroll';
 import type { RefObject } from 'react';
@@ -34,8 +34,11 @@ describe('useVirtualScroll', () => {
     );
   };
 
-  /** Register an element and move it out of the outer zone, waiting for the flush */
-  const registerAndHide = async (
+  const originalIO = global.IntersectionObserver;
+  const originalRO = global.ResizeObserver;
+
+  /** Register an element and move it out of the outer zone, then flush the batch interval */
+  const registerAndHide = (
     result: { current: ReturnType<typeof useVirtualScroll> },
     messageId: string
   ) => {
@@ -43,7 +46,8 @@ describe('useVirtualScroll', () => {
     act(() => result.current.registerMessage(messageId, element));
     fireEntry(getOuterObserver(), element, true); // initial detection
     fireEntry(getOuterObserver(), element, false); // scrolled far away
-    await waitFor(() => expect(result.current.hiddenMessageIds.has(messageId)).toBe(true));
+    act(() => vi.advanceTimersByTime(250));
+    expect(result.current.hiddenMessageIds.has(messageId)).toBe(true);
     return element;
   };
 
@@ -55,6 +59,7 @@ describe('useVirtualScroll', () => {
   };
 
   beforeEach(() => {
+    vi.useFakeTimers();
     capturedObservers = [];
     resizeCallbacks = [];
     containerHeight = 800;
@@ -99,6 +104,8 @@ describe('useVirtualScroll', () => {
   afterEach(() => {
     vi.clearAllMocks();
     vi.useRealTimers();
+    global.IntersectionObserver = originalIO;
+    global.ResizeObserver = originalRO;
   });
 
   describe('Basic Functionality', () => {
@@ -229,13 +236,12 @@ describe('useVirtualScroll', () => {
   });
 
   describe('Hiding via Outer Observer', () => {
-    it('hides elements leaving the outer zone', async () => {
+    it('hides elements leaving the outer zone', () => {
       const { result } = renderHook(() => useVirtualScroll(mockScrollContainerRef));
-      await registerAndHide(result, 'msg-1');
+      registerAndHide(result, 'msg-1');
     });
 
-    it('never hides a message that was only detected inside the buffer', async () => {
-      vi.useFakeTimers();
+    it('never hides a message that was only detected inside the buffer', () => {
       const { result } = renderHook(() => useVirtualScroll(mockScrollContainerRef));
 
       const mockElement = document.createElement('div');
@@ -249,19 +255,20 @@ describe('useVirtualScroll', () => {
   });
 
   describe('Showing via Inner Observer', () => {
-    it('shows a hidden element again when it enters the inner zone', async () => {
+    it('shows a hidden element again when it enters the inner zone', () => {
       const { result } = renderHook(() => useVirtualScroll(mockScrollContainerRef));
-      const element = await registerAndHide(result, 'msg-1');
+      const element = registerAndHide(result, 'msg-1');
 
       fireEntry(getInnerObserver(), element, true);
-      await waitFor(() => expect(result.current.hiddenMessageIds.has('msg-1')).toBe(false));
+      act(() => vi.advanceTimersByTime(250));
+      expect(result.current.hiddenMessageIds.has('msg-1')).toBe(false);
     });
 
-    it('should handle multiple elements entering inner zone', async () => {
+    it('should handle multiple elements entering inner zone', () => {
       const { result } = renderHook(() => useVirtualScroll(mockScrollContainerRef));
-      const el1 = await registerAndHide(result, 'msg-1');
-      const el2 = await registerAndHide(result, 'msg-2');
-      const el3 = await registerAndHide(result, 'msg-3');
+      const el1 = registerAndHide(result, 'msg-1');
+      const el2 = registerAndHide(result, 'msg-2');
+      const el3 = registerAndHide(result, 'msg-3');
       expect(result.current.hiddenMessageIds.size).toBe(3);
 
       getInnerObserver().callback(
@@ -273,7 +280,8 @@ describe('useVirtualScroll', () => {
         {} as IntersectionObserver
       );
 
-      await waitFor(() => expect(result.current.hiddenMessageIds.size).toBe(0));
+      act(() => vi.advanceTimersByTime(250));
+      expect(result.current.hiddenMessageIds.size).toBe(0);
     });
   });
 
@@ -340,9 +348,9 @@ describe('useVirtualScroll', () => {
   });
 
   describe('Unregistering', () => {
-    it('forgets height, hidden flag and initialization of an unmounted message', async () => {
+    it('forgets height, hidden flag and initialization of an unmounted message', () => {
       const { result } = renderHook(() => useVirtualScroll(mockScrollContainerRef));
-      await registerAndHide(result, 'msg-1');
+      registerAndHide(result, 'msg-1');
       result.current.measureHeight('msg-1', 150);
 
       act(() => result.current.registerMessage('msg-1', null));
@@ -355,7 +363,8 @@ describe('useVirtualScroll', () => {
       act(() => result.current.registerMessage('msg-1', newElement));
       fireEntry(getOuterObserver(), newElement, true);
       fireEntry(getOuterObserver(), newElement, false);
-      await waitFor(() => expect(result.current.hiddenMessageIds.has('msg-1')).toBe(true));
+      act(() => vi.advanceTimersByTime(250));
+      expect(result.current.hiddenMessageIds.has('msg-1')).toBe(true);
     });
 
     it('drops pending updates for an unmounted message', () => {
@@ -394,12 +403,12 @@ describe('useVirtualScroll', () => {
       });
     });
 
-    it('un-hides everything and re-classifies when resetKey changes', async () => {
+    it('un-hides everything and re-classifies when resetKey changes', () => {
       const { result, rerender } = renderHook(
         ({ resetKey }) => useVirtualScroll(mockScrollContainerRef, 5, resetKey),
         { initialProps: { resetKey: 'a' } }
       );
-      const element = await registerAndHide(result, 'msg-1');
+      const element = registerAndHide(result, 'msg-1');
 
       rerender({ resetKey: 'b' });
 
@@ -408,7 +417,8 @@ describe('useVirtualScroll', () => {
       // Fresh classification: first outer detection counts as initial again
       fireEntry(getOuterObserver(), element, true);
       fireEntry(getOuterObserver(), element, false);
-      await waitFor(() => expect(result.current.hiddenMessageIds.has('msg-1')).toBe(true));
+      act(() => vi.advanceTimersByTime(250));
+      expect(result.current.hiddenMessageIds.has('msg-1')).toBe(true);
     });
   });
 

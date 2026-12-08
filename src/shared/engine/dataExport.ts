@@ -71,14 +71,10 @@ export async function* streamExportCSVLines(
   console.debug('[DataExport] Starting streaming data export...');
 
   // Yield CSV header
-  yield buildCSVLine([
-    'tableName',
-    'id',
-    'encryptedData',
-    'timestamp',
-    'parentId',
-    'unencryptedData',
-  ]) + '\n';
+  yield (
+    buildCSVLine(['tableName', 'id', 'encryptedData', 'timestamp', 'parentId', 'unencryptedData']) +
+    '\n'
+  );
 
   // Stream records from each table using exportPaginated()
   for (const table of EXPORT_TABLES) {

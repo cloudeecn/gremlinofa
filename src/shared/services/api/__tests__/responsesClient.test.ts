@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import type { MockedClass } from 'vitest';
 import { ResponsesClient } from '../responsesClient';
+import type { StreamResult } from '../baseClient';
 import type { APIDefinition, Message } from '../../../protocol/types';
 import type { UnifiedStorage } from '../../storage/unifiedStorage';
 import OpenAI from 'openai';
@@ -95,7 +96,7 @@ describe('ResponsesClient', () => {
       expect(models.map(m => m.id)).toContain('custom-model');
     });
 
-    it('should handle network error in model discovery', async () => {
+    it('should propagate network error in model discovery', async () => {
       const mockClient = {
         models: {
           list: vi.fn().mockRejectedValue(new Error('Network error')),
@@ -106,18 +107,8 @@ describe('ResponsesClient', () => {
         return mockClient as any;
       });
 
-      // The client may either throw or return fallback models depending on implementation
-      // Just verify it doesn't crash unexpectedly
-      try {
-        const models = await client.discoverModels(mockApiDefinition);
-        // If it returns models, verify they're valid
-        if (models.length > 0) {
-          expect(models[0].apiType).toBe('responses_api');
-        }
-      } catch (e) {
-        // If it throws, that's also acceptable behavior
-        expect(e).toBeInstanceOf(Error);
-      }
+      await expect(client.discoverModels(mockApiDefinition)).rejects.toThrow('Network error');
+      expect(mockClient.models.list).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -310,6 +301,48 @@ describe('ResponsesClient', () => {
         expect.objectContaining({ signal: expect.any(AbortSignal) })
       );
       expect(mockClient.responses.stream).not.toHaveBeenCalled();
+    });
+
+    it("keeps the provider's message on a missing-scope 401", async () => {
+      const mockClient = {
+        responses: {
+          stream: vi.fn().mockImplementation(() => {
+            throw {
+              status: 401,
+              message:
+                '401 You have insufficient permissions for this operation. Missing scopes: api.responses.write.',
+            };
+          }),
+        },
+      };
+      (OpenAI as MockedClass<typeof OpenAI>).mockImplementation(function (this: any) {
+        return mockClient as any;
+      });
+
+      const generator = client.sendMessageStream(
+        [
+          {
+            id: 'msg1',
+            role: 'user',
+            content: { type: 'text', content: 'Hello' },
+            timestamp: new Date(),
+          },
+        ],
+        'gpt-4o',
+        mockApiDefinition,
+        {
+          maxTokens: 2048,
+          enableReasoning: false,
+          reasoningBudgetTokens: 2048,
+          signal: new AbortController().signal,
+        }
+      );
+      let step = await generator.next();
+      while (!step.done) step = await generator.next();
+
+      expect(step.value.error?.status).toBe(401);
+      expect(step.value.error?.message).toContain('Missing scopes: api.responses.write');
+      expect(step.value.error?.message).not.toContain('Invalid API key');
     });
 
     it('should handle errors gracefully', async () => {
@@ -1199,6 +1232,21 @@ describe('ResponsesClient', () => {
       const request = await captureRequest({ id: 'gpt-5', apiType: 'responses_api' }, false);
 
       expect(request.tools).toBeUndefined();
+      expect(request.include).not.toContain('web_search_call.action.sources');
+    });
+
+    it('asks for search sources on the OpenAI endpoint', async () => {
+      const request = await captureRequest({ id: 'gpt-5', apiType: 'responses_api' }, true);
+
+      expect(request.include).toContain('web_search_call.action.sources');
+    });
+
+    it('does not ask a compatible vendor for search sources', async () => {
+      mockApiDefinition.baseUrl = 'https://api.x.ai/v1';
+      const request = await captureRequest({ id: 'grok-4', apiType: 'responses_api' }, true);
+
+      expect(request.tools).toEqual([{ type: 'web_search' }]);
+      expect(request.include).not.toContain('web_search_call.action.sources');
     });
   });
 
@@ -1423,6 +1471,448 @@ describe('ResponsesClient', () => {
         ]);
 
         expect(request.input.some((it: any) => it.type === 'reasoning')).toBe(false);
+      });
+    });
+  });
+
+  describe('multi-type attachments and context tidy', () => {
+    it('maps all five AttachmentKinds and legacy attachments without filename', async () => {
+      const messages: Message<OpenAI.Responses.ResponseInputItem[]>[] = [
+        {
+          id: 'u1',
+          role: 'user',
+          content: { type: 'text', content: 'Inspect all' },
+          attachments: [
+            { id: 'img1', type: 'image', mimeType: 'image/png', data: 'IMG_B64' },
+            {
+              id: 'doc1',
+              type: 'document',
+              mimeType: 'application/pdf',
+              data: 'PDF_B64',
+              filename: 'spec.pdf',
+            },
+            {
+              id: 'txt1',
+              type: 'text',
+              mimeType: 'text/typescript',
+              data: 'Y29uc3QgeCA9IDE7',
+              filename: 'app.ts',
+            },
+            {
+              id: 'aud1',
+              type: 'audio',
+              mimeType: 'audio/mpeg',
+              data: 'MP3_B64',
+              filename: 'note.mp3',
+            },
+            {
+              id: 'aud2',
+              type: 'audio',
+              mimeType: 'audio/x-wav',
+              data: 'WAV_B64',
+            },
+            {
+              id: 'vid1',
+              type: 'video',
+              mimeType: 'video/mp4',
+              data: 'VID_B64',
+              filename: 'clip.mp4',
+            },
+            {
+              id: 'doc_legacy',
+              type: 'document',
+              mimeType: 'application/pdf',
+              data: 'LEGACY_PDF',
+            },
+          ],
+          timestamp: new Date(0),
+        },
+      ];
+
+      const built = await client.buildRequest(messages, 'gpt-5', mockApiDefinition, {
+        maxTokens: 1024,
+        enableReasoning: false,
+        reasoningBudgetTokens: 0,
+        signal: new AbortController().signal,
+      });
+
+      const userInput = (built.params.input as Array<{ role?: string; content?: unknown[] }>)[0];
+      expect(userInput.content).toEqual([
+        { type: 'input_image', image_url: 'data:image/png;base64,IMG_B64' },
+        {
+          type: 'input_file',
+          filename: 'spec.pdf',
+          file_data: 'data:application/pdf;base64,PDF_B64',
+        },
+        {
+          type: 'input_file',
+          filename: 'app.ts',
+          file_data: 'data:text/typescript;base64,Y29uc3QgeCA9IDE7',
+        },
+        { type: 'input_audio', input_audio: { data: 'MP3_B64', format: 'mp3' } },
+        { type: 'input_audio', input_audio: { data: 'WAV_B64', format: 'wav' } },
+        {
+          type: 'input_file',
+          filename: 'clip.mp4',
+          file_data: 'data:video/mp4;base64,VID_B64',
+        },
+        {
+          type: 'input_file',
+          filename: 'doc_legacy.pdf',
+          file_data: 'data:application/pdf;base64,LEGACY_PDF',
+        },
+        { type: 'input_text', text: 'Inspect all' },
+      ]);
+    });
+
+    it('preserves attachment-only user messages through thinking pruning and checkpoint tidying', async () => {
+      const tidyDef: APIDefinition = {
+        ...mockApiDefinition,
+        advancedSettings: { pruneThinking: true, pruneEmptyText: true },
+      };
+      const messages: Message<OpenAI.Responses.ResponseInputItem[]>[] = [
+        {
+          id: 'u1',
+          role: 'user',
+          content: { type: 'text', content: '' },
+          attachments: [
+            {
+              id: 'doc1',
+              type: 'document',
+              mimeType: 'application/pdf',
+              data: 'PDF_B64',
+              filename: 'first.pdf',
+            },
+          ],
+          timestamp: new Date(0),
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          content: { type: 'text', content: 'Got first' },
+          timestamp: new Date(0),
+        },
+        {
+          id: 'u2',
+          role: 'user',
+          content: { type: 'text', content: '' },
+          attachments: [
+            {
+              id: 'txt2',
+              type: 'text',
+              mimeType: 'text/plain',
+              data: 'aGVsbG8=',
+              filename: 'second.txt',
+            },
+          ],
+          timestamp: new Date(0),
+        },
+        {
+          id: 'a2',
+          role: 'assistant',
+          content: { type: 'text', content: 'Got second' },
+          timestamp: new Date(0),
+        },
+        {
+          id: 'u3',
+          role: 'user',
+          content: { type: 'text', content: 'Compare' },
+          timestamp: new Date(0),
+        },
+      ];
+
+      const built = await client.buildRequest(messages, 'gpt-5', tidyDef, {
+        maxTokens: 1024,
+        enableReasoning: false,
+        reasoningBudgetTokens: 0,
+        checkpointMessageId: 'a1',
+        tidyToolNames: new Set(['filesystem']),
+        pruneThinkingKeepTurns: 1,
+        signal: new AbortController().signal,
+      });
+
+      const input = built.params.input as Array<{ role?: string; content?: unknown }>;
+      expect(input).toHaveLength(5);
+      expect(input[0]).toEqual({
+        role: 'user',
+        content: [
+          {
+            type: 'input_file',
+            filename: 'first.pdf',
+            file_data: 'data:application/pdf;base64,PDF_B64',
+          },
+        ],
+      });
+      expect(input[2]).toEqual({
+        role: 'user',
+        content: [
+          {
+            type: 'input_file',
+            filename: 'second.txt',
+            file_data: 'data:text/plain;base64,aGVsbG8=',
+          },
+        ],
+      });
+    });
+  });
+
+  describe('GPT prompt-cache breakpoints, TTL, diagnostics, and omit summary', () => {
+    const mkUser = (
+      id: string,
+      content: string
+    ): Message<OpenAI.Responses.ResponseInputItem[]> => ({
+      id,
+      role: 'user',
+      content: { type: 'text', content },
+      timestamp: new Date(0),
+    });
+    const mkAsst = (
+      id: string,
+      content: string,
+      providerResponseId?: string
+    ): Message<OpenAI.Responses.ResponseInputItem[]> => ({
+      id,
+      role: 'assistant',
+      content: {
+        type: 'text',
+        content,
+        modelFamily: 'responses_api',
+        fullContent: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: content }],
+          } as unknown as OpenAI.Responses.ResponseInputItem,
+        ],
+      },
+      ...(providerResponseId ? { metadata: { providerResponseId } } : {}),
+      timestamp: new Date(0),
+    });
+    const mkToolResult = (
+      id: string,
+      callId: string,
+      output: string
+    ): Message<OpenAI.Responses.ResponseInputItem[]> => ({
+      id,
+      role: 'user',
+      content: {
+        type: 'text',
+        content: '',
+        modelFamily: 'responses_api',
+        toolResults: [{ type: 'tool_result', tool_use_id: callId, content: output }],
+      },
+      timestamp: new Date(0),
+    });
+
+    const baseOpts = {
+      maxTokens: 1024,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      signal: new AbortController().signal,
+    };
+
+    const hasBreakpoint = (item: unknown): boolean => {
+      if (!item || typeof item !== 'object') return false;
+      const rec = item as { content?: unknown; output?: unknown };
+      const parts = Array.isArray(rec.content)
+        ? rec.content
+        : Array.isArray(rec.output)
+          ? rec.output
+          : [];
+      return parts.some(
+        p =>
+          typeof p === 'object' &&
+          p !== null &&
+          (p as { prompt_cache_breakpoint?: unknown }).prompt_cache_breakpoint !== undefined
+      );
+    };
+
+    it('maps reasoningSummary: omit to undefined for OpenAI Responses', async () => {
+      mockGetModel.mockResolvedValueOnce({
+        id: 'gpt-5.6',
+        apiType: 'responses_api',
+        supportedReasoningEfforts: ['low', 'medium', 'high'],
+      });
+      const built = await client.buildRequest([mkUser('u1', 'Hi')], 'gpt-5.6', mockApiDefinition, {
+        ...baseOpts,
+        enableReasoning: true,
+        reasoningEffort: 'high',
+        reasoningSummary: 'omit',
+      });
+      expect(built.params.reasoning).toEqual({ effort: 'high', summary: undefined });
+    });
+
+    it('places 4-slot breakpoints (system, checkpoint anchor, prev real user, tail) and sets mode:explicit', async () => {
+      const history = [
+        mkUser('u1', 'Old turn'),
+        mkAsst('a1', 'Checkpoint reply'),
+        mkUser('u2', 'Second user turn'),
+        mkAsst('a2', 'Calling tool'),
+        mkToolResult('tr1', 'call_1', 'tool output'),
+        mkAsst('a3', 'Used tool'),
+        mkUser('u3', 'Latest turn'),
+      ];
+
+      const built = await client.buildRequest(history, 'gpt-5.6', mockApiDefinition, {
+        ...baseOpts,
+        systemPrompt: 'System instructions',
+        checkpointMessageId: 'a1',
+        useGptPromptCacheBreakpoints: true,
+        gptCacheTtl: '12h',
+      });
+
+      const input = built.params.input as OpenAI.Responses.ResponseInputItem[];
+      // 0: system (Slot 1), 1: u1 (Slot 2 anchor = boundary-1), 2: a1, 3: u2 (Slot 3 prev real user),
+      // 4: a2, 5: tr1, 6: a3, 7: u3 (Slot 4 tail)
+      expect(hasBreakpoint(input[0])).toBe(true);
+      expect(hasBreakpoint(input[1])).toBe(true);
+      expect(hasBreakpoint(input[2])).toBe(false);
+      expect(hasBreakpoint(input[3])).toBe(true);
+      expect(hasBreakpoint(input[4])).toBe(false);
+      expect(hasBreakpoint(input[5])).toBe(false);
+      expect(hasBreakpoint(input[6])).toBe(false);
+      expect(hasBreakpoint(input[7])).toBe(true);
+      expect(built.params.prompt_cache_options).toEqual({ mode: 'explicit', ttl: '12h' });
+    });
+
+    it('wraps function_call_output string into input_text part for tail breakpoint without mutating stored items', async () => {
+      const storedFco = {
+        type: 'function_call_output',
+        call_id: 'call_1',
+        output: 'result body',
+      } as OpenAI.Responses.ResponseInputItem;
+      const history: Message<OpenAI.Responses.ResponseInputItem[]>[] = [
+        mkUser('u1', 'Run tool'),
+        mkAsst('a1', 'Running'),
+        {
+          id: 'tr1',
+          role: 'user',
+          content: {
+            type: 'text',
+            content: '',
+            modelFamily: 'responses_api',
+            fullContent: [storedFco],
+          },
+          timestamp: new Date(0),
+        },
+      ];
+
+      const built = await client.buildRequest(history, 'gpt-5.6', mockApiDefinition, {
+        ...baseOpts,
+        useGptPromptCacheBreakpoints: true,
+      });
+
+      const input = built.params.input as OpenAI.Responses.ResponseInputItem[];
+      expect(input[2]).toEqual({
+        type: 'function_call_output',
+        call_id: 'call_1',
+        output: [
+          {
+            type: 'input_text',
+            text: 'result body',
+            prompt_cache_breakpoint: { mode: 'explicit' },
+          },
+        ],
+      });
+      // Original stored fullContent item was not mutated in place.
+      expect((storedFco as { output: unknown }).output).toBe('result body');
+    });
+
+    it('shifts tail breakpoint off nudge-mutated latest user message onto preceding eligible item', async () => {
+      const history = [
+        mkUser('u1', 'First'),
+        mkAsst('a1', 'Reply'),
+        mkToolResult('tr1', 'call_1', 'tool data'),
+        mkAsst('a2', 'Reply 2'),
+        mkUser('u2', 'Nudged user prompt'),
+      ];
+
+      const built = await client.buildRequest(history, 'gpt-5.6', mockApiDefinition, {
+        ...baseOpts,
+        useGptPromptCacheBreakpoints: true,
+        nudgeThinking: 'think carefully',
+      });
+
+      const input = built.params.input as OpenAI.Responses.ResponseInputItem[];
+      // u1 (Slot 3), tr1 (Slot 4 shifted before nudged u2, skipping assistant a2), u2 unmarked
+      expect(hasBreakpoint(input[0])).toBe(true);
+      expect(hasBreakpoint(input[2])).toBe(true);
+      expect(hasBreakpoint(input[3])).toBe(false);
+      expect(hasBreakpoint(input[4])).toBe(false);
+    });
+
+    it('sends comparison_response_id on turn 2 when enableCacheDiagnostics is on and returns diagnostics', async () => {
+      const diagDef: APIDefinition = {
+        ...mockApiDefinition,
+        advancedSettings: { enableCacheDiagnostics: true },
+      };
+
+      // Turn 1: no prior response ID → omits prompt_cache_options
+      const turn1 = await client.buildRequest(
+        [mkUser('u1', 'Hello')],
+        'gpt-5.6',
+        diagDef,
+        baseOpts
+      );
+      expect(turn1.params.prompt_cache_options).toBeUndefined();
+
+      // Turn 2: includes comparison_response_id
+      const turn2 = await client.buildRequest(
+        [mkUser('u1', 'Hello'), mkAsst('a1', 'Hi', 'resp_prev_42'), mkUser('u2', 'Next')],
+        'gpt-5.6',
+        diagDef,
+        baseOpts
+      );
+      expect(turn2.params.prompt_cache_options).toEqual({
+        comparison_response_id: 'resp_prev_42',
+      });
+
+      // Non-streaming response path returns providerResponseId and mapped cacheDiagnostics
+      const mockCreate = vi.fn().mockResolvedValue({
+        id: 'resp_new_99',
+        model: 'gpt-5.6',
+        status: 'completed',
+        output_text: 'Answer',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'Answer' }],
+          },
+        ],
+        prompt_cache_diagnostics: {
+          type: 'cache_miss',
+          reason: 'input_changed',
+          cache_missed_tokens: 1500,
+          comparison_reusable_tokens: 2000,
+        },
+        usage: { input_tokens: 2000, output_tokens: 10 },
+      });
+      (OpenAI as MockedClass<typeof OpenAI>).mockImplementation(function (this: unknown) {
+        return { responses: { create: mockCreate } } as unknown as OpenAI;
+      });
+
+      const gen = client.sendMessageStream(
+        [mkUser('u1', 'Hello'), mkAsst('a1', 'Hi', 'resp_prev_42'), mkUser('u2', 'Next')],
+        'gpt-5.6',
+        diagDef,
+        { ...baseOpts, disableStream: true }
+      );
+      let finalResult: StreamResult<OpenAI.Responses.ResponseInputItem[]> | undefined;
+      while (true) {
+        const next = await gen.next();
+        if (next.done) {
+          finalResult = next.value;
+          break;
+        }
+      }
+      expect(finalResult?.providerResponseId).toBe('resp_new_99');
+      expect(finalResult?.cacheDiagnostics).toEqual({
+        status: 'miss',
+        reason: 'input_changed',
+        missedTokens: 1500,
+        comparisonReusableTokens: 2000,
+        comparedToId: 'resp_prev_42',
       });
     });
   });

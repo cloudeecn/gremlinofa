@@ -1,4 +1,4 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router-dom';
@@ -35,12 +35,16 @@ function renderRow(onAfterNavigate = vi.fn()) {
   return { onAfterNavigate };
 }
 
+const user = userEvent.setup({ delay: null });
+
 describe('ActiveLoopRow', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
   it.each([
     ['Enter', '{Enter}'],
     ['Space', ' '],
   ])('%s on STOP aborts without navigating', async (_key, keys) => {
-    const user = userEvent.setup();
     renderRow();
     screen.getByRole('button', { name: 'STOP' }).focus();
 
@@ -51,7 +55,6 @@ describe('ActiveLoopRow', () => {
   });
 
   it('clicking STOP aborts without navigating', async () => {
-    const user = userEvent.setup();
     renderRow();
     await user.click(screen.getByRole('button', { name: 'STOP' }));
     expect(mockAbort).toHaveBeenCalledTimes(1);
@@ -59,7 +62,6 @@ describe('ActiveLoopRow', () => {
   });
 
   it('clicking the row button opens the chat', async () => {
-    const user = userEvent.setup();
     const { onAfterNavigate } = renderRow();
     await user.click(screen.getByRole('button', { name: /Refactor chat/ }));
     expect(mockNavigate).toHaveBeenCalledWith('/chat/chat_1');
@@ -68,7 +70,6 @@ describe('ActiveLoopRow', () => {
   });
 
   it('Enter on the row button opens the chat', async () => {
-    const user = userEvent.setup();
     renderRow();
     screen.getByRole('button', { name: /Refactor chat/ }).focus();
     await user.keyboard('{Enter}');

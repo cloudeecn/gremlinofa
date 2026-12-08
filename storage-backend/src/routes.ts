@@ -19,6 +19,7 @@ import {
 import {
   isValidTable,
   isValidColumn,
+  MAX_QUERY_LIMIT,
   type SaveRequest,
   type QueryFilters,
   type BatchSaveRequest,
@@ -233,13 +234,18 @@ router.get('/:table/:id', validateTable, (req: Request, res: Response) => {
 /**
  * GET /api/:table - Query records
  * Maps to StorageAdapter.query()
- * Query params: parentId, orderBy, orderDirection
+ * Query params: parentId, orderBy, orderDirection, limit, beforeTimestamp, beforeId
  */
 router.get('/:table', validateTable, (req: Request, res: Response) => {
   try {
     const { table } = req.params as Record<string, string>;
     const userId = req.userId!;
     const filters = parseQueryFilters(req);
+    const pagingError = parsePaging(req, filters);
+    if (pagingError) {
+      res.status(400).json({ error: pagingError });
+      return;
+    }
     const records = queryRecords(userId, table, filters);
     res.json(records);
   } catch (err) {
@@ -324,4 +330,34 @@ function parseQueryFilters(req: Request): QueryFilters {
   }
 
   return filters;
+}
+
+/**
+ * Add `limit` / `before` to the filters. Returns an error message for a
+ * malformed paging request.
+ */
+function parsePaging(req: Request, filters: QueryFilters): string | null {
+  const { limit, beforeTimestamp, beforeId } = req.query;
+  const hasCursor = beforeTimestamp !== undefined || beforeId !== undefined;
+
+  if (limit === undefined) {
+    return hasCursor ? 'beforeTimestamp and beforeId require limit' : null;
+  }
+
+  const pageSize = typeof limit === 'string' && /^\d+$/.test(limit) ? Number(limit) : NaN;
+  if (!(pageSize >= 1 && pageSize <= MAX_QUERY_LIMIT)) {
+    return `limit must be an integer between 1 and ${MAX_QUERY_LIMIT}`;
+  }
+  if (filters.orderDirection === 'asc') {
+    return 'limit pages newest first; orderDirection=asc is not supported with it';
+  }
+  filters.limit = pageSize;
+
+  if (hasCursor) {
+    if (typeof beforeTimestamp !== 'string' || typeof beforeId !== 'string') {
+      return 'beforeTimestamp and beforeId must be passed together';
+    }
+    filters.before = { timestamp: beforeTimestamp, id: beforeId };
+  }
+  return null;
 }

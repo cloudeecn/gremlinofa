@@ -5,7 +5,7 @@
  *
  * The companion `ClaudeAgentStubClient` is registered in worker mode and
  * throws a clear "requires server mode" error. `nodeEntry.ts` injects
- * this real client via `setBootstrapClaudeAgentClientFactory`, which
+ * this real client via `setBootstrapServerClientFactories`, which
  * `GremlinServer.init()` plumbs into the per-server `APIService`.
  *
  * History lives in the SDK's session JSONL on disk under
@@ -31,11 +31,13 @@ import type {
   APIDefinition,
   Message,
   Model,
+  ReasoningSummary,
   TokenTotals,
   ToolContext,
   ToolOptions,
   ToolUseBlock,
 } from '../shared/protocol/types';
+import { buildAnthropicAttachmentBlock } from '../shared/services/api/anthropicClient';
 import type {
   APIClient,
   ProviderMessageInspection,
@@ -49,9 +51,15 @@ import {
 } from '../shared/services/api/anthropicStreamMapper';
 import { getModelMetadataFor } from '../shared/engine/lib/api/modelMetadata';
 import { supportsClaudeAgent1mContext } from '../shared/engine/lib/api/claudeAgentExtendedContext';
-import { mapAnthropicEffort } from '../shared/engine/lib/reasoningEffort';
+import {
+  mapAnthropicEffort,
+  mapAnthropicThinkingDisplay,
+} from '../shared/engine/lib/reasoningEffort';
 import { addTokens, createTokenTotals } from '../shared/engine/lib/tokenTotals';
 import { buildGremlinMcpServer, MCP_SERVER_NAME } from './claudeAgentToolBridge';
+import { trimBlockJson } from './toolBridge';
+
+export { trimBlockJson };
 import {
   buildSeparateBlockText,
   effectiveInjectionMode,
@@ -181,10 +189,10 @@ function extractLastUserMessage(messages: Message<unknown>[]): Message<unknown> 
 
 /**
  * Content blocks for the outgoing user turn, in the same order the direct
- * anthropic client uses: image attachments, leading injected files, the
- * message text (skipped when empty), trailing injected files. The SDK's
- * stream-json input takes a full MessageParam, so these ride the same wire
- * path a plain string prompt does. Exported for unit tests.
+ * anthropic client uses: attachments, leading injected files, the message text
+ * (skipped when empty), trailing injected files. The SDK's stream-json input
+ * takes a full MessageParam, so these ride the same wire path a plain string
+ * prompt does. Exported for unit tests.
  */
 export function buildUserContentBlocks(
   msg: Message<unknown>
@@ -192,10 +200,7 @@ export function buildUserContentBlocks(
   const blocks: Anthropic.Messages.ContentBlockParam[] = [];
 
   for (const attachment of msg.attachments ?? []) {
-    blocks.push({
-      type: 'image',
-      source: { type: 'base64', media_type: attachment.mimeType, data: attachment.data },
-    });
+    blocks.push(buildAnthropicAttachmentBlock(attachment));
   }
 
   const pushInjectedFiles = (files?: InjectedFile[]) => {
@@ -276,15 +281,41 @@ function dbgJson(label: string, payload: unknown): void {
   if (CLAUDE_AGENT_DEBUG) console.debug(label, JSON.stringify(payload));
 }
 
-/** Debug copy of the outgoing blocks with base64 image data elided. */
-function redactContentBlocks(
+const MAX_DEBUG_TEXT_DOCUMENT_CHARS = 500;
+
+/**
+ * Debug copy of the outgoing blocks with base64 payloads and oversized text
+ * documents elided so `CLAUDE_AGENT_DEBUG=1` never dumps megabytes to logs.
+ * Exported for unit tests.
+ */
+export function redactContentBlocks(
   blocks: Anthropic.Messages.ContentBlockParam[]
 ): Anthropic.Messages.ContentBlockParam[] {
-  return blocks.map(b =>
-    b.type === 'image' && b.source.type === 'base64'
-      ? { ...b, source: { ...b.source, data: `<${b.source.data.length} base64 chars>` } }
-      : b
-  );
+  return blocks.map(block => {
+    if (block.type === 'image' && block.source.type === 'base64') {
+      return {
+        ...block,
+        source: { ...block.source, data: `<${block.source.data.length} base64 chars>` },
+      };
+    }
+    if (block.type === 'document' && block.source.type === 'base64') {
+      return {
+        ...block,
+        source: { ...block.source, data: `<${block.source.data.length} base64 chars>` },
+      };
+    }
+    if (
+      block.type === 'document' &&
+      block.source.type === 'text' &&
+      block.source.data.length > MAX_DEBUG_TEXT_DOCUMENT_CHARS
+    ) {
+      return {
+        ...block,
+        source: { ...block.source, data: `<${block.source.data.length} chars>` },
+      };
+    }
+    return block;
+  });
 }
 
 /**
@@ -408,22 +439,6 @@ export function describeFallback(fromModel?: string, toModel?: string): string {
     return `claude-agent: request handled by ${toModel}`;
   }
   return 'claude-agent: request handled by a different model';
-}
-
-/**
- * Pretty-print a raw SDK block for the generic unknown-block renderer, capped
- * so huge payloads (base64 images, full page dumps) don't bloat storage.
- * Pure, for unit testing.
- */
-export function trimBlockJson(block: unknown, maxChars = 2000): string {
-  let json: string;
-  try {
-    json = JSON.stringify(block, null, 2) ?? String(block);
-  } catch {
-    json = String(block);
-  }
-  if (json.length <= maxChars) return json;
-  return `${json.slice(0, maxChars)}… (+${json.length - maxChars} more chars)`;
 }
 
 /**
@@ -781,7 +796,7 @@ export class ClaudeAgentClient implements APIClient {
       enableReasoning?: boolean;
       reasoningBudgetTokens?: number;
       reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
+      reasoningSummary?: ReasoningSummary;
       claudeAgentSessionId?: string;
       claudeAgentResumeAt?: string;
       /**
@@ -878,14 +893,12 @@ export class ClaudeAgentClient implements APIClient {
     const onAbort = () => abortController.abort();
     options.signal.addEventListener('abort', onAbort);
 
-    // Anthropic thinking.display: Opus 4.7+ / Claude 5 default server-side to
-    // 'omitted', which strips the content of thinking AND narration blocks — a
-    // tool-heavy turn then renders only its final text segment, with the model's
-    // mid-loop prose arriving as empty signed blocks. Same convention as the
-    // direct AnthropicClient: any Reasoning Summary selection opts into
-    // 'summarized' so the content is returned.
-    const thinkingDisplay: 'summarized' | undefined =
-      options.reasoningSummary !== undefined ? 'summarized' : undefined;
+    // Map shared Reasoning Summary onto Claude Agent SDK's `thinking.display`.
+    // The Agent SDK currently types `'summarized' | 'omitted'` only (no `'updates'`),
+    // so `'concise'` degrades to `'summarized'` rather than falling back to `'omitted'`.
+    const mappedDisplay = mapAnthropicThinkingDisplay(options.reasoningSummary);
+    const thinkingDisplay: 'summarized' | 'omitted' | undefined =
+      mappedDisplay === 'updates' ? 'summarized' : mappedDisplay;
 
     // Map our reasoning controls onto SDK shapes.
     //   - explicit `false` → disabled, except on an always-on model (Opus 5.5,
@@ -1003,11 +1016,11 @@ export class ClaudeAgentClient implements APIClient {
     // Free-run return value from a bridged `return` tool (minion sub-agents). The
     // bridge can't break the SDK turn, so the value is stashed here and surfaced
     // on the StreamResult; the agentic loop reports it as the minion's result.
-    let claudeAgentReturnValue: string | undefined;
+    let bridgedReturnValue: string | undefined;
     // DUMMY hook (un)register from a bridged `dummy` tool. `undefined` = no
     // change this turn; `string` = activate; `null` = deactivate. Surfaced on
     // the StreamResult; the loop swaps the outer hook runtime after the turn.
-    let claudeAgentActiveHook: string | null | undefined;
+    let bridgedActiveHook: string | null | undefined;
 
     const toolContext = options.toolContext as ToolContext | undefined;
     const enabledTools = (options.enabledTools as string[] | undefined) ?? [];
@@ -1035,10 +1048,10 @@ export class ClaudeAgentClient implements APIClient {
           chatMetadata = { ...chatMetadata, ...metadata };
         },
         onReturnValue: value => {
-          claudeAgentReturnValue = value;
+          bridgedReturnValue = value;
         },
         onActiveHook: hook => {
-          claudeAgentActiveHook = hook;
+          bridgedActiveHook = hook;
         },
       });
       if (bridge) {
@@ -1046,7 +1059,7 @@ export class ClaudeAgentClient implements APIClient {
         allowedToolNames.push(...bridge.allowedTools);
         console.debug('[claudeAgent] bridged tools=%s', bridge.allowedTools.join(', '));
       } else {
-        // enabledTools had no `claudeAgentBridgeable` tool — leave mcpServers empty.
+        // enabledTools had no `hostBridgeable` tool — leave mcpServers empty.
         console.debug(
           '[claudeAgent] no bridgeable tool among enabled=[%s]; mcpServers stays empty',
           enabledTools.join(', ')
@@ -1439,8 +1452,8 @@ export class ClaudeAgentClient implements APIClient {
         // don't own here: `tool_use` (the MCP side-channel emits bridged tools),
         // `token_usage` (the result message is the authoritative billing source —
         // but its per-call values are captured as the context-fill snapshot),
-        // and `web_*.result` (the coalesced branch is the single emitter of
-        // results — the assembler's result handler appends, so it must run once).
+        // `web_*.result`, and `fallback` (the coalesced branch is the single
+        // owner of results, fallback notices, and `treatFallbackAsError`).
         const mapped = mapAnthropicEventToStreamChunks(
           { event: event.type, data: event },
           mapperState
@@ -1463,7 +1476,8 @@ export class ClaudeAgentClient implements APIClient {
           if (
             chunk.type === 'tool_use' ||
             chunk.type === 'web_search.result' ||
-            chunk.type === 'web_fetch.result'
+            chunk.type === 'web_fetch.result' ||
+            chunk.type === 'fallback'
           ) {
             continue;
           }
@@ -1992,8 +2006,8 @@ export class ClaudeAgentClient implements APIClient {
       providerExtra: {
         claudeAgentSessionId: sdkReportedSessionId ?? sessionId,
         claudeAgentMessageUuid: assistantUuid,
-        ...(claudeAgentReturnValue !== undefined ? { claudeAgentReturnValue } : {}),
-        ...(claudeAgentActiveHook !== undefined ? { claudeAgentActiveHook } : {}),
+        ...(bridgedReturnValue !== undefined ? { bridgedReturnValue } : {}),
+        ...(bridgedActiveHook !== undefined ? { bridgedActiveHook } : {}),
         ...(lastRateLimitStatus ? { rateLimitStatus: lastRateLimitStatus } : {}),
       },
     };

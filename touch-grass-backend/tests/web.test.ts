@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import { CookieJar } from 'jsdom';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as db from '../src/db.js';
 import { AUTH_FAILURE_LIMIT } from '../src/middleware.js';
@@ -13,7 +13,13 @@ import {
   userBinding,
   WEB_COOKIE_NAME,
 } from '../src/webAuth.js';
-import { makeCaller, startTestServer, type TestServer } from './helpers.js';
+import {
+  clearDatabase,
+  FAST_SCRYPT_PARAMS,
+  makeCaller,
+  startTestServerHost,
+  type TestServerHost,
+} from './helpers.js';
 
 const EXPECTED_CSP =
   "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; " +
@@ -29,26 +35,35 @@ const WRONG_ADMIN_FORM = { ...ADMIN_FORM, password: 'nope' };
 const USER_PASSWORD = 'grass-is-greener';
 let userPasswordHash: string;
 
-beforeAll(async () => {
-  userPasswordHash = await hashPassword(USER_PASSWORD);
-});
-
-let server: TestServer;
+let server: TestServerHost;
 let api: ReturnType<typeof makeCaller>;
 
-async function start(overrides: Parameters<typeof startTestServer>[0] = {}) {
-  await server?.close();
-  server = await startTestServer({ pollTimeoutMs: 2000, ...overrides });
-  api = makeCaller(server.baseUrl);
+function start(
+  overrides: Parameters<TestServerHost['reset']>[0] = {},
+  appOptions: Parameters<TestServerHost['reset']>[1] = {}
+) {
+  server.reset(overrides, appOptions);
 }
 
-beforeEach(async () => {
+beforeAll(async () => {
+  userPasswordHash = await hashPassword(USER_PASSWORD, FAST_SCRYPT_PARAMS);
   db.initDatabase(':memory:');
-  await start();
+  server = await startTestServerHost({ pollTimeoutMs: 2000 }, { scryptParams: FAST_SCRYPT_PARAMS });
+  api = makeCaller(server.baseUrl);
 });
 
-afterEach(async () => {
+beforeEach(() => {
+  clearDatabase();
+  start();
+});
+
+afterEach(() => {
+  server.polls.cancelAll();
+});
+
+afterAll(async () => {
   await server.close();
+  db.closeDatabase();
 });
 
 interface WebRequest {
@@ -105,6 +120,17 @@ function cookieFor(user: User): string {
   return `${WEB_COOKIE_NAME}=${token}`;
 }
 
+/** A signed admin cookie for tests that are not exercising the login route itself. */
+function cookieForAdmin(): string {
+  const token = signWebCookie(
+    deriveCookieKey(config.webPassword),
+    'admin',
+    adminBinding(config.webAdminUsername),
+    Date.now() + 60_000
+  );
+  return `${WEB_COOKIE_NAME}=${token}`;
+}
+
 /** The status of the session list for `cookie`: 200 signed in, 303 sent to the login page. */
 async function listStatus(cookie: string): Promise<number> {
   return (await web('/web/', { cookie })).status;
@@ -138,7 +164,10 @@ async function askHuman(sessionId: string, body: Record<string, unknown> = {}): 
 }
 
 async function waitUntilHeld(requestId: string) {
-  await vi.waitFor(() => expect(server.polls.countWaiters(requestId)).toBe(1), { timeout: 2000 });
+  await vi.waitFor(() => expect(server.polls.countWaiters(requestId)).toBe(1), {
+    timeout: 2000,
+    interval: 5,
+  });
 }
 
 function respond(sessionId: string, cookie: string, form: Record<string, string>) {
@@ -225,6 +254,8 @@ describe('login', () => {
   });
 
   it('locks a client out with a 429 page after five wrong passwords, and resets on success', async () => {
+    let nowMs = Date.now();
+    start({}, { now: () => nowMs });
     for (let attempt = 1; attempt <= 4; attempt++) {
       expect((await web('/web/login', { form: WRONG_ADMIN_FORM })).status).toBe(401);
     }
@@ -238,14 +269,14 @@ describe('login', () => {
     expect(stillLocked.status).toBe(429);
     expect(stillLocked.headers.getSetCookie()).toEqual([]);
 
-    await new Promise(resolve => setTimeout(resolve, 1100));
+    nowMs += 1100;
     expect((await web('/web/login', { form: ADMIN_FORM })).status).toBe(303);
     // The success cleared the record, so the next miss is an ordinary 401 again.
     expect((await web('/web/login', { form: WRONG_ADMIN_FORM })).status).toBe(401);
   });
 
   it('counts a whole IPv6 /64 as one client, so rotating addresses does not dodge the lock', async () => {
-    await start({ trustProxy: 'loopback' });
+    start({ trustProxy: 'loopback' });
     const fromAddress = (suffix: number, prefix = '2001:db8:1:2') =>
       web('/web/login', {
         form: WRONG_ADMIN_FORM,
@@ -267,7 +298,7 @@ describe('login', () => {
     });
     expect(untrusted.headers.getSetCookie()[0]).not.toContain('Secure');
 
-    await start({ trustProxy: 'loopback' });
+    start({ trustProxy: 'loopback' });
     const trusted = await web('/web/login', {
       form: ADMIN_FORM,
       headers: viaProxy,
@@ -284,7 +315,10 @@ describe('login', () => {
   });
 
   it('caps 401s per client: past the limit every page is a 429, the login page included', async () => {
-    for (let attempt = 0; attempt < AUTH_FAILURE_LIMIT; attempt++) {
+    expect(AUTH_FAILURE_LIMIT).toBe(100);
+    const limit = 3;
+    start({}, { authFailureLimit: limit });
+    for (let attempt = 0; attempt < limit; attempt++) {
       expect((await web('/web/api/sessions')).status).toBe(401);
     }
     const page = await web('/web/login');
@@ -300,12 +334,14 @@ describe('login', () => {
 
   it("doesn't count the login backoff's own 429s toward the cap", async () => {
     // From the fifth miss on the backoff answers 429 itself, so only four 401s reach the cap.
+    const limit = 5;
+    start({}, { authFailureLimit: limit });
     let lockouts = 0;
-    for (let attempt = 0; attempt < AUTH_FAILURE_LIMIT + 5; attempt++) {
+    for (let attempt = 0; attempt < limit + 5; attempt++) {
       const res = await web('/web/login', { form: WRONG_ADMIN_FORM });
       if (res.status === 429) lockouts++;
     }
-    expect(lockouts).toBe(AUTH_FAILURE_LIMIT + 1);
+    expect(lockouts).toBe(limit + 1);
     expect((await web('/web/login')).status).toBe(200);
   });
 });
@@ -362,16 +398,16 @@ describe('cookie verification', () => {
   it('stops accepting cookies once WEB_PASSWORD changes, users included', async () => {
     const cookie = await login();
     const userCookie = cookieFor(addUser('bob'));
-    await start({ webPassword: 'a-brand-new-password' });
+    start({ webPassword: 'a-brand-new-password' });
     expect(await listStatus(cookie)).toBe(303);
     expect(await listStatus(userCookie)).toBe(303);
   });
 
   it("stops accepting the admin's cookies once WEB_ADMIN_USERNAME changes, but not its case", async () => {
     const cookie = await login();
-    await start({ webAdminUsername: 'ADMIN' });
+    start({ webAdminUsername: 'ADMIN' });
     expect(await listStatus(cookie)).toBe(200);
-    await start({ webAdminUsername: 'Boss' });
+    start({ webAdminUsername: 'Boss' });
     expect(await listStatus(cookie)).toBe(303);
   });
 });
@@ -421,7 +457,9 @@ describe('relative redirects', () => {
 
   it('builds chat page URLs relative to the page depth', async () => {
     const sessionId = await createSession();
-    const html = await (await web(`/web/sessions/${sessionId}`, { cookie: await login() })).text();
+    const html = await (
+      await web(`/web/sessions/${sessionId}`, { cookie: cookieForAdmin() })
+    ).text();
     expect(html).toContain('href="../static/style.css"');
     expect(html).toContain('src="../static/app.js"');
     expect(html).toContain('data-base="../"');
@@ -445,7 +483,7 @@ describe('security headers', () => {
   );
 
   it('keeps pages free of inline script, inline style and event handlers', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const bob = addUser('bob');
     const bobCookie = cookieFor(bob);
     const sessionId = await createSession();
@@ -513,7 +551,7 @@ describe('cross-origin POST check', () => {
   });
 
   it('refuses an answer from a sandboxed frame and leaves the request pending', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     const res = await web(`/web/sessions/${sessionId}/respond`, {
@@ -576,14 +614,14 @@ describe('cross-origin POST check', () => {
       headers: { Origin: 'https://grass.example', 'X-Forwarded-Host': 'grass.example' },
     };
     expect((await web('/web/login', proxied)).status).toBe(403);
-    await start({ trustProxy: 'loopback' });
+    start({ trustProxy: 'loopback' });
     expect((await web('/web/login', proxied)).status).toBe(303);
   });
 });
 
 describe('answering', () => {
   it('delivers the answer with LF line breaks, wakes the API poll and redirects back', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     const held = api(`/api/requests/${requestId}/poll`);
@@ -608,7 +646,7 @@ describe('answering', () => {
   });
 
   it('refuses an answer to a superseded question with a 409 page that keeps the draft', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const staleRequestId = await askHuman(sessionId);
     const currentRequestId = await askHuman(sessionId, { content: 'Actually, which branch?' });
@@ -627,7 +665,7 @@ describe('answering', () => {
   });
 
   it('refuses a whitespace-only answer with 400', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     const res = await respond(sessionId, cookie, { requestId, content: ' \r\n\t ' });
@@ -637,7 +675,7 @@ describe('answering', () => {
   });
 
   it('explains a cancelled question', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     await api(`/api/requests/${requestId}/cancel`, { method: 'POST' });
@@ -647,7 +685,7 @@ describe('answering', () => {
   });
 
   it('explains a question whose deadline passed', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId, { timeoutMs: 60_000 });
     backdateDeadline(requestId);
@@ -659,7 +697,7 @@ describe('answering', () => {
   });
 
   it('turns a double submit into a 409 instead of a second answer', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     expect((await respond(sessionId, cookie, { requestId, content: 'yes' })).status).toBe(303);
@@ -670,7 +708,7 @@ describe('answering', () => {
   });
 
   it('refuses an answer over 1 MB with a 413 page that names the limit', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     const res = await respond(sessionId, cookie, { requestId, content: 'x'.repeat(1_100_000) });
@@ -680,7 +718,7 @@ describe('answering', () => {
   });
 
   it('answers an unknown session with a 404 page', async () => {
-    const res = await respond('00ff', await login(), { requestId: 'x', content: 'hello' });
+    const res = await respond('00ff', cookieForAdmin(), { requestId: 'x', content: 'hello' });
     expect(res.status).toBe(404);
     expect(await res.text()).toContain('This session no longer exists');
   });
@@ -688,7 +726,7 @@ describe('answering', () => {
 
 describe('chat page', () => {
   it('renders files around the message, empty content, caller id and <time> tags', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession('Review <the> diff');
     await askHuman(sessionId, {
       content: 'Middle text',
@@ -718,12 +756,14 @@ describe('chat page', () => {
   it('names an unnamed session by its short id', async () => {
     const res = await api('/api/sessions', { method: 'POST', body: {} });
     const { sessionId } = (await res.json()) as { sessionId: string };
-    const html = await (await web(`/web/sessions/${sessionId}`, { cookie: await login() })).text();
+    const html = await (
+      await web(`/web/sessions/${sessionId}`, { cookie: cookieForAdmin() })
+    ).text();
     expect(html).toContain(`<h1>Session ${sessionId.slice(0, 8)}</h1>`);
   });
 
   it('shows the deadline while the AI waits', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     await askHuman(sessionId, { timeoutMs: 600_000 });
     const html = await (await web(`/web/sessions/${sessionId}`, { cookie })).text();
@@ -732,7 +772,7 @@ describe('chat page', () => {
   });
 
   it('says when the AI stopped waiting and makes the box read-only', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     await api(`/api/requests/${requestId}/cancel`, { method: 'POST' });
@@ -744,7 +784,7 @@ describe('chat page', () => {
   });
 
   it('has the alert toggles and counts questions waiting in other sessions', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     await askHuman(sessionId);
     const otherRequestId = await askHuman(await createSession('Other'));
@@ -758,7 +798,7 @@ describe('chat page', () => {
   });
 
   it('hides the others badge when no other session waits', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const html = await (await web(`/web/sessions/${sessionId}`, { cookie })).text();
     expect(html).toContain('<title>Deploy check - Touch Grass</title>');
@@ -768,7 +808,7 @@ describe('chat page', () => {
 
 describe('chat updates endpoint', () => {
   it('returns everything for after=0 along with the pending request', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId, { content: 'Is <this> fine?' });
 
@@ -783,7 +823,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('lists the questions waiting in other sessions, not this one', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     await askHuman(sessionId);
     const otherRequestId = await askHuman(await createSession('Other'));
@@ -791,7 +831,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('returns only the messages after the given count', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const firstRequestId = await askHuman(sessionId, { content: 'First question' });
     await respond(sessionId, cookie, { requestId: firstRequestId, content: 'First answer' });
@@ -809,7 +849,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('says the AI stopped waiting after a cancel', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     await api(`/api/requests/${requestId}/cancel`, { method: 'POST' });
@@ -821,7 +861,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('says the AI stopped waiting at the deadline once it passed', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId, { timeoutMs: 60_000 });
     const deadline = backdateDeadline(requestId);
@@ -833,7 +873,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('says the answer was delivered once the human answered', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     await respond(sessionId, cookie, { requestId, content: 'done' });
@@ -843,7 +883,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('says an async note needs no answer, on the page and in updates', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     await respond(sessionId, cookie, { requestId, content: 'done' });
@@ -863,7 +903,7 @@ describe('chat updates endpoint', () => {
   });
 
   it('rejects a bad after with 400 and an unknown session with 404', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const bad = await web(`/web/api/sessions/${sessionId}/updates?after=-1`, { cookie });
     expect(bad.status).toBe(400);
@@ -888,7 +928,7 @@ describe('session list', () => {
   }
 
   it('returns an escaped fragment, the pending count and a signature that tracks changes', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession('<script>alert(1)</script>');
     const idle = await listJson(cookie);
     expect(idle.pendingIds).toEqual([]);
@@ -908,7 +948,7 @@ describe('session list', () => {
   });
 
   it('puts the pending count in the page title and the ids on the page', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const requestId = await askHuman(await createSession());
     const html = await (await web('/web/', { cookie })).text();
     expect(html).toContain('<title>(1) Touch Grass</title>');
@@ -916,7 +956,7 @@ describe('session list', () => {
   });
 
   it('changes the pending ids when one question replaces another', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const first = await askHuman(sessionId);
     const before = await listJson(cookie);
@@ -929,7 +969,7 @@ describe('session list', () => {
 
 describe('deleting a session', () => {
   it('removes it and wakes its held API poll with 404', async () => {
-    const cookie = await login();
+    const cookie = cookieForAdmin();
     const sessionId = await createSession();
     const requestId = await askHuman(sessionId);
     const held = api(`/api/requests/${requestId}/poll`);
@@ -945,7 +985,10 @@ describe('deleting a session', () => {
   });
 
   it('lands on the list when the session is already gone', async () => {
-    const res = await web('/web/sessions/00ff/delete', { method: 'POST', cookie: await login() });
+    const res = await web('/web/sessions/00ff/delete', {
+      method: 'POST',
+      cookie: cookieForAdmin(),
+    });
     expect(res.status).toBe(303);
   });
 });
@@ -993,7 +1036,7 @@ describe('signing in by username', () => {
       passwordHash: userPasswordHash,
       token: 'tg_boss',
     });
-    await start({ webAdminUsername: 'boss' });
+    start({ webAdminUsername: 'boss' });
     expect(
       (await web('/web/login', { form: { username: 'Boss', password: USER_PASSWORD } })).status
     ).toBe(401);
@@ -1090,7 +1133,7 @@ describe('who sees which session', () => {
     alice = addUser('alice');
     bob = addUser('bob');
     aliceCookie = cookieFor(alice);
-    adminCookie = await login();
+    adminCookie = cookieForAdmin();
     aliceSession = await createSession('Alice job', alice.token);
     bobSession = await createSession('Bob job', bob.token);
     orphanSession = await createSession('Nobody job');
@@ -1258,8 +1301,8 @@ describe('who sees which session', () => {
 describe('managing users', () => {
   let adminCookie: string;
 
-  beforeEach(async () => {
-    adminCookie = await login();
+  beforeEach(() => {
+    adminCookie = cookieForAdmin();
   });
 
   function adminPost(path: string, form: Record<string, string>) {
@@ -1461,13 +1504,13 @@ describe('account page', () => {
     expect(userPage).toContain(`<code class="token">${bob.token}</code>`);
     expect(userPage).toContain('<form method="post" action="./account" class="stacked-form">');
 
-    const adminPage = await (await web('/web/account', { cookie: await login() })).text();
+    const adminPage = await (await web('/web/account', { cookie: cookieForAdmin() })).text();
     expect(adminPage).toContain('<code>WEB_PASSWORD</code>');
     expect(adminPage).not.toContain('class="token"');
   });
 
   it('gives the admin no password form to post to', async () => {
-    const res = await changePassword(await login(), {
+    const res = await changePassword(cookieForAdmin(), {
       current: config.webPassword,
       password: 'long-enough-1',
       confirm: 'long-enough-1',
@@ -1605,16 +1648,35 @@ describe('account page', () => {
   it('answers the second request of a double submit with a 409 that counts no wrong password', async () => {
     const cookie = cookieFor(bob);
     const form = { current: USER_PASSWORD, password: 'a-new-password', confirm: 'a-new-password' };
+    const realHmac = crypto.createHmac;
     const realScrypt = crypto.scrypt;
-    // Holds the first check back, so the second request is past the cookie check and waiting
-    // in the queue before the first one saves.
+    // Holds the first check back until the second request has verified its cookie, so the second
+    // request is past requireWebAuth and waiting on the queue before the first one saves.
+    let cookieChecks = 0;
+    let resumeFirstScrypt: (() => void) | null = null;
+    const hmac = vi.spyOn(crypto, 'createHmac').mockImplementation(((...args: unknown[]) => {
+      const result = (realHmac as (...params: unknown[]) => ReturnType<typeof crypto.createHmac>)(
+        ...args
+      );
+      if (++cookieChecks === 2 && resumeFirstScrypt) {
+        const resume = resumeFirstScrypt;
+        resumeFirstScrypt = null;
+        setImmediate(resume);
+      }
+      return result;
+    }) as typeof crypto.createHmac);
     const scrypt = vi.spyOn(crypto, 'scrypt').mockImplementationOnce(((...args: unknown[]) => {
-      setTimeout(() => (realScrypt as (...params: unknown[]) => void)(...args), 100);
+      if (cookieChecks >= 2) {
+        (realScrypt as (...params: unknown[]) => void)(...args);
+      } else {
+        resumeFirstScrypt = () => (realScrypt as (...params: unknown[]) => void)(...args);
+      }
     }) as typeof crypto.scrypt);
     let responses: Response[];
     try {
       responses = await Promise.all([changePassword(cookie, form), changePassword(cookie, form)]);
     } finally {
+      hmac.mockRestore();
       scrypt.mockRestore();
     }
     expect(responses.map(res => res.status).sort()).toEqual([303, 409]);
@@ -1633,7 +1695,7 @@ describe('account page', () => {
   });
 
   it('refuses the change when an admin reset lands while it is being saved', async () => {
-    const resetHash = await hashPassword('admin-reset-pass');
+    const resetHash = await hashPassword('admin-reset-pass', FAST_SCRYPT_PARAMS);
     const cookie = cookieFor(bob);
     const realScrypt = crypto.scrypt;
     let calls = 0;

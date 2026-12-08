@@ -67,7 +67,11 @@ export default function ChatSettingsPanel({
   const adapter = useMemo(() => gremlinClient.getVfsAdapter(chat.projectId), [chat.projectId]);
   const effectiveApiDef = apiDefinitions.find(d => d.id === currentApiDefId);
   const isClaudeAgent = effectiveApiDef?.apiType === 'claude-agent';
-  const ignoredNote = isClaudeAgent ? 'Ignored by Claude Agent.' : undefined;
+  const ignoredNote = isClaudeAgent
+    ? 'Ignored by Claude Agent.'
+    : effectiveApiDef?.apiType === 'agy'
+      ? 'Ignored by agy.'
+      : undefined;
 
   const patch = useCallback(
     (fields: Partial<ChatSettingsDraft>) => setDraft(prev => ({ ...prev, ...fields })),
@@ -589,6 +593,7 @@ export default function ChatSettingsPanel({
               label="Verbosity"
               inheritedValue={project.verbosity ?? '(default)'}
               isOverridden={draft.hasVerbosity}
+              note={ignoredNote}
               onToggle={override => patch({ hasVerbosity: override, verbosity: project.verbosity })}
             >
               <select

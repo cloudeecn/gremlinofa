@@ -1,4 +1,4 @@
-import { renderHook, waitFor, act } from '@testing-library/react';
+import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useChat } from '../useChat';
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
@@ -100,6 +100,24 @@ vi.mock('../../client', () => {
 
 vi.mock('../../../shared/protocol/idGenerator');
 vi.mock('../../lib/alerts');
+// Avoid dynamically pulling the entire backend agentic/API/QuickJS module graph
+// inside resolvePendingToolCalls('stop') tests.
+vi.mock('../../../shared/services/agentic/agenticLoopGenerator', () => ({
+  createToolResultRenderBlock: (
+    toolUseId: string,
+    toolName: string,
+    content: string,
+    isError?: boolean
+  ) => ({
+    type: 'tool_result' as const,
+    tool_use_id: toolUseId,
+    content,
+    is_error: isError,
+    name: toolName,
+    icon: isError ? '❌' : '✅',
+    renderedContent: content,
+  }),
+}));
 
 import { gremlinClient, activeLoopsStore } from '../../client';
 
@@ -176,6 +194,9 @@ describe('useChat', () => {
     onChatMetadataChanged: vi.fn(),
   };
 
+  /** Flush resolved RPC microtasks without waiting on waitFor's 50ms poll interval. */
+  const flush = () => act(async () => {});
+
   /** Drive the standard "snapshot" sequence so the hook lands in the loaded state. */
   function emitInitialSnapshot(
     messages: Message<unknown>[] = [mockUserMessage, mockAssistantMessage]
@@ -221,9 +242,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => {
-        expect(result.current.chat).toBeTruthy();
-      });
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(sessionConstructorCalls).toEqual([{ chatId: 'chat_123' }]);
       expect(activeSession?.attach).toHaveBeenCalled();
@@ -244,20 +264,17 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => {
-        expect(result.current.chat).toBeTruthy();
-      });
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         emitInitialSnapshot();
       });
 
-      await waitFor(() => {
-        expect(mockCallbacks.onMessagesLoaded).toHaveBeenCalledWith('chat_123', [
-          mockUserMessage,
-          mockAssistantMessage,
-        ]);
-      });
+      expect(mockCallbacks.onMessagesLoaded).toHaveBeenCalledWith('chat_123', [
+        mockUserMessage,
+        mockAssistantMessage,
+      ]);
     });
 
     it('should use chat-level API definition override when present', async () => {
@@ -266,9 +283,8 @@ describe('useChat', () => {
 
       renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
 
-      await waitFor(() => {
-        expect(gremlinClient.getAPIDefinition).toHaveBeenCalledWith('api_override');
-      });
+      await flush();
+      expect(gremlinClient.getAPIDefinition).toHaveBeenCalledWith('api_override');
     });
 
     it('should calculate token usage from chat totals', async () => {
@@ -276,9 +292,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => {
-        expect(result.current.chat).toBeTruthy();
-      });
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(result.current.tokenUsage).toEqual({
         input: 100,
@@ -294,7 +309,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(result.current.loopPhase).toBe('idle');
 
@@ -319,7 +335,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
@@ -339,7 +356,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
@@ -367,7 +385,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
@@ -381,7 +400,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
@@ -394,7 +414,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot([]));
 
       act(() => {
@@ -411,7 +432,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const updatedChat = { ...mockChat, totalCost: 0.5, totalInputTokens: 999 };
       act(() => {
@@ -428,7 +450,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         emitInitialSnapshot();
@@ -453,7 +476,8 @@ describe('useChat', () => {
   describe('updateAgentConfig', () => {
     const mount = async () => {
       const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await waitFor(() => expect(hook.result.current.chat).toBeTruthy());
+      await flush();
+      expect(hook.result.current.chat).toBeTruthy();
       return hook;
     };
 
@@ -537,7 +561,8 @@ describe('useChat', () => {
   describe('setActiveHook', () => {
     const mount = async () => {
       const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await waitFor(() => expect(hook.result.current.chat).toBeTruthy());
+      await flush();
+      expect(hook.result.current.chat).toBeTruthy();
       return hook;
     };
 
@@ -594,7 +619,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       let sent: boolean | undefined;
       await act(async () => {
@@ -610,7 +636,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       activeSession!.send.mockRejectedValueOnce(new ProtocolError('CHAT_BUSY', 'busy'));
 
       let sent: boolean | undefined;
@@ -632,7 +659,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       activeSession!.send.mockRejectedValueOnce(new Error('socket closed'));
 
       let sent: boolean | undefined;
@@ -648,7 +676,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(await result.current.sendMessage('chat_123', '   ')).toBe(false);
       expect(activeSession?.send).not.toHaveBeenCalled();
@@ -659,7 +688,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(await result.current.sendMessage('chat_different', 'Test')).toBe(false);
 
@@ -677,7 +707,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         emitInitialSnapshot([mockUserMessage, incompleteAssistant]);
@@ -686,7 +717,7 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'lock_state_changed', locked: true });
       });
 
-      await waitFor(() => expect(result.current.isLockedByIncompleteTail).toBe(true));
+      expect(result.current.isLockedByIncompleteTail).toBe(true);
 
       expect(await result.current.sendMessage('chat_123', 'Test')).toBe(false);
 
@@ -704,13 +735,14 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         emitInitialSnapshot();
       });
 
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       await act(async () => {
         await result.current.editMessage('chat_123', 'msg_assistant_1', '');
@@ -744,13 +776,14 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => {
         emitInitialSnapshot(messages);
       });
 
-      await waitFor(() => expect(result.current.messages).toHaveLength(3));
+      expect(result.current.messages).toHaveLength(3);
 
       // Edit the last assistant — should pick up CWU from msg_assistant_1
       await act(async () => {
@@ -769,7 +802,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       await result.current.editMessage('chat_different', 'msg_1', '');
 
@@ -783,9 +817,10 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       await act(async () => {
         await result.current.rollbackToMessage('chat_123', 'msg_user_1');
@@ -809,9 +844,10 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       await act(async () => {
         await result.current.rollbackToMessage('chat_123', 'msg_assistant_1');
@@ -826,7 +862,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       await result.current.rollbackToMessage('chat_different', 'msg_user_1');
 
@@ -844,9 +881,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
       activeSession!.send.mockImplementation(async () => {
         order.push('send');
       });
@@ -869,9 +907,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       let outcome: string | undefined;
       await act(async () => {
@@ -890,9 +929,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
       activeSession!.send.mockRejectedValueOnce(new ProtocolError('CHAT_BUSY', 'busy'));
 
       let outcome: string | undefined;
@@ -913,12 +953,13 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => {
         emitInitialSnapshot([mockUserMessage, incompleteAssistant]);
         activeSession!.fireEvent({ type: 'lock_state_changed', locked: true });
       });
-      await waitFor(() => expect(result.current.isLockedByIncompleteTail).toBe(true));
+      expect(result.current.isLockedByIncompleteTail).toBe(true);
 
       await act(async () => {
         await result.current.sendEditedMessage('chat_123', 'msg_user_1', 'Try again');
@@ -932,9 +973,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       let outcome: string | undefined;
       await act(async () => {
@@ -960,9 +1002,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       await act(async () => {
         await result.current.sendEditedMessage(
@@ -981,9 +1024,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       let sent: boolean | undefined;
       await act(async () => {
@@ -1001,7 +1045,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot());
 
       const forkedChat = await result.current.forkChat('chat_123', 'msg_user_1');
@@ -1015,7 +1060,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const forkedChat = await result.current.forkChat('chat_different', 'msg_1');
 
@@ -1030,7 +1076,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       await result.current.overrideModel('chat_123', 'api_new', 'gpt-3.5');
 
@@ -1047,7 +1094,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       await act(async () => {
         await expect(
@@ -1064,7 +1112,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
       await result.current.overrideModel('chat_different', 'api_new', 'gpt-3.5');
@@ -1078,7 +1127,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       await result.current.updateChatName('chat_123', 'New Name');
 
@@ -1095,7 +1145,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
       await result.current.updateChatName('chat_different', 'New Name');
@@ -1112,7 +1163,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       let rename!: Promise<void>;
       act(() => {
@@ -1140,7 +1192,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
       await result.current.updateChatName('chat_123', '   ');
@@ -1177,15 +1230,14 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse]));
 
-      await waitFor(() => {
-        expect(result.current.unresolvedToolCalls).not.toBeNull();
-        expect(result.current.unresolvedToolCalls).toHaveLength(1);
-        expect(result.current.unresolvedToolCalls![0].name).toBe('ping');
-      });
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
+      expect(result.current.unresolvedToolCalls).toHaveLength(1);
+      expect(result.current.unresolvedToolCalls![0].name).toBe('ping');
     });
 
     it('continue mode delegates to GremlinSession.resolveContinue', async () => {
@@ -1193,10 +1245,11 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse]));
 
-      await waitFor(() => expect(result.current.unresolvedToolCalls).not.toBeNull());
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
 
       await act(async () => {
         await result.current.resolvePendingToolCalls('continue', 'follow up');
@@ -1216,10 +1269,11 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse]));
 
-      await waitFor(() => expect(result.current.unresolvedToolCalls).not.toBeNull());
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
 
       await act(async () => {
         await result.current.resolvePendingToolCalls('stop');
@@ -1250,10 +1304,11 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse]));
 
-      await waitFor(() => expect(result.current.unresolvedToolCalls).not.toBeNull());
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
 
       const attachments = [
         { id: 'att_1', type: 'image' as const, mimeType: 'image/png' as const, data: 'AAAA' },
@@ -1279,9 +1334,10 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse]));
-      await waitFor(() => expect(result.current.unresolvedToolCalls).not.toBeNull());
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
       activeSession!.send.mockRejectedValueOnce(new ProtocolError('CHAT_BUSY', 'busy'));
 
       let resolved: boolean | undefined;
@@ -1321,12 +1377,13 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() =>
         emitInitialSnapshot([mockUserMessage, mockAssistantWithToolUse, toolResultMessage])
       );
 
-      await waitFor(() => expect(result.current.messages).toHaveLength(3));
+      expect(result.current.messages).toHaveLength(3);
 
       expect(result.current.unresolvedToolCalls).toBeNull();
     });
@@ -1339,7 +1396,8 @@ describe('useChat', () => {
         { initialProps: { chatId: 'chat_123' } }
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       const firstSession = activeSession!;
 
       const newChat = { ...mockChat, id: 'chat_456', name: 'New Chat' };
@@ -1347,7 +1405,8 @@ describe('useChat', () => {
 
       rerender({ chatId: 'chat_456' });
 
-      await waitFor(() => expect(activeSession).not.toBe(firstSession));
+      await flush();
+      expect(activeSession).not.toBe(firstSession);
 
       expect(firstSession.dispose).toHaveBeenCalled();
       expect(sessionConstructorCalls).toEqual([{ chatId: 'chat_123' }, { chatId: 'chat_456' }]);
@@ -1361,12 +1420,11 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => {
-        expect(result.current.currentApiDefId).toBe('api_123');
-        expect(result.current.currentModelId).toBe('gpt-4');
-        expect(result.current.parentApiDefId).toBe('api_123');
-        expect(result.current.parentModelId).toBe('gpt-4');
-      });
+      await flush();
+      expect(result.current.currentApiDefId).toBe('api_123');
+      expect(result.current.currentModelId).toBe('gpt-4');
+      expect(result.current.parentApiDefId).toBe('api_123');
+      expect(result.current.parentModelId).toBe('gpt-4');
     });
 
     it('uses chat overrides for current and project for parent', async () => {
@@ -1381,12 +1439,11 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => {
-        expect(result.current.currentApiDefId).toBe('api_override');
-        expect(result.current.currentModelId).toBe('claude-3');
-        expect(result.current.parentApiDefId).toBe('api_123');
-        expect(result.current.parentModelId).toBe('gpt-4');
-      });
+      await flush();
+      expect(result.current.currentApiDefId).toBe('api_override');
+      expect(result.current.currentModelId).toBe('claude-3');
+      expect(result.current.parentApiDefId).toBe('api_123');
+      expect(result.current.parentModelId).toBe('gpt-4');
     });
   });
 
@@ -1414,10 +1471,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(4));
+      expect(result.current.messages).toHaveLength(4);
 
       // Simulate reconnect — replay the exact same messages
       act(() => {
@@ -1429,10 +1487,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(4);
-        expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
-      });
+      expect(result.current.messages).toHaveLength(4);
+      expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
     });
 
     it('removes messages deleted on server during disconnect', async () => {
@@ -1445,10 +1501,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(4));
+      expect(result.current.messages).toHaveLength(4);
 
       // Reconnect with m3 + m4 deleted on server
       act(() => {
@@ -1459,10 +1516,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(2);
-        expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2']);
-      });
+      expect(result.current.messages).toHaveLength(2);
+      expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2']);
     });
 
     it('appends new messages added on server during disconnect', async () => {
@@ -1470,10 +1525,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       // Reconnect with new messages added after the existing ones
       const newMsg = makeMsg('m3');
@@ -1487,10 +1543,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(4);
-        expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
-      });
+      expect(result.current.messages).toHaveLength(4);
+      expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm2', 'm3', 'm4']);
     });
 
     it('truncates and rebuilds when a middle message was deleted', async () => {
@@ -1503,10 +1557,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(4));
+      expect(result.current.messages).toHaveLength(4);
 
       // Reconnect: m2 was deleted on server, so positions shift at index 1
       act(() => {
@@ -1518,10 +1573,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(3);
-        expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm3', 'm4']);
-      });
+      expect(result.current.messages).toHaveLength(3);
+      expect(result.current.messages.map(m => m.id)).toEqual(['m1', 'm3', 'm4']);
     });
 
     it('handles complete replacement when first message differs', async () => {
@@ -1529,10 +1582,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+      expect(result.current.messages).toHaveLength(2);
 
       // Reconnect with entirely different messages
       const newMsgs = [makeMsg('x1'), makeMsg('x2', 'assistant'), makeMsg('x3')];
@@ -1545,10 +1599,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(3);
-        expect(result.current.messages.map(m => m.id)).toEqual(['x1', 'x2', 'x3']);
-      });
+      expect(result.current.messages).toHaveLength(3);
+      expect(result.current.messages.map(m => m.id)).toEqual(['x1', 'x2', 'x3']);
     });
 
     it('strips unstable pending_tool_result messages and replaces with finalized version', async () => {
@@ -1601,14 +1653,15 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       // Initial snapshot + pending tool result
       act(() => {
         emitInitialSnapshot(msgs);
         activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
       });
-      await waitFor(() => expect(result.current.messages).toHaveLength(3));
+      expect(result.current.messages).toHaveLength(3);
       expect(result.current.messages[2].id).toBe('msg_pending_tool');
 
       // Reconnect — server has finalized the tool result
@@ -1621,12 +1674,10 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.messages).toHaveLength(3);
-        const toolMsg = result.current.messages[2];
-        expect(toolMsg.id).toBe('msg_pending_tool');
-        expect(toolMsg.content.content).toBe('final result');
-      });
+      expect(result.current.messages).toHaveLength(3);
+      const toolMsg = result.current.messages[2];
+      expect(toolMsg.id).toBe('msg_pending_tool');
+      expect(toolMsg.content.content).toBe('final result');
     });
 
     it('resets loopPhase to idle on reconnect_start', async () => {
@@ -1634,10 +1685,11 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.snapshotLoading).toBe(false));
+      expect(result.current.snapshotLoading).toBe(false);
 
       // Start a loop to set loopPhase to pending
       act(() => {
@@ -1685,52 +1737,53 @@ describe('useChat', () => {
         timestamp: new Date('2024-01-01'),
       };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { result } = renderHook(() =>
+          useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+        );
+        await flush();
+        expect(result.current.chat).toBeTruthy();
 
-      act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+        act(() => emitInitialSnapshot(msgs));
+        expect(result.current.messages).toHaveLength(2);
 
-      // Disconnect mid-minion: reconnect snapshot replays the persisted
-      // messages, the synthetic loop_started, then the pending placeholder
-      // and its merged tool_block_update — same order GremlinServer.attachChat
-      // emits in.
-      act(() => {
-        activeSession!.fireEvent({ type: 'reconnect_start' });
-        activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
-        activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
-        activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
-        activeSession!.fireEvent({
-          type: 'tool_block_update',
-          toolUseId: 'tu_minion',
-          block: {
-            renderingGroups: [
-              { category: 'text', blocks: [{ type: 'text', text: 'minion progress so far' }] },
-            ],
-            status: 'running',
-          },
+        // Disconnect mid-minion: reconnect snapshot replays the persisted
+        // messages, the synthetic loop_started, then the pending placeholder
+        // and its merged tool_block_update — same order GremlinServer.attachChat
+        // emits in.
+        act(() => {
+          activeSession!.fireEvent({ type: 'reconnect_start' });
+          activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
+          activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
+          activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
+          activeSession!.fireEvent({
+            type: 'tool_block_update',
+            toolUseId: 'tu_minion',
+            block: {
+              renderingGroups: [
+                { category: 'text', blocks: [{ type: 'text', text: 'minion progress so far' }] },
+              ],
+              status: 'running',
+            },
+          });
+          activeSession!.fireEvent({ type: 'snapshot_complete' });
         });
-        activeSession!.fireEvent({ type: 'snapshot_complete' });
-      });
 
-      // Placeholder must survive snapshot_complete's trim so the throttled
-      // tool_block_update flush has a message to land on. Wait past the
-      // 200ms streaming throttle for renderingGroups to populate.
-      await waitFor(
-        () => {
-          expect(result.current.messages).toHaveLength(3);
-          const placeholder = result.current.messages[2];
-          expect(placeholder.id).toBe('msg_pending_tool');
-          const block = (placeholder.content.renderingContent ?? [])[0]?.blocks[0];
-          expect(block).toBeDefined();
-          expect((block as { renderingGroups?: unknown[] }).renderingGroups).toBeDefined();
-        },
-        { timeout: 1000 }
-      );
+        // Advance past the 200ms streaming throttle for renderingGroups to populate.
+        act(() => vi.advanceTimersByTime(250));
+
+        expect(result.current.messages).toHaveLength(3);
+        const placeholder = result.current.messages[2];
+        expect(placeholder.id).toBe('msg_pending_tool');
+        const block = (placeholder.content.renderingContent ?? [])[0]?.blocks[0];
+        expect(block).toBeDefined();
+        expect((block as { renderingGroups?: unknown[] }).renderingGroups).toBeDefined();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('rehydrates minion streaming UI from tool_groups_snapshot on reconnect', async () => {
@@ -1774,48 +1827,51 @@ describe('useChat', () => {
         blocks: [{ type: 'text' as const, text: 'minion is thinking...' }],
       };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { result } = renderHook(() =>
+          useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+        );
+        await flush();
+        expect(result.current.chat).toBeTruthy();
 
-      act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+        act(() => emitInitialSnapshot(msgs));
+        expect(result.current.messages).toHaveLength(2);
 
-      act(() => {
-        activeSession!.fireEvent({ type: 'reconnect_start' });
-        activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
-        activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
-        activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
-        // No live `tool_block_update.renderingGroups` this time — the
-        // tool_groups_snapshot is the only carrier of in-flight content.
-        activeSession!.fireEvent({
-          type: 'tool_groups_snapshot',
-          toolUseId: 'tu_minion_2',
-          infoGroup,
-          accumulatedGroups: [],
-          streamingGroups: [streamingGroup],
+        act(() => {
+          activeSession!.fireEvent({ type: 'reconnect_start' });
+          activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
+          activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
+          activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
+          // No live `tool_block_update.renderingGroups` this time — the
+          // tool_groups_snapshot is the only carrier of in-flight content.
+          activeSession!.fireEvent({
+            type: 'tool_groups_snapshot',
+            toolUseId: 'tu_minion_2',
+            infoGroup,
+            accumulatedGroups: [],
+            streamingGroups: [streamingGroup],
+          });
+          activeSession!.fireEvent({ type: 'snapshot_complete' });
         });
-        activeSession!.fireEvent({ type: 'snapshot_complete' });
-      });
 
-      await waitFor(
-        () => {
-          expect(result.current.messages).toHaveLength(3);
-          const placeholder = result.current.messages[2];
-          expect(placeholder.id).toBe('msg_pending_tool_2');
-          const block = (placeholder.content.renderingContent ?? [])[0]?.blocks[0] as {
-            renderingGroups?: unknown[];
-          };
-          expect(block.renderingGroups).toBeDefined();
-          expect(block.renderingGroups).toHaveLength(2); // info + streaming
-          expect(result.current.loopPhase).toBe('streaming');
-          expect(result.current.isLoading).toBe(true);
-        },
-        { timeout: 1000 }
-      );
+        act(() => vi.advanceTimersByTime(250));
+
+        expect(result.current.messages).toHaveLength(3);
+        const placeholder = result.current.messages[2];
+        expect(placeholder.id).toBe('msg_pending_tool_2');
+        const block = (placeholder.content.renderingContent ?? [])[0]?.blocks[0] as {
+          renderingGroups?: unknown[];
+        };
+        expect(block.renderingGroups).toBeDefined();
+        expect(block.renderingGroups).toHaveLength(2); // info + streaming
+        expect(result.current.loopPhase).toBe('streaming');
+        expect(result.current.isLoading).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('rehydrates the in-flight assistant bubble from streaming_snapshot on reconnect', async () => {
@@ -1831,34 +1887,37 @@ describe('useChat', () => {
         blocks: [{ type: 'text' as const, text: 'partial answer so far' }],
       };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { result } = renderHook(() =>
+          useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+        );
+        await flush();
+        expect(result.current.chat).toBeTruthy();
 
-      act(() => emitInitialSnapshot(msgs));
-      await waitFor(() => expect(result.current.messages).toHaveLength(2));
+        act(() => emitInitialSnapshot(msgs));
+        expect(result.current.messages).toHaveLength(2);
 
-      // reconnect_start clears any prior streaming groups; the snapshot refills
-      // them via streaming_snapshot, which lands after snapshot_complete and
-      // the (assistant) message_created that would otherwise clear the bubble.
-      act(() => {
-        activeSession!.fireEvent({ type: 'reconnect_start' });
-        activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
-        activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
-        activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
-        activeSession!.fireEvent({ type: 'snapshot_complete' });
-        activeSession!.fireEvent({ type: 'streaming_snapshot', groups: [streamingGroup] });
-      });
+        // reconnect_start clears any prior streaming groups; the snapshot refills
+        // them via streaming_snapshot, which lands after snapshot_complete and
+        // the (assistant) message_created that would otherwise clear the bubble.
+        act(() => {
+          activeSession!.fireEvent({ type: 'reconnect_start' });
+          activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[0] });
+          activeSession!.fireEvent({ type: 'message_created', message: msgs[1] });
+          activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
+          activeSession!.fireEvent({ type: 'snapshot_complete' });
+          activeSession!.fireEvent({ type: 'streaming_snapshot', groups: [streamingGroup] });
+        });
 
-      await waitFor(
-        () => {
-          expect(result.current.streamingGroups).toEqual([streamingGroup]);
-          expect(result.current.isLoading).toBe(true);
-        },
-        { timeout: 1000 }
-      );
+        act(() => vi.advanceTimersByTime(250));
+
+        expect(result.current.streamingGroups).toEqual([streamingGroup]);
+        expect(result.current.isLoading).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('applies tool_groups_delta streaming_ops events to placeholder rendering', async () => {
@@ -1899,58 +1958,61 @@ describe('useChat', () => {
         blocks: [{ type: 'text' as const, text: 'Hi' }],
       };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { result } = renderHook(() =>
+          useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+        );
+        await flush();
+        expect(result.current.chat).toBeTruthy();
 
-      act(() => {
-        emitInitialSnapshot([]);
-      });
+        act(() => {
+          emitInitialSnapshot([]);
+        });
 
-      act(() => {
-        activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
-        activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
-        activeSession!.fireEvent({
-          type: 'tool_groups_delta',
-          toolUseId: 'tu_minion_3',
-          delta: {
-            kind: 'init',
-            infoGroup,
-            accumulatedGroups: [],
-            streamingGroups: [initialStreaming],
-          },
-        });
-        activeSession!.fireEvent({
-          type: 'tool_groups_delta',
-          toolUseId: 'tu_minion_3',
-          delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: ', world' }] },
-        });
-        activeSession!.fireEvent({
-          type: 'tool_groups_delta',
-          toolUseId: 'tu_minion_3',
-          delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: '!' }] },
-        });
-      });
-
-      await waitFor(
-        () => {
-          const placeholder = result.current.messages.find(m => m.id === 'msg_pending_tool_3');
-          expect(placeholder).toBeDefined();
-          const block = (placeholder!.content.renderingContent ?? [])[0]?.blocks[0] as {
-            renderingGroups?: { blocks: { type: string; text?: string }[] }[];
-          };
-          expect(block.renderingGroups).toBeDefined();
-          // Assembled = [info, streaming]; streaming text is 'Hi, world!'
-          expect(block.renderingGroups).toHaveLength(2);
-          expect(block.renderingGroups![1].blocks[0]).toMatchObject({
-            type: 'text',
-            text: 'Hi, world!',
+        act(() => {
+          activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
+          activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
+          activeSession!.fireEvent({
+            type: 'tool_groups_delta',
+            toolUseId: 'tu_minion_3',
+            delta: {
+              kind: 'init',
+              infoGroup,
+              accumulatedGroups: [],
+              streamingGroups: [initialStreaming],
+            },
           });
-          expect(result.current.loopPhase).toBe('streaming');
-        },
-        { timeout: 1000 }
-      );
+          activeSession!.fireEvent({
+            type: 'tool_groups_delta',
+            toolUseId: 'tu_minion_3',
+            delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: ', world' }] },
+          });
+          activeSession!.fireEvent({
+            type: 'tool_groups_delta',
+            toolUseId: 'tu_minion_3',
+            delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: '!' }] },
+          });
+        });
+
+        act(() => vi.advanceTimersByTime(250));
+
+        const placeholder = result.current.messages.find(m => m.id === 'msg_pending_tool_3');
+        expect(placeholder).toBeDefined();
+        const block = (placeholder!.content.renderingContent ?? [])[0]?.blocks[0] as {
+          renderingGroups?: { blocks: { type: string; text?: string }[] }[];
+        };
+        expect(block.renderingGroups).toBeDefined();
+        // Assembled = [info, streaming]; streaming text is 'Hi, world!'
+        expect(block.renderingGroups).toHaveLength(2);
+        expect(block.renderingGroups![1].blocks[0]).toMatchObject({
+          type: 'text',
+          text: 'Hi, world!',
+        });
+        expect(result.current.loopPhase).toBe('streaming');
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('keeps a completed tool block complete when a trailing groups delta flushes at loop end', async () => {
@@ -1990,65 +2052,69 @@ describe('useChat', () => {
         blocks: [{ type: 'tool_info' as const, input: 'go' }],
       };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { result } = renderHook(() =>
+          useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+        );
+        await flush();
+        expect(result.current.chat).toBeTruthy();
 
-      act(() => {
-        emitInitialSnapshot([]);
-      });
+        act(() => {
+          emitInitialSnapshot([]);
+        });
 
-      act(() => {
-        activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
-        activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
-        activeSession!.fireEvent({
-          type: 'tool_groups_delta',
-          toolUseId: 'tu_minion_4',
-          delta: {
-            kind: 'init',
-            infoGroup,
-            accumulatedGroups: [],
-            streamingGroups: [
-              { category: 'text' as const, blocks: [{ type: 'text' as const, text: 'working' }] },
-            ],
-          },
-        });
-        // Final delta lands in the groups buffer, then the tool completes,
-        // then the loop ends — all before any throttle timer fires.
-        activeSession!.fireEvent({
-          type: 'tool_groups_delta',
-          toolUseId: 'tu_minion_4',
-          delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: '... done' }] },
-        });
-        activeSession!.fireEvent({
-          type: 'tool_block_update',
-          toolUseId: 'tu_minion_4',
-          block: { status: 'complete', content: 'minion final answer' },
-        });
-        activeSession!.fireEvent({ type: 'loop_ended', loopId: 'loop_1', status: 'complete' });
-      });
-
-      await waitFor(
-        () => {
-          const placeholder = result.current.messages.find(m => m.id === 'msg_pending_tool_4');
-          expect(placeholder).toBeDefined();
-          const block = (placeholder!.content.renderingContent ?? [])[0]?.blocks[0] as {
-            status?: string;
-            content?: string;
-            renderingGroups?: { blocks: { type: string; text?: string }[] }[];
-          };
-          expect(block.status).toBe('complete');
-          expect(block.content).toBe('minion final answer');
-          // The trailing delta's groups still land — only status is protected.
-          expect(block.renderingGroups).toBeDefined();
-          expect(block.renderingGroups![1].blocks[0]).toMatchObject({
-            type: 'text',
-            text: 'working... done',
+        act(() => {
+          activeSession!.fireEvent({ type: 'loop_started', loopId: 'loop_1' });
+          activeSession!.fireEvent({ type: 'pending_tool_result', message: pendingToolMsg });
+          activeSession!.fireEvent({
+            type: 'tool_groups_delta',
+            toolUseId: 'tu_minion_4',
+            delta: {
+              kind: 'init',
+              infoGroup,
+              accumulatedGroups: [],
+              streamingGroups: [
+                { category: 'text' as const, blocks: [{ type: 'text' as const, text: 'working' }] },
+              ],
+            },
           });
-        },
-        { timeout: 1000 }
-      );
+          // Final delta lands in the groups buffer, then the tool completes,
+          // then the loop ends — all before any throttle timer fires.
+          activeSession!.fireEvent({
+            type: 'tool_groups_delta',
+            toolUseId: 'tu_minion_4',
+            delta: {
+              kind: 'streaming_ops',
+              ops: [{ op: 'append', g: 0, b: 0, text: '... done' }],
+            },
+          });
+          activeSession!.fireEvent({
+            type: 'tool_block_update',
+            toolUseId: 'tu_minion_4',
+            block: { status: 'complete', content: 'minion final answer' },
+          });
+          activeSession!.fireEvent({ type: 'loop_ended', loopId: 'loop_1', status: 'complete' });
+        });
+
+        const placeholder = result.current.messages.find(m => m.id === 'msg_pending_tool_4');
+        expect(placeholder).toBeDefined();
+        const block = (placeholder!.content.renderingContent ?? [])[0]?.blocks[0] as {
+          status?: string;
+          content?: string;
+          renderingGroups?: { blocks: { type: string; text?: string }[] }[];
+        };
+        expect(block.status).toBe('complete');
+        expect(block.content).toBe('minion final answer');
+        // The trailing delta's groups still land — only status is protected.
+        expect(block.renderingGroups).toBeDefined();
+        expect(block.renderingGroups![1].blocks[0]).toMatchObject({
+          type: 'text',
+          text: 'working... done',
+        });
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
@@ -2260,7 +2326,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       expect(result.current.snapshotLoading).toBe(true);
 
@@ -2268,19 +2335,18 @@ describe('useChat', () => {
         emitInitialSnapshot();
       });
 
-      await waitFor(() => {
-        expect(result.current.snapshotLoading).toBe(false);
-      });
+      expect(result.current.snapshotLoading).toBe(false);
     });
 
     it('re-enters snapshotLoading on reconnect_start and clears on snapshot_complete', async () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.snapshotLoading).toBe(false));
+      expect(result.current.snapshotLoading).toBe(false);
 
       act(() => {
         activeSession!.fireEvent({ type: 'reconnect_start' });
@@ -2293,7 +2359,7 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => expect(result.current.snapshotLoading).toBe(false));
+      expect(result.current.snapshotLoading).toBe(false);
     });
 
     it('suppresses showContinueBanner during snapshot loading', async () => {
@@ -2320,7 +2386,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       // Feed messages without snapshot_complete — still loading
       act(() => {
@@ -2339,10 +2406,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.snapshotLoading).toBe(false);
-        expect(result.current.showContinueBanner).toBe(true);
-      });
+      expect(result.current.snapshotLoading).toBe(false);
+      expect(result.current.showContinueBanner).toBe(true);
     });
 
     it('shows showContinueBanner for plain user message at tail', async () => {
@@ -2350,7 +2415,8 @@ describe('useChat', () => {
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
 
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       // Emit snapshot ending with a plain user message (no tool results)
       act(() => {
@@ -2359,10 +2425,8 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.snapshotLoading).toBe(false);
-        expect(result.current.showContinueBanner).toBe(true);
-      });
+      expect(result.current.snapshotLoading).toBe(false);
+      expect(result.current.showContinueBanner).toBe(true);
     });
 
     it('suppresses unresolvedToolCalls during snapshot loading', async () => {
@@ -2388,7 +2452,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       // Feed messages without snapshot_complete
       act(() => {
@@ -2405,11 +2470,9 @@ describe('useChat', () => {
         activeSession!.fireEvent({ type: 'snapshot_complete' });
       });
 
-      await waitFor(() => {
-        expect(result.current.snapshotLoading).toBe(false);
-        expect(result.current.unresolvedToolCalls).not.toBeNull();
-        expect(result.current.unresolvedToolCalls).toHaveLength(1);
-      });
+      expect(result.current.snapshotLoading).toBe(false);
+      expect(result.current.unresolvedToolCalls).not.toBeNull();
+      expect(result.current.unresolvedToolCalls).toHaveLength(1);
     });
 
     it('resets snapshotLoading to true when chatId changes', async () => {
@@ -2417,10 +2480,11 @@ describe('useChat', () => {
         ({ chatId }) => useChat({ chatId, callbacks: mockCallbacks }),
         { initialProps: { chatId: 'chat_123' } }
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       act(() => emitInitialSnapshot());
-      await waitFor(() => expect(result.current.snapshotLoading).toBe(false));
+      expect(result.current.snapshotLoading).toBe(false);
 
       const newChat = { ...mockChat, id: 'chat_456', name: 'New Chat' };
       vi.mocked(gremlinClient.getChat).mockResolvedValue(newChat);
@@ -2447,7 +2511,8 @@ describe('useChat', () => {
         renders++;
         return useChat({ chatId: 'chat_123', callbacks: mockCallbacks });
       });
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
       act(() => activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat }));
 
       const rendersBeforeReplay = renders;
@@ -2470,7 +2535,8 @@ describe('useChat', () => {
       const { result } = renderHook(() =>
         useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
       );
-      await waitFor(() => expect(result.current.chat).toBeTruthy());
+      await flush();
+      expect(result.current.chat).toBeTruthy();
 
       const replay = [replayMessage(0), replayMessage(1), replayMessage(2)];
       act(() => emitInitialSnapshot(replay));

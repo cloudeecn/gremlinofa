@@ -1077,7 +1077,7 @@ export const memoryTool: ClientSideTool = {
   name: 'memory',
   displayName: 'Memory',
   displaySubtitle: 'Use a virtual FS to remember across conversations (Optimized for Anthropic)',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   optionDefinitions: [
     {
       type: 'boolean',

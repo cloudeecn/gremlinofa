@@ -109,6 +109,20 @@ function compareMatchSpecificity(a: FlattenedModelKnowledge, b: FlattenedModelKn
 }
 
 /**
+ * Which knowledge entries an API type reads. Subscription-backed providers
+ * have no price list of their own, so they borrow the entries of the API that
+ * serves the same models: cost then reads as "what this would cost on an API key".
+ */
+function knowledgeApiTypes(apiType: APIType): APIType[] {
+  // The ChatGPT backend serves the same gpt-5.x / codex slugs the Responses API does.
+  if (apiType === 'chatgpt-subscription') return ['responses_api'];
+  // agy resells Gemini, Claude, and OpenAI/GPT models under ids that keep the
+  // vendor's prefix (`gemini-4-neon`, `claude-opus-5-5`, `gpt-5.4`).
+  if (apiType === 'agy') return ['google', 'anthropic', 'responses_api'];
+  return [apiType];
+}
+
+/**
  * Build model knowledge storage for an API definition
  */
 function buildModelKnowledgeStorage(apiDefinition: APIDefinition): ModelKnowledgeStorage {
@@ -118,18 +132,14 @@ function buildModelKnowledgeStorage(apiDefinition: APIDefinition): ModelKnowledg
   };
 
   const { baseUrl } = apiDefinition;
-  // The ChatGPT backend serves the same gpt-5.x / codex slugs the Responses
-  // API does, so it borrows every `responses_api` knowledge entry instead of
-  // being listed on each one.
-  const apiType: APIType =
-    apiDefinition.apiType === 'chatgpt-subscription' ? 'responses_api' : apiDefinition.apiType;
+  const apiTypes = knowledgeApiTypes(apiDefinition.apiType);
 
   // Step 1 & 2: Flatten and filter matches
   for (const knowledge of ALL_MODEL_KNOWLEDGE) {
     if (!knowledge) continue;
     for (const match of knowledge.matches) {
       // Check apiType match
-      if (!match.apiType.includes(apiType)) continue;
+      if (!match.apiType.some(type => apiTypes.includes(type))) continue;
 
       // Check endpoint match
       if (!matchesEndpoint(baseUrl, match.endpoint)) continue;

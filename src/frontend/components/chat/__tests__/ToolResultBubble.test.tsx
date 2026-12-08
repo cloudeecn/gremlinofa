@@ -1,6 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { fireEvent, render, screen } from '@testing-library/react';
 import ToolResultBubble from '../ToolResultBubble';
 import type { Message } from '../../../../shared/protocol/types';
 import type { ToolResultRenderBlock } from '../../../../shared/protocol/types/content';
@@ -11,8 +10,8 @@ vi.mock('../ToolResultView', () => ({
 }));
 
 /** Token detail lives on the info bar's expanded row; cost stays on the trigger row. */
-async function expandInfoBar() {
-  await userEvent.click(screen.getByRole('button', { name: 'Message details' }));
+function expandInfoBar() {
+  fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
 }
 
 function createToolResultMessage(overrides?: {
@@ -46,7 +45,7 @@ function createToolResultMessage(overrides?: {
 }
 
 describe('ToolResultBubble', () => {
-  it('shows cost metadata when messageCost > 0', async () => {
+  it('shows cost metadata when messageCost > 0', () => {
     const message = createToolResultMessage({
       metadata: {
         inputTokens: 5000,
@@ -59,7 +58,7 @@ describe('ToolResultBubble', () => {
 
     expect(screen.getByText(/\$0\.042/)).toBeInTheDocument();
     expect(screen.queryByText(/↑5000/)).not.toBeInTheDocument();
-    await expandInfoBar();
+    expandInfoBar();
     expect(screen.getByText(/↑5000/)).toBeInTheDocument();
     expect(screen.getByText(/↓2000/)).toBeInTheDocument();
   });
@@ -80,7 +79,7 @@ describe('ToolResultBubble', () => {
     expect(screen.queryByText(/\$0\.000/)).not.toBeInTheDocument();
   });
 
-  it('formats large token counts with k suffix', async () => {
+  it('formats large token counts with k suffix', () => {
     const message = createToolResultMessage({
       metadata: {
         inputTokens: 15000,
@@ -90,13 +89,13 @@ describe('ToolResultBubble', () => {
     });
 
     render(<ToolResultBubble message={message} />);
-    await expandInfoBar();
+    expandInfoBar();
 
     expect(screen.getByText(/↑15\.0k/)).toBeInTheDocument();
     expect(screen.getByText(/↓8000/)).toBeInTheDocument();
   });
 
-  it('shows reasoning and cache tokens when present', async () => {
+  it('shows reasoning and cache tokens when present', () => {
     const message = createToolResultMessage({
       metadata: {
         inputTokens: 1000,
@@ -109,14 +108,14 @@ describe('ToolResultBubble', () => {
     });
 
     render(<ToolResultBubble message={message} />);
-    await expandInfoBar();
+    expandInfoBar();
 
     expect(screen.getByText(/R:3000/)).toBeInTheDocument();
     expect(screen.getByText(/C↑2000/)).toBeInTheDocument();
     expect(screen.getByText(/C↓4000/)).toBeInTheDocument();
   });
 
-  it('hides reasoning and cache tokens when zero', async () => {
+  it('hides reasoning and cache tokens when zero', () => {
     const message = createToolResultMessage({
       metadata: {
         inputTokens: 1000,
@@ -129,7 +128,7 @@ describe('ToolResultBubble', () => {
     });
 
     render(<ToolResultBubble message={message} />);
-    await expandInfoBar();
+    expandInfoBar();
 
     expect(screen.getByText(/↑1000/)).toBeInTheDocument();
     expect(screen.queryByText(/R:/)).not.toBeInTheDocument();

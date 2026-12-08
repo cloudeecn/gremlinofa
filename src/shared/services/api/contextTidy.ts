@@ -52,12 +52,26 @@ export function findThinkingBoundaryN(messages: Message<unknown>[], n: number): 
 }
 
 /**
+ * True when a message carries attachments or injected files that remain
+ * meaningful even if its plain `content` text is empty.
+ */
+export function hasNonTextContent(msg: Message<unknown>): boolean {
+  return Boolean(
+    msg.attachments?.length ||
+    msg.content.attachmentIds?.length ||
+    msg.content.injectedFiles?.length ||
+    msg.content.injectedFilesAfter?.length
+  );
+}
+
+/**
  * Model-agnostic message tidy for messages from a different provider.
  *
  * In checkpoint mode (isCheckpointMessage=false, but within checkpoint range):
  * filters toolCalls by tidyToolNames, toolResults by removedToolUseIds.
  *
- * Always drops messages with no text content and no remaining tool blocks.
+ * Always drops messages with no text content, no non-text content (attachments
+ * or injected files), and no remaining tool blocks.
  *
  * @returns null if the message should be dropped, otherwise the (possibly filtered) message
  *          and any tool_use IDs that were removed.
@@ -75,7 +89,7 @@ export function tidyAgnosticMessage(
 
   if (!toolCalls?.length && !toolResults?.length) {
     const hasText = msg.content.content.trim().length > 0;
-    return { message: hasText ? msg : null, newRemovedIds: [] };
+    return { message: hasText || hasNonTextContent(msg) ? msg : null, newRemovedIds: [] };
   }
 
   const newRemovedIds: string[] = [];
@@ -104,7 +118,9 @@ export function tidyAgnosticMessage(
 
   const hasText = msg.content.content.trim().length > 0;
   const hasRemainingTools = (keptToolCalls?.length ?? 0) + (keptToolResults?.length ?? 0) > 0;
-  if (!hasText && !hasRemainingTools) return { message: null, newRemovedIds };
+  if (!hasText && !hasRemainingTools && !hasNonTextContent(msg)) {
+    return { message: null, newRemovedIds };
+  }
 
   return {
     message: {

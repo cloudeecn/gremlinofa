@@ -1,7 +1,13 @@
 {
   "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "declarationMap": true,
+    "rootDir": "./src/server",
+    "outDir": "./node_modules/.tmp/dts/server",
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.server.tsbuildinfo",
     "target": "ES2023",
+    "useDefineForClassFields": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "ESNext",
     "types": ["node"],
@@ -12,11 +18,9 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
-    "noEmit": true,
-    "baseUrl": ".",
     "paths": {
-      "@shared/*": ["src/shared/*"],
-      "@server/*": ["src/server/*"]
+      "@shared/*": ["./src/shared/*"],
+      "@server/*": ["./src/server/*"]
     },
 
     /* Linting */
@@ -28,5 +32,6 @@
     "noUncheckedSideEffectImports": true
   },
   "include": ["src/server"],
-  "exclude": ["src/server/**/__tests__", "src/server/**/*.test.ts"]
+  "exclude": ["src/server/**/__tests__", "src/server/**/*.test.ts", "src/server/**/*.test.tsx"],
+  "references": [{ "path": "./tsconfig.shared.json" }]
 }

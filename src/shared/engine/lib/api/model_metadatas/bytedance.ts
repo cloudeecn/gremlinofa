@@ -48,7 +48,12 @@ function seed(
 }
 
 export const BYTEDANCE_MODELS: ModelKnowledge[] = [
-  // Seed 2.1: one flat price across the whole window.
+  // Seed 2.1: one flat price across the whole window. The first 2.1 Pro
+  // snapshot (260628) has a 256K window at the same price.
+  seed('doubao-seed-2-1-pro-260628', 6, 1.2, 30, {
+    contextWindow: 256000,
+    maxOutputTokens: 256000,
+  }),
   seed('doubao-seed-2-1-pro', 6, 1.2, 30, { contextWindow: 1024000, maxOutputTokens: 256000 }),
   seed('doubao-seed-2-1-turbo', 3, 0.6, 15, { contextWindow: 256000, maxOutputTokens: 256000 }),
   seed('doubao-seed-2-1-lite', 0.8, 0.16, 2.7, { contextWindow: 1024000, maxOutputTokens: 256000 }),
@@ -56,7 +61,8 @@ export const BYTEDANCE_MODELS: ModelKnowledge[] = [
   seed('doubao-seed-evolving', 6, 1.2, 30, { contextWindow: 1024000, maxOutputTokens: 256000 }),
 
   // Seed 2.0: priced by prompt length. Pro and Code Preview stop working on
-  // 2026-11-24 (no newer 2.0 Pro snapshot).
+  // 2026-11-24 14:00 UTC+8 (no newer 2.0 Pro snapshot). Volcengine points Pro
+  // at 2.1 Lite and Code at `doubao-seed-evolving`.
   seed('doubao-seed-2-0-pro', 3.2, 0.64, 16, {
     contextPricingTiers: [cnyTier(32000, 4.8, 0.96, 24), cnyTier(128000, 9.6, 1.92, 48)],
     contextWindow: 256000,

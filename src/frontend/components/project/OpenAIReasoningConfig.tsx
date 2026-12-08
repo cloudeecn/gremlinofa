@@ -7,9 +7,9 @@ interface OpenAIReasoningConfigProps {
 
 /**
  * Reasoning summary control (shared across providers).
- * - OpenAI/Responses: maps to `reasoning.summary` (auto/concise/detailed).
- * - Anthropic/Bedrock Claude: any non-default value opts into `thinking.display: summarized`
- *   so thinking content is returned. Required on Opus 4.7+ (server default is `omitted`).
+ * - OpenAI/Responses: maps to `reasoning.summary` (auto/concise/detailed; `omit` leaves unset).
+ * - Anthropic/Bedrock Claude: maps to `thinking.display` (detailed → summarized,
+ *   concise → updates, omit → omitted, auto/default → unset).
  */
 export default function OpenAIReasoningConfig({
   reasoningSummary,
@@ -18,8 +18,11 @@ export default function OpenAIReasoningConfig({
   return (
     <div className="space-y-4">
       <div>
-        <label className="mb-2 block text-sm font-medium text-gray-900">Reasoning Summary</label>
+        <label htmlFor="reasoningSummary" className="mb-2 block text-sm font-medium text-gray-900">
+          Reasoning Summary
+        </label>
         <select
+          id="reasoningSummary"
           value={reasoningSummary ?? ''}
           onChange={e =>
             setReasoningSummary(
@@ -32,10 +35,12 @@ export default function OpenAIReasoningConfig({
           <option value="auto">Auto</option>
           <option value="concise">Concise</option>
           <option value="detailed">Detailed</option>
+          <option value="omit">Omit</option>
         </select>
         <p className="mt-1 text-xs text-gray-500">
-          OpenAI/Responses: summary granularity. Anthropic: any value opts into summarized thinking
-          (Opus 4.7 hides it by default).
+          OpenAI/Responses: summary granularity (Omit leaves unset). Anthropic: Detailed →
+          summarized, Concise → updates, Omit → omitted, Auto/default → unset (Opus 4.7+ hides
+          thinking by default).
         </p>
       </div>
     </div>

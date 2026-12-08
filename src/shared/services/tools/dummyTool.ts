@@ -106,7 +106,7 @@ export const dummyTool: ClientSideTool = {
   // template just writes example files to the VFS. The activeHook side-effect
   // can't apply mid-turn (the SDK owns it), so it rides the onActiveHook
   // side-channel — see claudeAgentToolBridge.ts.
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
 
   description:
     'Dynamic Un-inferencing Mock-Message Yielding System. ' +

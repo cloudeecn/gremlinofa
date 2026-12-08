@@ -1,4 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 
 const client = vi.hoisted(() => ({
   configureWorker: vi.fn(async () => {}),
@@ -19,6 +20,54 @@ function deferred<T = void>() {
   });
   return { promise, resolve };
 }
+
+function createMemoryStorage(): Storage {
+  const store = new Map<string, string>();
+  return {
+    get length() {
+      return store.size;
+    },
+    clear() {
+      store.clear();
+    },
+    getItem(key: string) {
+      return store.has(key) ? store.get(key)! : null;
+    },
+    key(index: number) {
+      return Array.from(store.keys())[index] ?? null;
+    },
+    removeItem(key: string) {
+      store.delete(key);
+    },
+    setItem(key: string, value: string) {
+      store.set(key, String(value));
+    },
+  };
+}
+
+let installedLocalStorageStub = false;
+
+beforeAll(() => {
+  if (typeof globalThis.localStorage === 'undefined') {
+    Object.defineProperty(globalThis, 'localStorage', {
+      value: createMemoryStorage(),
+      writable: true,
+      configurable: true,
+    });
+    installedLocalStorageStub = true;
+  }
+});
+
+afterAll(() => {
+  if (installedLocalStorageStub) {
+    delete (globalThis as { localStorage?: unknown }).localStorage;
+    installedLocalStorageStub = false;
+  }
+});
+
+afterEach(() => {
+  localStorage.clear();
+});
 
 describe('bootstrap', () => {
   beforeEach(() => {
@@ -99,7 +148,9 @@ describe('startBootstrap', () => {
     expect(boot.getPhase()).toBe('backend');
 
     workerReady.resolve();
-    await vi.waitFor(() => expect(boot.getPhase()).toBe('unlock'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(boot.getPhase()).toBe('unlock');
 
     initDone.resolve({ ok: true });
     await expect(boot.result).resolves.toMatchObject({ ready: true });

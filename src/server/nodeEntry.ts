@@ -16,6 +16,7 @@ import { WebSocketTransportServer } from './websocketTransport';
 import { GremlinServer } from '../shared/engine/GremlinServer';
 import { RemoteVfsAdapter } from '../shared/services/vfs/RemoteVfsAdapter';
 import { ClaudeAgentClient } from './claudeAgentClient';
+import { AgyClient } from './agyClient';
 import { installLogTimestamps } from './installLogTimestamps';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -102,19 +103,28 @@ server.setBootstrapStorageConfig({ type: 'local' });
 // Session dir resolved from ServerConfig (CLAUDE_AGENT_SESSION_DIR env
 // overrides the default); created lazily on first use so a deploy that
 // never uses claude-agent doesn't fail at startup on a missing dir.
-let claudeAgentSessionDirReady = false;
-server.setBootstrapClaudeAgentClientFactory(
-  deps =>
-    new ClaudeAgentClient(deps, {
-      sessionDir: () => {
-        if (!claudeAgentSessionDirReady) {
-          fs.mkdirSync(config.claudeAgentSessionDir, { recursive: true });
-          claudeAgentSessionDirReady = true;
-        }
-        return config.claudeAgentSessionDir;
-      },
-    })
-);
+const lazyDir = (dir: string) => {
+  let ready = false;
+  return () => {
+    if (!ready) {
+      fs.mkdirSync(dir, { recursive: true });
+      ready = true;
+    }
+    return dir;
+  };
+};
+const agyClient = new AgyClient({
+  sessionDir: lazyDir(config.agySessionDir),
+  idleTimeoutMs: config.agyIdleTimeoutMs,
+  maxProcesses: config.agyMaxProcesses,
+});
+server.setBootstrapServerClientFactories({
+  'claude-agent': deps =>
+    new ClaudeAgentClient(deps, { sessionDir: lazyDir(config.claudeAgentSessionDir) }),
+  // Wraps the host `agy` CLI. One instance for the server's lifetime: it holds
+  // the live `agy acp` processes, which must survive a client re-init.
+  agy: () => agyClient,
+});
 
 // Best-effort: warn at startup if the host `claude` CLI is missing.
 // The SDK fails at first use otherwise, with a less obvious error.
@@ -130,6 +140,20 @@ try {
   }
 } catch {
   console.warn('[server] `claude` CLI probe failed — claude-agent provider may not work');
+}
+
+// Best-effort: warn at startup if the host `agy` CLI is missing.
+try {
+  const probe = spawnSync('agy', ['--version'], { stdio: 'ignore', timeout: 5000 });
+  if ((probe.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
+    console.warn('[server] `agy --version` gave no answer within 5s; skipped the CLI check');
+  } else if (probe.status !== 0) {
+    console.warn(
+      '[server] `agy` CLI not detected on PATH — agy provider will fail until it is installed'
+    );
+  }
+} catch {
+  console.warn('[server] `agy` CLI probe failed — agy provider may not work');
 }
 
 // --------------------------------------------------------------------------
@@ -165,6 +189,8 @@ async function shutdown(signal: string) {
 
   // Close the WebSocket server (aborts active streams + disconnects clients)
   await wsTransport.close();
+
+  agyClient.dispose();
 
   process.exit(0);
 }

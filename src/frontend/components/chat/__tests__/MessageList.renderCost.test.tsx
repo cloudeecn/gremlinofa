@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render } from '@testing-library/react';
 import { useState } from 'react';
 import type { Message } from '../../../../shared/protocol/types';
 import type { RenderingBlockGroup } from '../../../../shared/protocol/types/content';
@@ -56,7 +56,13 @@ function userMessage(i: number): Message<unknown> {
 }
 
 function assistantMessage(i: number): Message<unknown> {
-  const text = `## Answer ${i}\n\nSome **markdown** with \`code\`.\n\n\`\`\`ts\nconst n = ${i};\n\`\`\``;
+  // Keep distinct markdown for the first 10 messages (streaming-tick isolation test);
+  // longer windowing/scrubber fixtures share a template so DOMPurify hits the real LRU cache
+  // while `markdownCalls.count` still counts every MessageBubble call into renderMarkdownSafe.
+  const text =
+    i < 10
+      ? `## Answer ${i}\n\nSome **markdown** with \`code\`.`
+      : '## Answer\n\nSome **markdown** with `code`.';
   return {
     id: `a${i}`,
     role: 'assistant',
@@ -185,6 +191,7 @@ async function flushVisibility() {
 
 describe('MessageList render cost (integration)', () => {
   beforeAll(() => {
+    clearMarkdownCache();
     globalThis.IntersectionObserver =
       FakeIntersectionObserver as unknown as typeof IntersectionObserver;
     globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
@@ -200,8 +207,13 @@ describe('MessageList render cost (integration)', () => {
       let top = 0;
       if (this.hasAttribute('data-message-id')) {
         const scrolled = this.closest<HTMLElement>('.overflow-y-auto')?.scrollTop ?? 0;
-        top =
-          Array.from(document.querySelectorAll('[data-message-id]')).indexOf(this) * 120 - scrolled;
+        let idx = 0;
+        let prev = this.previousElementSibling;
+        while (prev) {
+          if (prev.hasAttribute('data-message-id')) idx++;
+          prev = prev.previousElementSibling;
+        }
+        top = idx * 120 - scrolled;
       }
       return { height: 120, width: 600, top, left: 0, bottom: top + 120, right: 600 } as DOMRect;
     };
@@ -216,7 +228,6 @@ describe('MessageList render cost (integration)', () => {
 
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
-    clearMarkdownCache();
     markdownCalls.count = 0;
     markdownCalls.contents = [];
     sentinelObservers.length = 0;
@@ -398,7 +409,11 @@ describe('MessageList render cost (integration)', () => {
       const scroll = fakeScrollMetrics(container);
       markdownCalls.count = 0;
 
-      await act(async () => fireEvent.keyDown(screen.getByRole('scrollbar'), { key: 'Home' }));
+      await act(async () =>
+        fireEvent.keyDown(container.querySelector<HTMLElement>('[role="scrollbar"]')!, {
+          key: 'Home',
+        })
+      );
 
       const mounted = mountedIds(container);
       expect(mounted).toHaveLength(INITIAL_MOUNT_COUNT);
@@ -415,7 +430,11 @@ describe('MessageList render cost (integration)', () => {
       const { container } = render(<Harness initial={messages} />);
       await flushVisibility();
       fakeScrollMetrics(container);
-      await act(async () => fireEvent.keyDown(screen.getByRole('scrollbar'), { key: 'Home' }));
+      await act(async () =>
+        fireEvent.keyDown(container.querySelector<HTMLElement>('[role="scrollbar"]')!, {
+          key: 'Home',
+        })
+      );
       expect(mountedIds(container)).toHaveLength(30);
 
       for (const expected of [50, 70, 90, 100]) {
@@ -434,14 +453,20 @@ describe('MessageList render cost (integration)', () => {
       const { container } = render(<Harness initial={messages} />);
       await flushVisibility();
       const scroll = fakeScrollMetrics(container);
-      await act(async () => fireEvent.keyDown(screen.getByRole('scrollbar'), { key: 'Home' }));
+      await act(async () =>
+        fireEvent.keyDown(container.querySelector<HTMLElement>('[role="scrollbar"]')!, {
+          key: 'Home',
+        })
+      );
 
       const grown = [...messages, userMessage(50), assistantMessage(50)];
       await act(async () => controls.setMessages(grown));
       expect(mountedIds(container)).not.toContain('a50');
 
       await act(async () =>
-        fireEvent.click(screen.getByRole('button', { name: '2 new, jump to latest' }))
+        fireEvent.click(
+          document.querySelector<HTMLButtonElement>('[aria-label="2 new, jump to latest"]')!
+        )
       );
 
       const mounted = mountedIds(container);

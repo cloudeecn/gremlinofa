@@ -24,11 +24,29 @@ export interface ServerConfig {
    * read-only (typical for `/opt`-style deploys).
    */
   claudeAgentSessionDir: string;
+  /**
+   * Parent of the workspace every `agy acp` process runs in (agy provider).
+   * Defaults to `<dirname(storagePath)>/agy-sessions`; override with
+   * `AGY_SESSION_DIR`. agy keeps its conversations under `~/.gemini`, not here.
+   */
+  agySessionDir: string;
+  /**
+   * How long an idle `agy acp` process is kept before it is closed
+   * (`AGY_IDLE_TIMEOUT_MS`, default one hour). A kept process skips the
+   * handshake and the restart notice agy injects on every fresh resume.
+   */
+  agyIdleTimeoutMs: number;
+  /**
+   * Maximum number of live `agy acp` processes kept in the pool
+   * (`AGY_MAX_PROCESSES`, default 8). Least-recently-used idle processes are
+   * evicted once this cap is reached.
+   */
+  agyMaxProcesses: number;
 }
 
 /**
  * @param baseDir When set (server started with `--instance-env`), relative
- *   STORAGE_PATH / VFS_BASE_PATH / CLAUDE_AGENT_SESSION_DIR values resolve
+ *   STORAGE_PATH / VFS_BASE_PATH / CLAUDE_AGENT_SESSION_DIR / AGY_SESSION_DIR values resolve
  *   against it so the env file's directory acts as the instance root. When
  *   undefined, values pass through untouched (implicit cwd resolution —
  *   the single-instance behavior).
@@ -67,6 +85,21 @@ export function loadServerConfig(
     env.CLAUDE_AGENT_SESSION_DIR ?? `${storageDir}/claude-agent-sessions`
   );
 
+  const agySessionDir = resolveMaybe(env.AGY_SESSION_DIR ?? `${storageDir}/agy-sessions`);
+  const agyIdleTimeoutMs = parseInt(env.AGY_IDLE_TIMEOUT_MS ?? '3600000', 10);
+  if (Number.isNaN(agyIdleTimeoutMs) || agyIdleTimeoutMs < 0) {
+    throw new Error(`Invalid AGY_IDLE_TIMEOUT_MS: ${env.AGY_IDLE_TIMEOUT_MS}`);
+  }
+  const agyMaxProcessesRaw = env.AGY_MAX_PROCESSES ?? '8';
+  const agyMaxProcesses = Number(agyMaxProcessesRaw);
+  if (
+    !/^\d+$/.test(agyMaxProcessesRaw.trim()) ||
+    !Number.isInteger(agyMaxProcesses) ||
+    agyMaxProcesses < 1
+  ) {
+    throw new Error(`Invalid AGY_MAX_PROCESSES: ${env.AGY_MAX_PROCESSES}`);
+  }
+
   return {
     port,
     host,
@@ -75,5 +108,8 @@ export function loadServerConfig(
     vfsBasePath,
     vfsAccessConfig,
     claudeAgentSessionDir,
+    agySessionDir,
+    agyIdleTimeoutMs,
+    agyMaxProcesses,
   };
 }

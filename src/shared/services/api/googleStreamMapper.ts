@@ -21,6 +21,15 @@ export interface GoogleMapperState {
   outputTokens: number;
   thoughtsTokens: number;
   cacheReadTokens: number;
+  /** Search blocks emitted so far; also the suffix that keeps their ids unique. */
+  searchCount: number;
+  /** The newest search block. Grounding sources attach here: the API does not say which query found which source. */
+  lastSearchId: string | null;
+  /** Searches arrived as `toolCall` parts, so the queries in the grounding metadata are repeats. */
+  sawSearchToolCall: boolean;
+  /** How much of the (cumulative) grounding metadata is already emitted. */
+  groundingQueriesEmitted: number;
+  groundingSourcesEmitted: number;
 }
 
 /**
@@ -34,6 +43,11 @@ export function createMapperState(): GoogleMapperState {
     outputTokens: 0,
     thoughtsTokens: 0,
     cacheReadTokens: 0,
+    searchCount: 0,
+    lastSearchId: null,
+    sawSearchToolCall: false,
+    groundingQueriesEmitted: 0,
+    groundingSourcesEmitted: 0,
   };
 }
 
@@ -48,6 +62,21 @@ export function mapGoogleChunkToStreamChunks(
   const chunks: StreamChunk[] = [];
   const newState = { ...state };
 
+  const closeOpenBlock = () => {
+    if (newState.currentPartType === 'text') {
+      chunks.push({ type: 'content.end' });
+    } else if (newState.currentPartType === 'thinking') {
+      chunks.push({ type: 'thinking.end' });
+    }
+    newState.currentPartType = null;
+  };
+  const emitSearch = (query: string) => {
+    const searchId = `gs_${newState.searchCount++}`;
+    newState.lastSearchId = searchId;
+    chunks.push({ type: 'web_search.start', id: searchId });
+    chunks.push({ type: 'web_search', id: searchId, query });
+  };
+
   const candidate = chunk.candidates?.[0];
   const parts = candidate?.content?.parts;
 
@@ -55,32 +84,22 @@ export function mapGoogleChunkToStreamChunks(
     for (const part of parts) {
       if (part.thought && part.text) {
         // Thinking part
-        if (state.currentPartType !== 'thinking') {
-          if (state.currentPartType === 'text') {
-            chunks.push({ type: 'content.end' });
-          }
+        if (newState.currentPartType !== 'thinking') {
+          closeOpenBlock();
           chunks.push({ type: 'thinking.start' });
           newState.currentPartType = 'thinking';
         }
         chunks.push({ type: 'thinking', content: part.text });
       } else if (part.text !== undefined && part.text !== null && !part.thought) {
         // Text part
-        if (state.currentPartType !== 'text') {
-          if (state.currentPartType === 'thinking') {
-            chunks.push({ type: 'thinking.end' });
-          }
+        if (newState.currentPartType !== 'text') {
+          closeOpenBlock();
           chunks.push({ type: 'content.start' });
           newState.currentPartType = 'text';
         }
         chunks.push({ type: 'content', content: part.text });
       } else if (part.functionCall) {
-        // Close any open block
-        if (state.currentPartType === 'text') {
-          chunks.push({ type: 'content.end' });
-        } else if (state.currentPartType === 'thinking') {
-          chunks.push({ type: 'thinking.end' });
-        }
-        newState.currentPartType = null;
+        closeOpenBlock();
 
         const name = part.functionCall.name ?? 'unknown';
         chunks.push({
@@ -89,6 +108,17 @@ export function mapGoogleChunkToStreamChunks(
           name,
           input: (part.functionCall.args as Record<string, unknown>) ?? {},
         });
+      } else if (part.toolCall?.toolType === 'GOOGLE_SEARCH_WEB') {
+        // Server-side search, sent as a part only when the request sets
+        // includeServerSideToolInvocations (web search next to function tools).
+        const queries = part.toolCall.args?.queries;
+        if (Array.isArray(queries)) {
+          closeOpenBlock();
+          newState.sawSearchToolCall = true;
+          for (const query of queries) {
+            if (typeof query === 'string') emitSearch(query);
+          }
+        }
       }
     }
   }
@@ -96,39 +126,34 @@ export function mapGoogleChunkToStreamChunks(
   // Handle grounding metadata from the candidate
   const grounding = candidate?.groundingMetadata;
   if (grounding) {
-    // Web search queries
-    if (grounding.webSearchQueries?.length) {
-      for (const query of grounding.webSearchQueries) {
-        const searchId = `gs_${Date.now()}`;
-        chunks.push({ type: 'web_search.start', id: searchId });
-        chunks.push({ type: 'web_search', id: searchId, query });
+    const queries = grounding.webSearchQueries ?? [];
+    if (!newState.sawSearchToolCall && queries.length > newState.groundingQueriesEmitted) {
+      closeOpenBlock();
+      for (const query of queries.slice(newState.groundingQueriesEmitted)) {
+        emitSearch(query);
       }
+      newState.groundingQueriesEmitted = queries.length;
     }
-    // Grounding chunks (search results)
-    if (grounding.groundingChunks?.length) {
-      for (const gc of grounding.groundingChunks) {
-        if (gc.web) {
+    const sources = grounding.groundingChunks ?? [];
+    if (newState.lastSearchId && sources.length > newState.groundingSourcesEmitted) {
+      for (const source of sources.slice(newState.groundingSourcesEmitted)) {
+        if (source.web) {
           chunks.push({
             type: 'web_search.result',
-            tool_use_id: `gs_grounding`,
-            title: gc.web.title,
-            url: gc.web.uri,
+            tool_use_id: newState.lastSearchId,
+            title: source.web.title,
+            url: source.web.uri,
           });
         }
       }
+      newState.groundingSourcesEmitted = sources.length;
     }
   }
 
   // Handle finish reason — close any open blocks
   const finishReason = candidate?.finishReason;
   if (finishReason && finishReason !== 'FINISH_REASON_UNSPECIFIED') {
-    if (newState.currentPartType === 'text') {
-      chunks.push({ type: 'content.end' });
-      newState.currentPartType = null;
-    } else if (newState.currentPartType === 'thinking') {
-      chunks.push({ type: 'thinking.end' });
-      newState.currentPartType = null;
-    }
+    closeOpenBlock();
   }
 
   // Handle usage metadata

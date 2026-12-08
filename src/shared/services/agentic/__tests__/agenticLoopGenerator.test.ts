@@ -12,13 +12,7 @@ import {
   type TokenTotals,
 } from '../agenticLoopGenerator';
 import { LoopRegistry } from '../../../engine/LoopRegistry';
-import type {
-  APIDefinition,
-  Message,
-  Model,
-  RenderingBlockGroup,
-  ToolUseBlock,
-} from '../../../protocol/types';
+import type { APIDefinition, Message, Model, ToolUseBlock } from '../../../protocol/types';
 
 // Mock dependencies. After the Phase 4 singleton-encapsulation refactor the
 // agentic loop reads `extractToolUseBlocks` / `mapStopReason` /
@@ -41,27 +35,6 @@ vi.mock('../../../engine/lib/api/modelMetadata', () => ({
   calculateCost: vi.fn(() => 0.001),
   isCostUnreliable: vi.fn(() => false),
 }));
-
-vi.mock('../../streaming/StreamingContentAssembler', async importOriginal => {
-  const actual = await importOriginal<typeof import('../../streaming/StreamingContentAssembler')>();
-  return {
-    // Real chunk handling and `takeOps()` (the `streaming_delta` events);
-    // canned finalize output so message assertions don't depend on chunks.
-    StreamingContentAssembler: class MockStreamingContentAssembler
-      extends actual.StreamingContentAssembler
-    {
-      getGroups(): RenderingBlockGroup[] {
-        return [{ category: 'text', blocks: [{ type: 'text', text: 'test' }] }];
-      }
-      finalize(): RenderingBlockGroup[] {
-        return [{ category: 'text', blocks: [{ type: 'text', text: 'test' }] }];
-      }
-      finalizeWithError(err: { message: string }): RenderingBlockGroup[] {
-        return [{ category: 'error', blocks: [{ type: 'error', message: err.message }] }];
-      }
-    },
-  };
-});
 
 /** Helper to create a mock async generator that returns a ToolResult */
 async function* mockToolGenerator(
@@ -264,12 +237,70 @@ async function* createMockStream(
   return finalResult;
 }
 
+function makeToolUseResult(
+  fullContent: unknown,
+  overrides: { inputTokens?: number; outputTokens?: number; textContent?: string } = {}
+) {
+  return {
+    textContent: overrides.textContent ?? '',
+    fullContent,
+    stopReason: 'tool_use',
+    inputTokens: overrides.inputTokens ?? 100,
+    outputTokens: overrides.outputTokens ?? 50,
+  };
+}
+
+function makeTextResult(
+  text: string,
+  overrides: { inputTokens?: number; outputTokens?: number; stopReason?: string } = {}
+) {
+  return {
+    textContent: text,
+    fullContent: [{ type: 'text', text }],
+    stopReason: overrides.stopReason ?? 'end_turn',
+    inputTokens: overrides.inputTokens ?? 120,
+    outputTokens: overrides.outputTokens ?? 60,
+  };
+}
+
+function setupTwoIterationToolLoop(
+  toolUseBlocks: ToolUseBlock[],
+  finalText = 'Done!',
+  overrides: {
+    toolTokens?: { inputTokens?: number; outputTokens?: number };
+    finalTokens?: { inputTokens?: number; outputTokens?: number };
+  } = {}
+) {
+  setupMultiIterationMock(
+    [
+      createMockStream([], makeToolUseResult(toolUseBlocks, overrides.toolTokens)),
+      createMockStream([], makeTextResult(finalText, overrides.finalTokens)),
+    ],
+    [toolUseBlocks, []]
+  );
+}
+
+async function runLoopWithEvents(
+  options: AgenticLoopOptions,
+  context: Message<unknown>[]
+): Promise<{ events: AgenticLoopEvent[]; result: AgenticLoopResult }> {
+  const events: AgenticLoopEvent[] = [];
+  const gen = runAgenticLoop(options, context);
+  let step = await gen.next();
+  while (!step.done) {
+    events.push(step.value);
+    step = await gen.next();
+  }
+  return { events, result: step.value };
+}
+
 describe('agenticLoopGenerator', () => {
   beforeEach(() => {
     vi.clearAllMocks();
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     // Only clear mocks, don't reset implementations (which can interfere with async tests)
     vi.clearAllMocks();
   });
@@ -643,6 +674,14 @@ describe('agenticLoopGenerator', () => {
         expect(result.messages[1]?.metadata?.contextWindow).toBe(1_000_000);
       });
 
+      it('prefers runtime StreamResult.contextWindow over static model metadata', async () => {
+        const filled = await runOnce({ contextWindow: 1_048_576 }, 0);
+        expect(filled.messages[1]?.metadata?.contextWindow).toBe(1_048_576);
+
+        const overridden = await runOnce({ contextWindow: 500_000 }, 200_000);
+        expect(overridden.messages[1]?.metadata?.contextWindow).toBe(500_000);
+      });
+
       it("passes a multi-call result's tierPromptTokens to calculateCost", async () => {
         vi.mocked(calculateCost).mockClear();
         await runOnce({ inputTokens: 300_000, tierPromptTokens: 80_000 }, 200_000);
@@ -658,43 +697,47 @@ describe('agenticLoopGenerator', () => {
       });
     });
 
-    // claude-agent's SDK owns the loop, so a bridged `return` tool can't break
-    // it — the value rides back on the StreamResult's providerExtra instead. The
-    // loop folds it into the complete result the same as a normal return.
-    it('folds claude-agent providerExtra.claudeAgentReturnValue into the result', async () => {
-      const sdkResult = {
-        textContent: 'all done',
-        fullContent: [],
-        stopReason: 'end_turn',
-        inputTokens: 10,
-        outputTokens: 5,
-        providerExtra: {
-          claudeAgentSessionId: 'sess_1',
-          claudeAgentReturnValue: 'the final answer',
-        },
-      };
-      const mockStream = createMockStream([{ type: 'content', content: 'all done' }], sdkResult);
-      vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
-      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+    // A provider whose CLI owns the loop (claude-agent, agy) can't be stopped by
+    // a bridged `return` tool — the value rides back on the StreamResult's
+    // providerExtra instead. The loop folds it into the complete result the
+    // same as a normal return.
+    it.each(['claude-agent', 'agy'] as const)(
+      'folds %s providerExtra.bridgedReturnValue into the result',
+      async apiType => {
+        const sdkResult = {
+          textContent: 'all done',
+          fullContent: [],
+          stopReason: 'end_turn',
+          inputTokens: 10,
+          outputTokens: 5,
+          providerExtra: {
+            claudeAgentSessionId: 'sess_1',
+            bridgedReturnValue: 'the final answer',
+          },
+        };
+        const mockStream = createMockStream([{ type: 'content', content: 'all done' }], sdkResult);
+        vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
+        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-      const options = createMockOptions({
-        apiDef: { ...createMockApiDef(), apiType: 'claude-agent' },
-        enabledTools: ['return'],
-      });
-      const result = await collectAgenticLoop(
-        runAgenticLoop(options, [createMockUserMessage('go')])
-      );
+        const options = createMockOptions({
+          apiDef: { ...createMockApiDef(), apiType },
+          enabledTools: ['return'],
+        });
+        const result = await collectAgenticLoop(
+          runAgenticLoop(options, [createMockUserMessage('go')])
+        );
 
-      expect(result.status).toBe('complete');
-      if (result.status === 'complete') {
-        expect(result.returnValue).toBe('the final answer');
+        expect(result.status).toBe('complete');
+        if (result.status === 'complete') {
+          expect(result.returnValue).toBe('the final answer');
+        }
       }
-    });
+    );
 
     // A bridged `dummy` (un)register can't swap the outer-loop hook mid-turn
     // (the SDK owns it), so the change rides back on providerExtra and the loop
     // emits the same `active_hook_changed` event the normal path uses.
-    it('folds providerExtra.claudeAgentActiveHook into an active_hook_changed event', async () => {
+    it('folds providerExtra.bridgedActiveHook into an active_hook_changed event', async () => {
       const sdkResult = {
         textContent: 'hook registered',
         fullContent: [],
@@ -703,7 +746,7 @@ describe('agenticLoopGenerator', () => {
         outputTokens: 5,
         providerExtra: {
           claudeAgentSessionId: 'sess_3',
-          claudeAgentActiveHook: 'my-hook',
+          bridgedActiveHook: 'my-hook',
         },
       };
       const mockStream = createMockStream(
@@ -739,7 +782,7 @@ describe('agenticLoopGenerator', () => {
         outputTokens: 5,
         providerExtra: {
           claudeAgentSessionId: 'sess_4',
-          claudeAgentActiveHook: null,
+          bridgedActiveHook: null,
         },
       };
       const mockStream = createMockStream([{ type: 'content', content: 'hook off' }], sdkResult);
@@ -883,6 +926,165 @@ describe('agenticLoopGenerator', () => {
       expect(result.tokens.inputTokens).toBe(100);
       expect(result.tokens.outputTokens).toBe(50);
       expect(result.tokens.cost).toBeGreaterThan(0); // calculateCost mock returns 0.001
+    });
+
+    describe('agy session', () => {
+      const runCollecting = async (options: AgenticLoopOptions) => {
+        const events: AgenticLoopEvent[] = [];
+        const gen = runAgenticLoop(options, [createMockUserMessage('go')]);
+        let next = await gen.next();
+        while (!next.done) {
+          events.push(next.value);
+          next = await gen.next();
+        }
+        return { events, result: next.value };
+      };
+
+      it('turns the agy_session chunk into an agy_turn event before any output', async () => {
+        const mockStream = createMockStream(
+          [
+            { type: 'agy_session', sessionId: 'agy-sess' } as never,
+            { type: 'content.start' },
+            { type: 'content', content: 'hello' },
+            { type: 'content.end' },
+          ],
+          {
+            textContent: 'hello',
+            fullContent: [],
+            stopReason: 'end_turn',
+            inputTokens: 1,
+            outputTokens: 1,
+          }
+        );
+        vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
+        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+
+        const { events, result } = await runCollecting(
+          createMockOptions({ apiDef: { ...createMockApiDef(), apiType: 'agy' } })
+        );
+
+        expect(result.status).toBe('complete');
+        const types = events.map(e => e.type);
+        expect(events.find(e => e.type === 'agy_turn')).toEqual({
+          type: 'agy_turn',
+          sessionId: 'agy-sess',
+        });
+        // The session id is bookkeeping: it lands before the first visible chunk.
+        expect(types.indexOf('agy_turn')).toBeLessThan(types.indexOf('first_chunk'));
+      });
+
+      it('emits nothing when the chat already carries that session, and forwards it', async () => {
+        const mockStream = createMockStream(
+          [{ type: 'agy_session', sessionId: 'agy-sess' } as never],
+          {
+            textContent: '',
+            fullContent: [],
+            stopReason: 'end_turn',
+            inputTokens: 1,
+            outputTokens: 0,
+          }
+        );
+        vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
+        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+
+        const { events } = await runCollecting(
+          createMockOptions({
+            apiDef: { ...createMockApiDef(), apiType: 'agy' },
+            agySessionId: 'agy-sess',
+          })
+        );
+
+        expect(events.some(e => e.type === 'agy_turn')).toBe(false);
+        expect(vi.mocked(apiService.sendMessageStream).mock.calls[0][3]).toMatchObject({
+          agySessionId: 'agy-sess',
+        });
+      });
+
+      it('forwards agyForkFromSessionId and clears it once the new agy_session arrives', async () => {
+        // Two iterations (a synthetic tool call on turn 1) prove that the
+        // fork source is consumed on the first turn and not re-sent on turn 2.
+        const toolBlock = { type: 'tool_use' as const, id: 'tu_1', name: 'ping', input: {} };
+        const turn1 = createMockStream(
+          [{ type: 'agy_session', sessionId: 'agy-forked' } as never],
+          {
+            textContent: '',
+            fullContent: [toolBlock],
+            stopReason: 'tool_use',
+            inputTokens: 1,
+            outputTokens: 1,
+          }
+        );
+        const turn2 = createMockStream(
+          [{ type: 'agy_session', sessionId: 'agy-forked' } as never],
+          {
+            textContent: 'done',
+            fullContent: [{ type: 'text', text: 'done' }],
+            stopReason: 'end_turn',
+            inputTokens: 1,
+            outputTokens: 1,
+          }
+        );
+        vi.mocked(apiService.sendMessageStream)
+          .mockReturnValueOnce(turn1 as never)
+          .mockReturnValueOnce(turn2 as never);
+        vi.mocked(apiService.extractToolUseBlocks).mockImplementation((_apiType, fullContent) =>
+          Array.isArray(fullContent)
+            ? (fullContent as Array<{ type?: string }>).filter(
+                (b): b is typeof toolBlock => b.type === 'tool_use'
+              )
+            : []
+        );
+        vi.mocked(executeClientSideTool).mockReturnValue(mockToolGenerator({ content: 'pong' }));
+
+        const { events } = await runCollecting(
+          createMockOptions({
+            apiDef: { ...createMockApiDef(), apiType: 'agy' },
+            agyForkFromSessionId: 'agy-parent',
+            enabledTools: ['ping'],
+          })
+        );
+
+        expect(events.filter(e => e.type === 'agy_turn')).toEqual([
+          { type: 'agy_turn', sessionId: 'agy-forked' },
+        ]);
+        expect(vi.mocked(apiService.sendMessageStream).mock.calls[0][3]).toMatchObject({
+          agySessionId: undefined,
+          agyForkFromSessionId: 'agy-parent',
+        });
+        expect(vi.mocked(apiService.sendMessageStream).mock.calls[1][3]).toMatchObject({
+          agySessionId: 'agy-forked',
+          agyForkFromSessionId: undefined,
+        });
+      });
+
+      it('keeps an aborted agy turn as a plain message, so the chat is not locked', async () => {
+        const controller = new AbortController();
+        vi.mocked(apiService.sendMessageStream).mockImplementation(() => {
+          return (async function* () {
+            yield { type: 'agy_session', sessionId: 'agy-sess' };
+            yield { type: 'content.start' };
+            yield { type: 'content', content: 'partial' };
+            controller.abort();
+            yield { type: 'content', content: 'never seen' };
+            return { textContent: '', fullContent: [], inputTokens: 0, outputTokens: 0 };
+          })() as never;
+        });
+        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+
+        const { events, result } = await runCollecting(
+          createMockOptions({
+            apiDef: { ...createMockApiDef(), apiType: 'agy' },
+            signal: controller.signal,
+          })
+        );
+
+        expect(result.status).toBe('aborted');
+        // The session id survived the abort: agy holds this user message now.
+        expect(events.some(e => e.type === 'agy_turn')).toBe(true);
+        const partial = result.messages.find(m => m.role === 'assistant');
+        expect(partial?.content.stopReason).toBe('aborted');
+        expect(partial?.incomplete).toBeUndefined();
+      });
     });
 
     describe('hard-abort', () => {
@@ -1332,28 +1534,9 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Done!',
-        fullContent: [{ type: 'text', text: 'Done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 150,
-        outputTokens: 75,
-      };
-
-      // extractToolUseBlocks is called multiple times per iteration with the same fullContent.
-      // The mock deduplicates repeated calls with identical fullContent.
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []] // iter1: tool blocks, iter2: empty
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Done!', {
+        finalTokens: { inputTokens: 150, outputTokens: 75 },
+      });
 
       vi.mocked(executeClientSideTool).mockImplementation(() =>
         mockToolGenerator({
@@ -1382,27 +1565,9 @@ describe('agenticLoopGenerator', () => {
     it('accumulates tokens across multiple iterations', async () => {
       const toolUseBlocks = [{ type: 'tool_use' as const, id: 'toolu_1', name: 'test', input: {} }];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Done!',
-        fullContent: [{ type: 'text', text: 'Done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 150,
-        outputTokens: 75,
-      };
-
-      // extractToolUseBlocks called multiple times per iteration — deduped by fullContent
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []] // iter1: tool blocks, iter2: empty
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Done!', {
+        finalTokens: { inputTokens: 150, outputTokens: 75 },
+      });
 
       vi.mocked(executeClientSideTool).mockImplementation(() =>
         mockToolGenerator({
@@ -1433,38 +1598,19 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_2', name: 'write', input: { path: '/b' } },
       ];
 
-      const tool1Result = {
-        textContent: '',
-        fullContent: tool1Blocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 30,
-      };
-
-      const tool2Result = {
-        textContent: '',
-        fullContent: tool2Blocks,
-        stopReason: 'tool_use',
-        inputTokens: 120,
-        outputTokens: 40,
-      };
-
-      const finalResult = {
-        textContent: 'All done!',
-        fullContent: [{ type: 'text', text: 'All done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 140,
-        outputTokens: 50,
-      };
-
-      // extractToolUseBlocks called multiple times per iteration — deduped by fullContent
       setupMultiIterationMock(
         [
-          createMockStream([], tool1Result),
-          createMockStream([], tool2Result),
-          createMockStream([], finalResult),
+          createMockStream(
+            [],
+            makeToolUseResult(tool1Blocks, { inputTokens: 100, outputTokens: 30 })
+          ),
+          createMockStream(
+            [],
+            makeToolUseResult(tool2Blocks, { inputTokens: 120, outputTokens: 40 })
+          ),
+          createMockStream([], makeTextResult('All done!', { inputTokens: 140, outputTokens: 50 })),
         ],
-        [tool1Blocks, tool2Blocks, []] // one entry per distinct fullContent
+        [tool1Blocks, tool2Blocks, []]
       );
 
       vi.mocked(executeClientSideTool).mockImplementation(() =>
@@ -1521,26 +1667,7 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Done!',
-        fullContent: [{ type: 'text', text: 'Done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks);
 
       // Track call order to verify both tools are called
       const callOrder: string[] = [];
@@ -1553,15 +1680,9 @@ describe('agenticLoopGenerator', () => {
       });
 
       const options = createMockOptions({ enabledTools: ['memory', 'javascript'] });
-      const context = [createMockUserMessage('Do both')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do both'),
+      ]);
 
       // Both tools should have been called
       expect(executeClientSideTool).toHaveBeenCalledTimes(2);
@@ -1581,12 +1702,13 @@ describe('agenticLoopGenerator', () => {
       expect(runningIds).toContain('toolu_1');
       expect(runningIds).toContain('toolu_2');
 
-      expect(result.value.status).toBe('complete');
+      expect(result.status).toBe('complete');
     });
 
     it('staggers parallel calls per throttle group, not across groups', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       // A tool with a 60ms throttle that groups by input.group. Three parallel
-      // calls: A, B, A. Same-group (the two A's) should space out by ~throttleMs;
+      // calls: A, B, A. Same-group (the two A's) should space out by throttleMs;
       // the B call shares no group with them and should launch immediately.
       const THROTTLE = 60;
       const throttleRegistry = {
@@ -1623,34 +1745,22 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-      const finalResult = {
-        textContent: 'Done!',
-        fullContent: [{ type: 'text', text: 'Done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks);
 
       // Record when each generator BODY starts running. executeClientSideTool is
       // called upfront for all blocks; the throttle delays the first .next(), so
       // the body's first statement reflects the stagger.
       const t0 = Date.now();
       const startByTag: Record<string, number> = {};
+      let resolveImmediate!: () => void;
+      const immediateStarted = new Promise<void>(resolve => {
+        resolveImmediate = resolve;
+      });
       vi.mocked(executeClientSideTool).mockImplementation((_name, input) => {
         return (async function* () {
-          startByTag[String((input as Record<string, unknown>).tag)] = Date.now() - t0;
+          const tag = String((input as Record<string, unknown>).tag);
+          startByTag[tag] = Date.now() - t0;
+          if ('a1' in startByTag && 'b1' in startByTag) resolveImmediate();
           return { content: 'ok', isError: false };
         })() as ReturnType<typeof executeClientSideTool>;
       });
@@ -1665,17 +1775,21 @@ describe('agenticLoopGenerator', () => {
         },
       });
 
-      const result = await collectAgenticLoop(
+      const pending = collectAgenticLoop(
         runAgenticLoop(options, [createMockUserMessage('Run three')])
       );
+      await immediateStarted;
+      expect(startByTag.a2).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(THROTTLE);
+      const result = await pending;
 
       expect(result.status).toBe('complete');
       expect(executeClientSideTool).toHaveBeenCalledTimes(3);
       expect(Object.keys(startByTag).sort()).toEqual(['a1', 'a2', 'b1']);
-      // Second A call is staggered behind the first by ~THROTTLE.
-      expect(startByTag.a2 - startByTag.a1).toBeGreaterThanOrEqual(THROTTLE - 20);
+      // Second A call is staggered behind the first by THROTTLE.
+      expect(startByTag.a2 - startByTag.a1).toBe(THROTTLE);
       // The B call belongs to a different group and is not held back.
-      expect(startByTag.b1 - startByTag.a1).toBeLessThan(THROTTLE - 20);
+      expect(startByTag.b1 - startByTag.a1).toBe(0);
     });
 
     it('sends error result for return tool when called in parallel — other tools still execute', async () => {
@@ -1689,41 +1803,16 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_2', name: 'return', input: { result: 'done' } },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Retrying return',
-        fullContent: [{ type: 'text', text: 'Retrying return' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Retrying return');
 
       vi.mocked(executeClientSideTool).mockImplementation((name: string) => {
         return mockToolGenerator({ content: `Result from ${name}`, isError: false });
       });
 
       const options = createMockOptions({ enabledTools: ['return', 'memory'] });
-      const context = [createMockUserMessage('Do both')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do both'),
+      ]);
 
       // Only memory tool executed (return tool gets error, not executed)
       expect(executeClientSideTool).toHaveBeenCalledTimes(1);
@@ -1736,7 +1825,7 @@ describe('agenticLoopGenerator', () => {
       );
 
       // Loop continues (no breakLoop) — LLM gets error for return and can retry
-      expect(result.value.status).toBe('complete');
+      expect(result.status).toBe('complete');
 
       // Return tool gets an error block update
       const blockUpdates = events.filter(
@@ -1765,26 +1854,7 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_2', name: 'return', input: { result: 'done' } },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Finished',
-        fullContent: [{ type: 'text', text: 'Finished' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Finished');
 
       vi.mocked(executeClientSideTool).mockImplementation((name: string) => {
         if (name === 'return') {
@@ -1800,15 +1870,9 @@ describe('agenticLoopGenerator', () => {
         enabledTools: ['return', 'memory'],
         deferReturn: 'free-run',
       });
-      const context = [createMockUserMessage('Do both')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do both'),
+      ]);
 
       // Both tools should execute (return + memory)
       expect(executeClientSideTool).toHaveBeenCalledTimes(2);
@@ -1828,9 +1892,9 @@ describe('agenticLoopGenerator', () => {
       );
 
       // Loop continues (deferred, no breakLoop) — LLM sees "Recorded" for return + memory result
-      expect(result.value.status).toBe('complete');
-      if (result.value.status === 'complete') {
-        expect(result.value.returnValue).toBe('done');
+      expect(result.status).toBe('complete');
+      if (result.status === 'complete') {
+        expect(result.returnValue).toBe('done');
       }
 
       // Two API calls — loop continued after deferred return
@@ -1848,9 +1912,8 @@ describe('agenticLoopGenerator', () => {
     });
 
     it('recovers tool_use blocks missing from renderingContent using fullContent', async () => {
-      // The mock assembler returns only text blocks (no tool_use).
-      // mergeToolUseInputFromFullContent should recover the missing tool_use blocks
-      // from fullContent into renderingContent.
+      // No tool_use chunks were streamed, so StreamingContentAssembler produces no
+      // tool_use blocks; mergeToolUseInputFromFullContent recovers them from fullContent.
       const toolUseBlocks = [
         {
           type: 'tool_use' as const,
@@ -1861,26 +1924,7 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_2', name: 'return', input: { result: 'val' } },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Done',
-        fullContent: [{ type: 'text', text: 'Done' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Done');
 
       vi.mocked(executeClientSideTool).mockImplementation((name: string) => {
         if (name === 'return') {
@@ -1893,15 +1937,7 @@ describe('agenticLoopGenerator', () => {
         enabledTools: ['return', 'memory'],
         deferReturn: 'free-run',
       });
-      const context = [createMockUserMessage('Go')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events } = await runLoopWithEvents(options, [createMockUserMessage('Go')]);
 
       // Find the first assistant message (from the tool_use iteration)
       const assistantMsgs = events
@@ -1916,8 +1952,6 @@ describe('agenticLoopGenerator', () => {
       const rendering = firstAssistant.content
         .renderingContent as import('../../../protocol/types/content').RenderingBlockGroup[];
 
-      // The mock assembler produces only a text group — the fix should have added
-      // a backstage group with the two recovered tool_use blocks
       const backstageBlocks = rendering
         .filter(g => g.category === 'backstage')
         .flatMap(g => g.blocks)
@@ -1947,26 +1981,7 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Handled',
-        fullContent: [{ type: 'text', text: 'Handled' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks, 'Handled');
 
       vi.mocked(executeClientSideTool).mockImplementation((name: string) => {
         if (name === 'javascript') {
@@ -1976,15 +1991,9 @@ describe('agenticLoopGenerator', () => {
       });
 
       const options = createMockOptions({ enabledTools: ['memory', 'javascript'] });
-      const context = [createMockUserMessage('Do both')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do both'),
+      ]);
 
       // Both tools executed
       expect(executeClientSideTool).toHaveBeenCalledTimes(2);
@@ -2007,7 +2016,7 @@ describe('agenticLoopGenerator', () => {
       expect(successBlock?.toolUseId).toBe('toolu_1');
 
       // Loop continues after tool error
-      expect(result.value.status).toBe('complete');
+      expect(result.status).toBe('complete');
     });
 
     it('interleaves streaming events from parallel tools', async () => {
@@ -2016,16 +2025,8 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_2', name: 'minion_b', input: { message: 'b' } },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
       vi.mocked(apiService.sendMessageStream).mockReturnValue(
-        createMockStream([], toolUseResult) as never
+        createMockStream([], makeToolUseResult(toolUseBlocks)) as never
       );
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
 
@@ -2049,15 +2050,7 @@ describe('agenticLoopGenerator', () => {
       });
 
       const options = createMockOptions({ enabledTools: ['minion_a', 'minion_b'] });
-      const context = [createMockUserMessage('Do both')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events } = await runLoopWithEvents(options, [createMockUserMessage('Do both')]);
 
       const blockUpdates = events.filter(e => e.type === 'tool_block_update');
       // 2 running + 2 completion; streaming rides tool_groups_delta instead
@@ -2093,26 +2086,7 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Done!',
-        fullContent: [{ type: 'text', text: 'Done!' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [toolUseBlocks, []]
-      );
+      setupTwoIterationToolLoop(toolUseBlocks);
 
       // Track execution order across phases
       const executionOrder: string[] = [];
@@ -2125,15 +2099,9 @@ describe('agenticLoopGenerator', () => {
       });
 
       const options = createMockOptions({ enabledTools: ['memory', 'minion', 'javascript'] });
-      const context = [createMockUserMessage('Do all three')];
-
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do all three'),
+      ]);
 
       // All three tools should execute
       expect(executeClientSideTool).toHaveBeenCalledTimes(3);
@@ -2155,7 +2123,7 @@ describe('agenticLoopGenerator', () => {
       );
       expect(completionBlocks).toHaveLength(3);
 
-      expect(result.value.status).toBe('complete');
+      expect(result.status).toBe('complete');
     });
 
     it('skips tool_result message when single return tool triggers breakLoop', async () => {
@@ -2163,16 +2131,8 @@ describe('agenticLoopGenerator', () => {
         { type: 'tool_use' as const, id: 'toolu_1', name: 'return', input: { result: 'answer' } },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
       vi.mocked(apiService.sendMessageStream).mockReturnValue(
-        createMockStream([], toolUseResult) as never
+        createMockStream([], makeToolUseResult(toolUseBlocks)) as never
       );
       vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
 
@@ -2184,19 +2144,13 @@ describe('agenticLoopGenerator', () => {
       );
 
       const options = createMockOptions({ enabledTools: ['return'] });
-      const context = [createMockUserMessage('Finish up')];
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Finish up'),
+      ]);
 
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
-
-      expect(result.value.status).toBe('complete');
-      if (result.value.status === 'complete') {
-        expect(result.value.returnValue).toBe('answer');
+      expect(result.status).toBe('complete');
+      if (result.status === 'complete') {
+        expect(result.returnValue).toBe('answer');
       }
 
       // No tool_result message saved — breakLoop skips it
@@ -2205,7 +2159,7 @@ describe('agenticLoopGenerator', () => {
       expect(msgCreatedEvents.length).toBe(1);
 
       // messages: user + assistant = 2 (no tool_result)
-      expect(result.value.messages).toHaveLength(2);
+      expect(result.messages).toHaveLength(2);
     });
 
     it('deferred return: solo return stores value and loop continues', async () => {
@@ -2220,26 +2174,7 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: returnToolBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      const finalResult = {
-        textContent: 'Cleanup done',
-        fullContent: [{ type: 'text', text: 'Cleanup done' }],
-        stopReason: 'end_turn',
-        inputTokens: 120,
-        outputTokens: 60,
-      };
-
-      setupMultiIterationMock(
-        [createMockStream([], toolUseResult), createMockStream([], finalResult)],
-        [returnToolBlocks, []]
-      );
+      setupTwoIterationToolLoop(returnToolBlocks, 'Cleanup done');
 
       vi.mocked(executeClientSideTool).mockImplementation(() =>
         mockToolGenerator({
@@ -2252,19 +2187,13 @@ describe('agenticLoopGenerator', () => {
         enabledTools: ['return'],
         deferReturn: 'free-run',
       });
-      const context = [createMockUserMessage('Do task')];
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do task'),
+      ]);
 
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
-
-      expect(result.value.status).toBe('complete');
-      if (result.value.status === 'complete') {
-        expect(result.value.returnValue).toBe('answer42');
+      expect(result.status).toBe('complete');
+      if (result.status === 'complete') {
+        expect(result.returnValue).toBe('answer42');
       }
 
       // Should have TWO API calls (loop didn't break after return tool)
@@ -2279,7 +2208,7 @@ describe('agenticLoopGenerator', () => {
         .map(e => e.message);
 
       // user + assistant(tool_use) + tool_result(stored) + assistant(final) = 4
-      expect(result.value.messages).toHaveLength(4);
+      expect(result.messages).toHaveLength(4);
 
       // The tool_result message should exist (not skipped like non-deferred)
       expect(msgCreatedEvents.length).toBe(3); // assistant + tool_result + assistant
@@ -2295,15 +2224,10 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: returnToolBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      setupMultiIterationMock([createMockStream([], toolUseResult)], [returnToolBlocks]);
+      setupMultiIterationMock(
+        [createMockStream([], makeToolUseResult(returnToolBlocks))],
+        [returnToolBlocks]
+      );
 
       vi.mocked(executeClientSideTool).mockReturnValue(
         mockToolGenerator({
@@ -2317,19 +2241,13 @@ describe('agenticLoopGenerator', () => {
         deferReturn: 'auto-ack',
         autoAckMessage: 'Understood.',
       });
-      const context = [createMockUserMessage('Do task')];
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do task'),
+      ]);
 
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
-
-      expect(result.value.status).toBe('complete');
-      if (result.value.status === 'complete') {
-        expect(result.value.returnValue).toBe('ack_result');
+      expect(result.status).toBe('complete');
+      if (result.status === 'complete') {
+        expect(result.returnValue).toBe('ack_result');
       }
 
       // Only ONE API call — loop breaks after auto-ack return
@@ -2367,15 +2285,10 @@ describe('agenticLoopGenerator', () => {
         },
       ];
 
-      const toolUseResult = {
-        textContent: '',
-        fullContent: toolUseBlocks,
-        stopReason: 'tool_use',
-        inputTokens: 100,
-        outputTokens: 50,
-      };
-
-      setupMultiIterationMock([createMockStream([], toolUseResult)], [toolUseBlocks]);
+      setupMultiIterationMock(
+        [createMockStream([], makeToolUseResult(toolUseBlocks))],
+        [toolUseBlocks]
+      );
 
       vi.mocked(executeClientSideTool).mockImplementation(name => {
         if (name === 'return') {
@@ -2392,19 +2305,13 @@ describe('agenticLoopGenerator', () => {
         deferReturn: 'auto-ack',
         autoAckMessage: 'Got it.',
       });
-      const context = [createMockUserMessage('Do both')];
+      const { events, result } = await runLoopWithEvents(options, [
+        createMockUserMessage('Do both'),
+      ]);
 
-      const events: AgenticLoopEvent[] = [];
-      const gen = runAgenticLoop(options, context);
-      let result: IteratorResult<AgenticLoopEvent, AgenticLoopResult>;
-      do {
-        result = await gen.next();
-        if (!result.done) events.push(result.value);
-      } while (!result.done);
-
-      expect(result.value.status).toBe('complete');
-      if (result.value.status === 'complete') {
-        expect(result.value.returnValue).toBe('parallel_ack');
+      expect(result.status).toBe('complete');
+      if (result.status === 'complete') {
+        expect(result.returnValue).toBe('parallel_ack');
       }
 
       // Only ONE API call — loop breaks after auto-ack parallel return
@@ -4148,6 +4055,56 @@ describe('agenticLoopGenerator', () => {
       const msgs = [makeMsg('m1', 'user', 'only')];
       const history = extractHookHistory(msgs, 5);
       expect(history).toEqual([]);
+    });
+  });
+
+  describe('GPT cache options and cache diagnostics metadata', () => {
+    it('forwards useGptPromptCacheBreakpoints/gptCacheTtl and persists providerResponseId and cacheDiagnostics', async () => {
+      const mockResult = {
+        textContent: 'Done',
+        fullContent: [{ type: 'text', text: 'Done' }],
+        stopReason: 'end_turn',
+        providerResponseId: 'resp_01',
+        cacheDiagnostics: {
+          status: 'miss' as const,
+          reason: 'system_changed',
+          missedTokens: 2048,
+          comparedToId: 'resp_00',
+        },
+        inputTokens: 300,
+        outputTokens: 50,
+      };
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(
+        createMockStream([{ type: 'content', content: 'Done' }], mockResult) as never
+      );
+      vi.mocked(mockExtractToolUseBlocks).mockReturnValue([]);
+
+      const options = createMockOptions({
+        useGptPromptCacheBreakpoints: true,
+        gptCacheTtl: '30m',
+      });
+      const result = await collectAgenticLoop(
+        runAgenticLoop(options, [createMockUserMessage('Hi')])
+      );
+
+      expect(result.status).toBe('complete');
+      expect(apiService.sendMessageStream).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        expect.anything(),
+        expect.objectContaining({
+          useGptPromptCacheBreakpoints: true,
+          gptCacheTtl: '30m',
+        })
+      );
+      const assistantMsg = result.messages.find(m => m.role === 'assistant');
+      expect(assistantMsg?.metadata?.providerResponseId).toBe('resp_01');
+      expect(assistantMsg?.metadata?.cacheDiagnostics).toEqual({
+        status: 'miss',
+        reason: 'system_changed',
+        missedTokens: 2048,
+        comparedToId: 'resp_00',
+      });
     });
   });
 });

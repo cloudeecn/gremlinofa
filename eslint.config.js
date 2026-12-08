@@ -38,17 +38,50 @@ import { defineConfig, globalIgnores } from 'eslint/config';
 const FORBIDDEN_FROM_SHARED = [
   '*/frontend/*',
   '*/frontend/**',
+  '@frontend/*',
+  '@frontend/**',
   '*/worker/*',
   '*/worker/**',
+  '@worker/*',
+  '@worker/**',
   '*/server/*',
   '*/server/**',
+  '@server/*',
+  '@server/**',
 ];
 
-const FORBIDDEN_FROM_FRONTEND_LAYER = ['*/worker/*', '*/worker/**', '*/server/*', '*/server/**'];
+const FORBIDDEN_FROM_FRONTEND_LAYER = [
+  '*/worker/*',
+  '*/worker/**',
+  '@worker/*',
+  '@worker/**',
+  '*/server/*',
+  '*/server/**',
+  '@server/*',
+  '@server/**',
+];
 
-const FORBIDDEN_FROM_WORKER = ['*/frontend/*', '*/frontend/**', '*/server/*', '*/server/**'];
+const FORBIDDEN_FROM_WORKER = [
+  '*/frontend/*',
+  '*/frontend/**',
+  '@frontend/*',
+  '@frontend/**',
+  '*/server/*',
+  '*/server/**',
+  '@server/*',
+  '@server/**',
+];
 
-const FORBIDDEN_FROM_SERVER = ['*/frontend/*', '*/frontend/**', '*/worker/*', '*/worker/**'];
+const FORBIDDEN_FROM_SERVER = [
+  '*/frontend/*',
+  '*/frontend/**',
+  '@frontend/*',
+  '@frontend/**',
+  '*/worker/*',
+  '*/worker/**',
+  '@worker/*',
+  '@worker/**',
+];
 
 /**
  * Frontend service boundary — Phase 1.8 tightened rule.
@@ -68,15 +101,26 @@ const FORBIDDEN_FROM_SERVER = ['*/frontend/*', '*/frontend/**', '*/worker/*', '*
 const FORBIDDEN_FROM_FRONTEND_UI = [
   '*/shared/services/*',
   '*/shared/services/**',
+  '@shared/services/*',
+  '@shared/services/**',
   '*/shared/engine/*',
   '*/shared/engine/**',
+  '@shared/engine/*',
+  '@shared/engine/**',
 ];
 
-const frontendServiceBoundary = {
+// Combined into one `no-restricted-imports` rule so the frontend service
+// boundary does not overwrite the frontend layer boundary in flat config.
+const frontendBoundaries = {
   'no-restricted-imports': [
     'error',
     {
       patterns: [
+        {
+          group: FORBIDDEN_FROM_FRONTEND_LAYER,
+          message:
+            'src/frontend/** code cannot import from other layer directories. See eslint.config.js four-layer rules.',
+        },
         {
           group: FORBIDDEN_FROM_FRONTEND_UI,
           message:
@@ -111,6 +155,7 @@ export default defineConfig([
     'storage-backend/**',
     'cors-proxy/**',
     'touch-grass-backend/**',
+    'tools/**',
     '**/__tests__/**',
     '**/*.test.ts',
     '**/*.test.tsx',
@@ -317,7 +362,7 @@ export default defineConfig([
   },
   {
     files: ['src/frontend/**/*.{ts,tsx}'],
-    rules: layerBoundary(FORBIDDEN_FROM_FRONTEND_LAYER, 'src/frontend/**'),
+    rules: frontendBoundaries,
   },
   {
     files: ['src/worker/**/*.{ts,tsx}'],
@@ -326,16 +371,5 @@ export default defineConfig([
   {
     files: ['src/server/**/*.{ts,tsx}'],
     rules: layerBoundary(FORBIDDEN_FROM_SERVER, 'src/server/**'),
-  },
-
-  // ==========================================================================
-  // Frontend service boundary (Phase 1.8 tightened).
-  // All frontend code may only import from src/shared/protocol/** or
-  // src/frontend/**. The backend engine, services, and any top-level
-  // legacy helper directories are off-limits.
-  // ==========================================================================
-  {
-    files: ['src/frontend/**/*.{ts,tsx}'],
-    rules: frontendServiceBoundary,
   },
 ]);

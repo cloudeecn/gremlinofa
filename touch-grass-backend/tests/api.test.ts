@@ -1,38 +1,50 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config } from '../src/config.js';
 import * as db from '../src/db.js';
 import { AUTH_FAILURE_LIMIT } from '../src/middleware.js';
 import {
   answerAsHuman,
   basicAuth,
+  clearDatabase,
   makeCaller,
-  startTestServer,
+  startTestServerHost,
   type CallOptions,
-  type TestServer,
+  type TestServerHost,
 } from './helpers.js';
 
 const ALLOWED_ORIGIN = 'https://allowed.example';
 
-let server: TestServer;
+let server: TestServerHost;
 let call: (path: string, options?: CallOptions) => Promise<Response>;
 
-async function start(overrides: Parameters<typeof startTestServer>[0] = {}) {
-  await server?.close();
-  server = await startTestServer({
-    pollTimeoutMs: 2000,
-    corsOrigins: [ALLOWED_ORIGIN],
-    ...overrides,
-  });
-  call = makeCaller(server.baseUrl);
+function start(
+  overrides: Parameters<TestServerHost['reset']>[0] = {},
+  appOptions: Parameters<TestServerHost['reset']>[1] = {}
+) {
+  server.reset(overrides, appOptions);
 }
 
-beforeEach(async () => {
+beforeAll(async () => {
   db.initDatabase(':memory:');
-  await start();
+  server = await startTestServerHost({
+    pollTimeoutMs: 2000,
+    corsOrigins: [ALLOWED_ORIGIN],
+  });
+  call = makeCaller(server.baseUrl);
 });
 
-afterEach(async () => {
+beforeEach(() => {
+  clearDatabase();
+  start();
+});
+
+afterEach(() => {
+  server.polls.cancelAll();
+});
+
+afterAll(async () => {
   await server.close();
+  db.closeDatabase();
 });
 
 async function createSession(displayName?: unknown): Promise<string> {
@@ -82,6 +94,7 @@ function poll(requestId: string, waitMs?: number, signal?: AbortSignal) {
 async function waitUntilHeld(requestId: string, count = 1) {
   await vi.waitFor(() => expect(server.polls.countWaiters(requestId)).toBe(count), {
     timeout: 2000,
+    interval: 5,
   });
 }
 
@@ -109,7 +122,7 @@ describe('auth', () => {
 
   it('decodes UTF-8 passwords', async () => {
     const password = 'pässwörd-✓-草';
-    await start({ apiPassword: password });
+    start({ apiPassword: password });
     const res = await call('/api/sessions', {
       method: 'POST',
       body: {},
@@ -132,8 +145,11 @@ describe('auth', () => {
   });
 
   it('refuses a client that sent too many wrong passwords, even with the right one', async () => {
+    expect(AUTH_FAILURE_LIMIT).toBe(100);
+    const limit = 3;
+    start({}, { authFailureLimit: limit });
     const wrong = basicAuth('caller', 'nope');
-    for (let attempt = 0; attempt < AUTH_FAILURE_LIMIT; attempt++) {
+    for (let attempt = 0; attempt < limit; attempt++) {
       expect((await call('/api/sessions', { method: 'POST', body: {}, auth: wrong })).status).toBe(
         401
       );
@@ -150,7 +166,9 @@ describe('auth', () => {
   });
 
   it('counts only 401s toward the cap', async () => {
-    for (let attempt = 0; attempt <= AUTH_FAILURE_LIMIT; attempt++) {
+    const limit = 3;
+    start({}, { authFailureLimit: limit });
+    for (let attempt = 0; attempt <= limit; attempt++) {
       expect((await call('/api/sessions/00ff')).status).toBe(404);
     }
     const wrong = await call('/api/sessions', {
@@ -194,7 +212,7 @@ describe('CORS', () => {
   });
 
   it('answers preflights with a bare 204 when CORS_ORIGIN is empty', async () => {
-    await start({ corsOrigins: null });
+    start({ corsOrigins: null });
     const res = await call('/api/requests/abc/poll', {
       method: 'OPTIONS',
       auth: null,
@@ -205,7 +223,7 @@ describe('CORS', () => {
   });
 
   it('allows any origin with *', async () => {
-    await start({ corsOrigins: '*' });
+    start({ corsOrigins: '*' });
     const res = await call('/api/sessions', {
       method: 'OPTIONS',
       auth: null,
@@ -604,17 +622,21 @@ describe('long-poll', () => {
   });
 
   it('expires at expiresAt and reports expired/timeout', async () => {
-    await start({ pollTimeoutMs: 5000 });
+    start({ pollTimeoutMs: 5000 });
     const sessionId = await createSession();
     const { requestId } = await postMessage(sessionId, { timeoutMs: 1000 });
+    // Pull the deadline close so the poll exercises real timer expiry without waiting a full second.
+    db.getDatabase()
+      .prepare('UPDATE requests SET expiresAt = ? WHERE id = ?')
+      .run(new Date(Date.now() + 80).toISOString(), requestId);
 
     const startedAt = Date.now();
     const res = await poll(requestId, 5000);
     const elapsed = Date.now() - startedAt;
 
     expect(await res.json()).toEqual({ status: 'expired', reason: 'timeout' });
-    expect(elapsed).toBeGreaterThanOrEqual(800);
-    expect(elapsed).toBeLessThan(2500);
+    expect(elapsed).toBeGreaterThanOrEqual(50);
+    expect(elapsed).toBeLessThan(1500);
 
     const session = (await (await call(`/api/sessions/${sessionId}`)).json()) as SessionBody;
     expect(session.pendingRequest).toBeNull();
@@ -626,7 +648,7 @@ describe('long-poll', () => {
   });
 
   it('clamps waitMs to POLL_TIMEOUT_MS and reports pending', async () => {
-    await start({ pollTimeoutMs: 1000 });
+    start({ pollTimeoutMs: 80 });
     const sessionId = await createSession();
     const { requestId } = await postMessage(sessionId);
 
@@ -635,8 +657,8 @@ describe('long-poll', () => {
     const elapsed = Date.now() - startedAt;
 
     expect(await res.json()).toEqual({ status: 'pending', expiresAt: null });
-    expect(elapsed).toBeGreaterThanOrEqual(900);
-    expect(elapsed).toBeLessThan(2500);
+    expect(elapsed).toBeGreaterThanOrEqual(60);
+    expect(elapsed).toBeLessThan(1500);
   });
 
   it('honors a shorter waitMs and returns at once for waitMs=0', async () => {
@@ -648,9 +670,9 @@ describe('long-poll', () => {
     expect(Date.now() - startedAt).toBeLessThan(500);
 
     startedAt = Date.now();
-    expect(await (await poll(requestId, 300)).json()).toEqual({ status: 'pending', expiresAt });
+    expect(await (await poll(requestId, 60)).json()).toEqual({ status: 'pending', expiresAt });
     const elapsed = Date.now() - startedAt;
-    expect(elapsed).toBeGreaterThanOrEqual(250);
+    expect(elapsed).toBeGreaterThanOrEqual(40);
     expect(elapsed).toBeLessThan(1500);
   });
 

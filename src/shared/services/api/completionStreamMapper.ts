@@ -225,13 +225,15 @@ function createTokenUsageChunk(usage: CompletionUsage): StreamChunk {
   const inputTokens = usage.prompt_tokens || 0;
   const outputTokens = usage.completion_tokens || 0;
   const cachedTokens = usage.prompt_tokens_details?.cached_tokens || 0;
+  const cacheWriteTokens = usage.prompt_tokens_details?.cache_write_tokens || 0;
   const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens || 0;
 
   return {
     type: 'token_usage',
-    inputTokens: inputTokens - cachedTokens,
+    inputTokens: Math.max(0, inputTokens - cachedTokens - cacheWriteTokens),
     outputTokens: outputTokens - reasoningTokens,
     cacheReadTokens: cachedTokens,
+    cacheCreationTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
     reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
   };
 }
@@ -331,6 +333,7 @@ interface CompletionUsage {
   completion_tokens?: number;
   prompt_tokens_details?: {
     cached_tokens?: number;
+    cache_write_tokens?: number;
   };
   completion_tokens_details?: {
     reasoning_tokens?: number;

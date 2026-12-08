@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { GremlinSession } from '../GremlinSession';
 import type { GremlinClient } from '../GremlinClient';
@@ -6,6 +7,13 @@ import type {
   StreamEndEnvelope,
   StreamEventEnvelope,
 } from '../../../shared/protocol/protocol';
+
+/** Drain pending microtasks so async generator pumps settle without real timers. */
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    await Promise.resolve();
+  }
+}
 
 /**
  * GremlinSession's new model: a long-lived `attachChat` subscription delivers
@@ -129,7 +137,7 @@ describe('GremlinSession', () => {
     attach.pushEvent({ type: 'streaming_delta', ops: [{ op: 'reset' }] }, 1);
     attach.pushEvent({ type: 'loop_ended', loopId: 'loop_42', status: 'complete' }, 2);
     // Let the events drain into the handler.
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     expect(received.map(e => e.type)).toEqual(['loop_started', 'streaming_delta', 'loop_ended']);
     // The session forwards loop_ended to the endHandler so the chat-view
@@ -165,7 +173,7 @@ describe('GremlinSession', () => {
       { type: 'streaming_delta', ops: [{ op: 'append', g: 0, b: 0, text: '!' }] },
       5
     );
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     expect(received.map(e => e.type)).toEqual([
       'loop_started',
@@ -179,14 +187,14 @@ describe('GremlinSession', () => {
 
     // B's own loop_ended still goes through.
     attach.pushEvent({ type: 'loop_ended', loopId: 'loop_B', status: 'complete' }, 6);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(received.at(-1)?.type).toBe('loop_ended');
     expect(endStatuses).toEqual([{ status: 'complete', detail: undefined }]);
     expect(session.loopId).toBeNull();
 
     // With no loop tracked, any loop_ended is taken at face value.
     attach.pushEvent({ type: 'loop_ended', loopId: 'loop_C', status: 'aborted' }, 7);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(endStatuses.at(-1)).toEqual({ status: 'aborted', detail: undefined });
 
     session.dispose();
@@ -204,7 +212,7 @@ describe('GremlinSession', () => {
     attach.pushEvent({ type: 'loop_started', loopId: 'loop_X' });
     attach.pushEvent({ type: 'loop_ended', loopId: 'loop_X', status: 'error', detail: 'boom' }, 1);
     attach.pushEvent({ type: 'loop_ended', loopId: 'loop_X', status: 'error', detail: 'boom' }, 2);
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     expect(endStatuses).toEqual([{ status: 'error', detail: 'boom' }]);
     expect(received.filter(e => e.type === 'loop_ended')).toHaveLength(1);
@@ -234,7 +242,7 @@ describe('GremlinSession', () => {
     // The loop_started event arriving via attachChat sets currentLoopId from
     // the broadcast. We synthesize it here to verify the path.
     attach.pushEvent({ type: 'loop_started', loopId: 'loop_send' });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(received.map(e => e.type)).toEqual(['loop_started']);
 
     session.dispose();
@@ -251,7 +259,7 @@ describe('GremlinSession', () => {
 
     void session.send('go');
     // Drain microtasks so startLoop's await resolves and currentLoopId is set.
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await flushMicrotasks();
 
     expect(session.loopId).toBe('loop_inflight');
     expect(session.isRunning).toBe(true);
@@ -297,7 +305,7 @@ describe('GremlinSession', () => {
     // Pushing events after dispose should be a no-op since the iterator's
     // return() has been called.
     attach.pushEvent({ type: 'loop_started', loopId: 'loop_x' });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(calls).toHaveLength(0);
   });
 
@@ -313,14 +321,14 @@ describe('GremlinSession', () => {
 
     // Deliver an event on the first stream so we know it's alive.
     attach1.pushEvent({ type: 'snapshot_complete' });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(received).toHaveLength(1);
     expect(client.stream).toHaveBeenCalledTimes(1);
 
     // Simulate disconnect: cancel the stream (like rejectInflight pushing
     // stream_end), then wait for consumeAttach to unwind.
     attach1.cancel();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     // Swap in a fresh attach controller for the second subscription.
     const attach2 = makeAttachController();
@@ -331,13 +339,13 @@ describe('GremlinSession', () => {
 
     // Fire reconnect — the session should re-attach.
     reconnect.fireReconnect();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     expect(client.stream).toHaveBeenCalledTimes(2);
 
     // The new stream delivers events normally.
     attach2.pushEvent({ type: 'loop_started', loopId: 'loop_reattach' });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(received.map(e => e.type)).toContain('loop_started');
     expect(session.loopId).toBe('loop_reattach');
 
@@ -354,11 +362,11 @@ describe('GremlinSession', () => {
     await Promise.resolve();
 
     session.dispose();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
 
     // Reconnect after dispose should not re-subscribe.
     reconnect.fireReconnect();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(client.stream).toHaveBeenCalledTimes(1);
   });
 
@@ -370,7 +378,7 @@ describe('GremlinSession', () => {
     new GremlinSession(client, 'chat_1');
 
     reconnect.fireReconnect();
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await flushMicrotasks();
     expect(client.stream).not.toHaveBeenCalled();
   });
 });

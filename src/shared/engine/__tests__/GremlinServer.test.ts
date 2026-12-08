@@ -10,8 +10,15 @@ import type { EncryptionCore } from '../../services/encryption/encryptionCore';
 import { createVfsService } from '../../services/vfs/vfsService';
 import type { UnifiedStorage } from '../../services/storage/unifiedStorage';
 import type { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
-import type { APIDefinition, Chat, Project, RenderingBlockGroup } from '../../protocol/types';
+import type {
+  APIDefinition,
+  Chat,
+  Message,
+  Project,
+  RenderingBlockGroup,
+} from '../../protocol/types';
 import type { LoopEvent } from '../../protocol/protocol';
+import { binaryReplacer, binaryReviver } from '../../protocol/binaryEncoding';
 import { applyStreamingGroupsOps } from '../../services/streaming/streamingGroupsOps';
 import { applyGroupsDelta, type ToolGroupsState } from '../../services/tools/toolGroupsDelta';
 
@@ -68,6 +75,7 @@ function makeStorageStub(): UnifiedStorage {
     ),
     deleteProject: vi.fn(async () => {}),
     getChats: vi.fn(async () => []),
+    getChatsPage: vi.fn(async () => ({ chats: [] })),
     getChat: vi.fn(async () => null),
     saveChat: vi.fn(async () => {}),
     patchChat: vi.fn(async (_chatId: string, fields: Partial<Chat>) => ({ ...fields }) as Chat),
@@ -79,6 +87,7 @@ function makeStorageStub(): UnifiedStorage {
     deleteMessageAndAfter: vi.fn(async () => {}),
     deleteSingleMessage: vi.fn(async () => {}),
     getMinionChat: vi.fn(async () => null),
+    getMinionChats: vi.fn(async () => []),
     getMinionMessages: vi.fn(async () => []),
     getAPIDefinitions: vi.fn(async () => []),
     getAPIDefinition: vi.fn(async () => null),
@@ -111,6 +120,8 @@ function makeBackendDepsStub(storage: UnifiedStorage): BackendDeps {
       { id: 'model_1', name: 'Model 1', apiType: 'chatgpt' },
       { id: 'model_2', name: 'Model 2', apiType: 'chatgpt' },
     ]),
+    getAccountUsage: vi.fn(async () => ({ groups: [] })),
+    deleteProviderSession: vi.fn(async () => {}),
   } as unknown as APIService;
   const encryptionStub = {
     isInitialized: vi.fn(() => true),
@@ -195,11 +206,119 @@ describe('GremlinServer', () => {
       expect(result).toEqual({ ok: true });
     });
 
-    it('listChats forwards to storage.getChats', async () => {
-      vi.mocked(storage.getChats).mockResolvedValue([mkChat('c1', 'p1')]);
-      const result = await server.handleRequest('listChats', { projectId: 'p1' });
-      expect(storage.getChats).toHaveBeenCalledWith('p1');
-      expect(result).toHaveLength(1);
+    describe('listChats', () => {
+      const position = { timestamp: '2026-01-01T00:00:00.000Z', id: 'c2' };
+      const cursor = JSON.stringify([position.timestamp, position.id]);
+
+      it('reads one default-sized page and passes the cursor through', async () => {
+        vi.mocked(storage.getChatsPage).mockResolvedValue({
+          chats: [{ ...mkChat('c1', 'p1'), messageCount: 3 }],
+          nextCursor: position,
+        });
+
+        const page = await server.handleRequest('listChats', { projectId: 'p1' });
+
+        expect(storage.getChatsPage).toHaveBeenCalledWith('p1', { limit: 100, before: undefined });
+        expect(page.chats.map(chat => chat.id)).toEqual(['c1']);
+        expect(page.nextCursor).toEqual(cursor);
+        expect(storage.getChats).not.toHaveBeenCalled();
+      });
+
+      it('forwards limit and before, capping the page size', async () => {
+        await server.handleRequest('listChats', { projectId: 'p1', limit: 20, before: cursor });
+        expect(storage.getChatsPage).toHaveBeenLastCalledWith('p1', {
+          limit: 20,
+          before: position,
+        });
+
+        await server.handleRequest('listChats', { projectId: 'p1', limit: 100_000 });
+        expect(storage.getChatsPage).toHaveBeenLastCalledWith('p1', {
+          limit: 500,
+          before: undefined,
+        });
+
+        await server.handleRequest('listChats', { projectId: 'p1', limit: 0 });
+        expect(storage.getChatsPage).toHaveBeenLastCalledWith('p1', {
+          limit: 1,
+          before: undefined,
+        });
+      });
+
+      it('keeps the cursor usable after the WebSocket JSON round trip', async () => {
+        vi.mocked(storage.getChatsPage).mockResolvedValue({ chats: [], nextCursor: position });
+        const overTheWire = <T>(payload: T): T =>
+          JSON.parse(JSON.stringify(payload, binaryReplacer), binaryReviver);
+
+        const page = overTheWire(await server.handleRequest('listChats', { projectId: 'p1' }));
+        await server.handleRequest(
+          'listChats',
+          overTheWire({ projectId: 'p1', before: page.nextCursor })
+        );
+
+        // A Date here is what SQLite refused to bind
+        expect(storage.getChatsPage).toHaveBeenLastCalledWith('p1', {
+          limit: 100,
+          before: position,
+        });
+      });
+
+      it('rejects a cursor it did not issue', async () => {
+        for (const before of ['', 'nope', '{}', '["only-one"]', '[1, 2]']) {
+          await expect(
+            server.handleRequest('listChats', { projectId: 'p1', before })
+          ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+        }
+      });
+
+      it('sends only the fields a list row shows', async () => {
+        const lastModifiedAt = new Date('2026-02-03T04:05:06.000Z');
+        const stored: Chat = {
+          ...mkChat('c1', 'p1'),
+          lastModifiedAt,
+          messageCount: 7,
+          contextWindowUsage: 1234,
+          totalCost: 0.5,
+          costUnreliable: true,
+          summary: 'not for the list',
+          checkpointMessageIds: ['m1', 'm2'],
+          pendingState: { type: 'forkMessage', content: { message: 'big' } },
+        };
+        vi.mocked(storage.getChatsPage).mockResolvedValue({ chats: [stored] });
+
+        const page = await server.handleRequest('listChats', { projectId: 'p1' });
+
+        expect(page.chats).toEqual([
+          {
+            id: 'c1',
+            projectId: 'p1',
+            name: 'chat-c1',
+            lastModifiedAt,
+            messageCount: 7,
+            contextWindowUsage: 1234,
+            totalCost: 0.5,
+            costUnreliable: true,
+          },
+        ]);
+      });
+
+      it('backfills and persists messageCount only for chats missing it', async () => {
+        vi.mocked(storage.getChatsPage).mockResolvedValue({
+          chats: [
+            { ...mkChat('counted', 'p1'), messageCount: 4 },
+            mkChat('uncounted', 'p1'),
+            { ...mkChat('empty', 'p1'), messageCount: 0 },
+          ],
+        });
+        vi.mocked(storage.getMessageCount).mockResolvedValue(9);
+
+        const page = await server.handleRequest('listChats', { projectId: 'p1' });
+
+        expect(page.chats.map(chat => chat.messageCount)).toEqual([4, 9, 0]);
+        expect(storage.getMessageCount).toHaveBeenCalledTimes(1);
+        expect(storage.getMessageCount).toHaveBeenCalledWith('uncounted');
+        expect(storage.patchChat).toHaveBeenCalledTimes(1);
+        expect(storage.patchChat).toHaveBeenCalledWith('uncounted', { messageCount: 9 });
+      });
     });
 
     it('cloneChat throws CHAT_NOT_FOUND when source is missing', async () => {
@@ -1487,6 +1606,303 @@ describe('GremlinServer', () => {
       await expect(
         server.handleRequest('softStopLoop', { loopId: 'missing' })
       ).rejects.toMatchObject({ code: 'LOOP_NOT_FOUND' });
+    });
+  });
+
+  describe('previewChatRequest', () => {
+    const buildRequest = vi.fn();
+    const userMsg = (id: string): Message<unknown> => ({
+      id,
+      role: 'user',
+      content: { type: 'text', content: id },
+      timestamp: new Date(0),
+    });
+    const assistantMsg = (id: string): Message<unknown> => ({
+      id,
+      role: 'assistant',
+      content: { type: 'text', content: id },
+      timestamp: new Date(0),
+    });
+    const toolResultMsg = (id: string): Message<unknown> => ({
+      id,
+      role: 'user',
+      content: {
+        type: 'text',
+        content: '',
+        toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+      },
+      timestamp: new Date(0),
+    });
+
+    beforeEach(() => {
+      buildRequest.mockReset();
+      buildRequest.mockResolvedValue({ call: 'sdk.send', params: { model: 'model_1' } });
+      (deps.apiService as unknown as { buildRequest: unknown }).buildRequest = buildRequest;
+      deps.createVfsAdapter = vi.fn() as unknown as CreateVfsAdapter;
+      (storage as unknown as { getModel: unknown }).getModel = vi.fn(async () => ({
+        id: 'model_1',
+        name: 'Model 1',
+        apiType: 'chatgpt',
+      }));
+      vi.mocked(storage.getChat).mockResolvedValue({
+        ...mkChat('c1', 'p1'),
+        checkpointMessageIds: ['a1', 'a2'],
+      });
+      vi.mocked(storage.getProject).mockResolvedValue({
+        ...mkProject('p1'),
+        apiDefinitionId: 'api1',
+        modelId: 'model_1',
+        systemPrompt: 'Be brief.',
+        preFillResponse: 'PRE',
+        enabledTools: ['checkpoint'],
+      });
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api1'));
+      vi.mocked(storage.getMessages).mockResolvedValue([
+        userMsg('u1'),
+        assistantMsg('a1'),
+        toolResultMsg('r1'),
+        assistantMsg('a2'),
+      ]);
+    });
+
+    const preview = (uptoMessageId: string) =>
+      server.handleRequest('previewChatRequest', { chatId: 'c1', uptoMessageId });
+
+    it('builds from the context ending at the message, for the chat provider and model', async () => {
+      const result = await preview('r1');
+
+      const [messages, modelId, apiDef, options] = buildRequest.mock.calls[0];
+      expect(messages.map((m: Message<unknown>) => m.id)).toEqual(['u1', 'a1', 'r1']);
+      expect(modelId).toBe('model_1');
+      expect(apiDef.id).toBe('api1');
+      expect(options.systemPrompt).toBe('Be brief.');
+      expect(options.cacheRoutingKey).toMatch(/^[0-9a-f]{64}$/);
+      expect(result).toEqual({
+        apiType: 'chatgpt',
+        modelId: 'model_1',
+        call: 'sdk.send',
+        headers: undefined,
+        json: '{\n  "model": "model_1"\n}',
+      });
+    });
+
+    it('sends the prefill only when the context ends on a user turn', async () => {
+      await preview('u1');
+      await preview('r1');
+
+      expect(buildRequest.mock.calls[0][3].preFillResponse).toBe('PRE');
+      expect(buildRequest.mock.calls[1][3].preFillResponse).toBeUndefined();
+    });
+
+    it('ignores checkpoints that come after the message', async () => {
+      await preview('r1');
+      await preview('a2');
+
+      expect(buildRequest.mock.calls[0][3].checkpointMessageId).toBe('a1');
+      expect(buildRequest.mock.calls[1][3].checkpointMessageId).toBe('a2');
+    });
+
+    it('encodes binary fields as $bytes', async () => {
+      buildRequest.mockResolvedValue({
+        call: 'new ConverseStreamCommand',
+        params: { image: { bytes: new Uint8Array([1, 2, 3]) } },
+      });
+
+      const { json } = await preview('u1');
+
+      expect(JSON.parse(json)).toEqual({ image: { bytes: { $bytes: 'AQID' } } });
+    });
+
+    it('rejects a message that is not in the chat', async () => {
+      await expect(preview('nope')).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      expect(buildRequest).not.toHaveBeenCalled();
+    });
+
+    it('rejects providers that replay no context', async () => {
+      buildRequest.mockResolvedValue(undefined);
+
+      await expect(preview('u1')).rejects.toMatchObject({
+        code: 'INVALID_PARAMS',
+        message: expect.stringContaining('chatgpt provider'),
+      });
+    });
+  });
+
+  describe('getAgyUsage', () => {
+    it('forwards agy definitions to apiService.getAccountUsage', async () => {
+      const agyDef: APIDefinition = { ...mkAPIDef('agy1'), apiType: 'agy', apiKey: '' };
+      const summary = {
+        description: 'Quota summary',
+        fetchedAt: 1700000000000,
+        groups: [
+          {
+            name: 'Gemini Models',
+            description: 'Gemini quota',
+            buckets: [
+              {
+                id: 'gemini-weekly',
+                name: 'Weekly',
+                window: 'weekly',
+                remainingFraction: 0.75,
+                resetTime: '2026-12-10T00:00:00Z',
+              },
+            ],
+          },
+        ],
+      };
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue(agyDef);
+      vi.mocked(deps.apiService.getAccountUsage).mockResolvedValue(summary);
+
+      const result = await server.handleRequest('getAgyUsage', { apiDefId: 'agy1' });
+
+      expect(deps.apiService.getAccountUsage).toHaveBeenCalledWith(agyDef);
+      expect(result).toEqual(summary);
+    });
+
+    it('throws INVALID_PARAMS when the definition is missing or not agy', async () => {
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue(null);
+      await expect(
+        server.handleRequest('getAgyUsage', { apiDefId: 'missing' })
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+
+      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api1'));
+      await expect(server.handleRequest('getAgyUsage', { apiDefId: 'api1' })).rejects.toMatchObject(
+        { code: 'INVALID_PARAMS', message: expect.stringMatching(/not an agy/) }
+      );
+    });
+  });
+
+  describe('agy session GC on delete', () => {
+    it('deleteChat cleans up owned agySessionIds on the chat and its minions after storage delete', async () => {
+      const order: string[] = [];
+      vi.mocked(storage.getChat).mockResolvedValue({
+        ...mkChat('c1', 'p1'),
+        agySessionId: 'agy-chat-1',
+        agyForkFromSessionId: 'agy-should-not-delete',
+      });
+      vi.mocked(storage.getMinionChats).mockResolvedValue([
+        {
+          id: 'm1',
+          parentChatId: 'c1',
+          projectId: 'p1',
+          createdAt: new Date(0),
+          lastModifiedAt: new Date(0),
+          agySessionId: 'agy-minion-1',
+        },
+        {
+          id: 'm2',
+          parentChatId: 'c1',
+          projectId: 'p1',
+          createdAt: new Date(0),
+          lastModifiedAt: new Date(0),
+        },
+      ]);
+      vi.mocked(storage.deleteChat).mockImplementation(async () => {
+        order.push('storage.deleteChat');
+      });
+      vi.mocked(deps.apiService.deleteProviderSession).mockImplementation(async (_t, sid) => {
+        order.push(`gc:${sid}`);
+      });
+
+      await server.handleRequest('deleteChat', { chatId: 'c1' });
+
+      expect(order).toEqual(['storage.deleteChat', 'gc:agy-chat-1', 'gc:agy-minion-1']);
+      expect(deps.apiService.deleteProviderSession).not.toHaveBeenCalledWith(
+        'agy',
+        'agy-should-not-delete'
+      );
+    });
+
+    it('deleteProject cleans up agySessionIds across all chats and minion chats', async () => {
+      vi.mocked(storage.getChats).mockResolvedValue([
+        { ...mkChat('c1', 'p1'), agySessionId: 'agy-c1' },
+        { ...mkChat('c2', 'p1'), agyForkFromSessionId: 'agy-fork-only' },
+      ]);
+      vi.mocked(storage.getMinionChats).mockImplementation(async parentId =>
+        parentId === 'c2'
+          ? [
+              {
+                id: 'm1',
+                parentChatId: 'c2',
+                projectId: 'p1',
+                createdAt: new Date(0),
+                lastModifiedAt: new Date(0),
+                agySessionId: 'agy-m1',
+              },
+            ]
+          : []
+      );
+
+      await server.handleRequest('deleteProject', { projectId: 'p1' });
+
+      expect(storage.deleteProject).toHaveBeenCalledWith('p1');
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledTimes(2);
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-c1');
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-m1');
+    });
+
+    it('swallows provider cleanup errors so delete still succeeds and cleans up remaining sessions', async () => {
+      vi.mocked(storage.getChat).mockResolvedValue({
+        ...mkChat('c1', 'p1'),
+        agySessionId: 'agy-fail',
+      });
+      vi.mocked(storage.getMinionChats).mockResolvedValue([
+        {
+          id: 'm1',
+          parentChatId: 'c1',
+          projectId: 'p1',
+          createdAt: new Date(0),
+          lastModifiedAt: new Date(0),
+          agySessionId: 'agy-ok',
+        },
+      ]);
+      vi.mocked(deps.apiService.deleteProviderSession).mockImplementation(async (_t, sid) => {
+        if (sid === 'agy-fail') throw new Error('disk busy');
+      });
+
+      await expect(server.handleRequest('deleteChat', { chatId: 'c1' })).resolves.toEqual({
+        ok: true,
+      });
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-fail');
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-ok');
+    });
+
+    it('spares agy sessions still referenced by a surviving sibling chat agyForkFromSessionId', async () => {
+      vi.mocked(storage.getChat).mockResolvedValue({
+        ...mkChat('c1', 'p1'),
+        agySessionId: 'agy-parent-1',
+      });
+      vi.mocked(storage.getMinionChats).mockResolvedValue([
+        {
+          id: 'm1',
+          parentChatId: 'c1',
+          projectId: 'p1',
+          createdAt: new Date(0),
+          lastModifiedAt: new Date(0),
+          agySessionId: 'agy-minion-promoted',
+        },
+        {
+          id: 'm2',
+          parentChatId: 'c1',
+          projectId: 'p1',
+          createdAt: new Date(0),
+          lastModifiedAt: new Date(0),
+          agySessionId: 'agy-minion-orphan',
+        },
+      ]);
+      vi.mocked(storage.getChats).mockResolvedValue([
+        { ...mkChat('c1', 'p1'), agySessionId: 'agy-parent-1' },
+        { ...mkChat('c-clone', 'p1'), agyForkFromSessionId: 'agy-parent-1' },
+        { ...mkChat('c-promoted', 'p1'), agyForkFromSessionId: 'agy-minion-promoted' },
+      ]);
+
+      await server.handleRequest('deleteChat', { chatId: 'c1' });
+
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledTimes(1);
+      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith(
+        'agy',
+        'agy-minion-orphan'
+      );
     });
   });
 });

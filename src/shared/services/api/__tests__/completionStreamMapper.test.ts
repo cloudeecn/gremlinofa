@@ -271,6 +271,29 @@ describe('completionStreamMapper', () => {
           reasoningTokens: 10,
         });
       });
+
+      it('splits cache writes out of the input count', () => {
+        const { chunks } = mapCompletionChunkToStreamChunks(
+          {
+            choices: [],
+            usage: {
+              prompt_tokens: 100,
+              completion_tokens: 50,
+              prompt_tokens_details: { cached_tokens: 20, cache_write_tokens: 30 },
+            },
+          },
+          createMapperState()
+        );
+
+        expect(chunks).toContainEqual({
+          type: 'token_usage',
+          inputTokens: 50,
+          outputTokens: 50,
+          cacheReadTokens: 20,
+          cacheCreationTokens: 30,
+          reasoningTokens: undefined,
+        });
+      });
     });
   });
 

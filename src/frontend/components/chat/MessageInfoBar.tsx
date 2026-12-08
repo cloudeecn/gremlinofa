@@ -1,6 +1,11 @@
 import { useState, type ReactNode } from 'react';
-import type { MessageMetadata } from '../../../shared/protocol/types';
-import { formatTimestamp, formatTokenGroup, truncateModelName } from '../../lib/messageFormatters';
+import type { CacheDiagnostics, MessageMetadata } from '../../../shared/protocol/types';
+import {
+  formatTimestamp,
+  formatTokenCount,
+  formatTokenGroup,
+  truncateModelName,
+} from '../../lib/messageFormatters';
 
 export interface MessageInfoBarProps {
   timestamp: Date;
@@ -37,6 +42,50 @@ export const INFO_BAR_BUTTON = 'px-1.5 py-1 transition-colors';
 
 function Divider() {
   return <span className="text-gray-400">|</span>;
+}
+
+function formatCacheDiagnosticsDisplay(diag: CacheDiagnostics): {
+  label: string;
+  title: string;
+  className: string;
+} {
+  const compared = diag.comparedToId ? ` (vs ${diag.comparedToId})` : '';
+  switch (diag.status) {
+    case 'miss': {
+      const reason = diag.reason ?? 'unknown';
+      const missedSuffix =
+        diag.missedTokens !== undefined ? ` (-${formatTokenCount(diag.missedTokens)})` : '';
+      const reusable =
+        diag.comparisonReusableTokens !== undefined
+          ? `, reusable prefix ${formatTokenCount(diag.comparisonReusableTokens)}`
+          : '';
+      return {
+        label: `⚠ cache miss: ${reason}${missedSuffix}`,
+        title: `Prompt cache miss: ${reason}${missedSuffix}${reusable}${compared}`,
+        className: 'text-amber-700',
+      };
+    }
+    case 'hit':
+      return {
+        label: '✓ cache hit',
+        title: `Prompt cache hit${compared}`,
+        className: 'text-emerald-700',
+      };
+    case 'not_found':
+      return {
+        label: 'cache diag: not_found',
+        title: `Previous response not found for cache diagnosis${compared}`,
+        className: 'text-gray-400',
+      };
+    case 'unavailable': {
+      const reason = diag.reason ?? 'unavailable';
+      return {
+        label: `cache diag: ${reason}`,
+        title: `Prompt cache diagnosis ${reason}${compared}`,
+        className: 'text-gray-400',
+      };
+    }
+  }
 }
 
 /**
@@ -92,6 +141,9 @@ export default function MessageInfoBar({
         .join(' ')
     : '';
 
+  const cacheDiag = tokens?.cacheDiagnostics;
+  const cacheDiagDisplay = cacheDiag ? formatCacheDiagnosticsDisplay(cacheDiag) : null;
+
   return (
     <div className={`mt-1 flex w-full flex-col gap-1 text-xs ${textTone}`}>
       <div className={`flex w-full items-center gap-2 ${justify}`}>
@@ -122,6 +174,18 @@ export default function MessageInfoBar({
               <span>{usageText}</span>
             </>
           )}
+          {cacheDiag?.status === 'miss' && cacheDiagDisplay && (
+            <>
+              <Divider />
+              <span
+                title={cacheDiagDisplay.title}
+                className="text-amber-700"
+                data-testid="info-bar-cache-miss"
+              >
+                ⚠ cache miss
+              </span>
+            </>
+          )}
           {badge && (
             <>
               <Divider />
@@ -137,12 +201,24 @@ export default function MessageInfoBar({
       </div>
 
       {expanded && (
-        <div className={`flex w-full items-center gap-3 ${justify}`}>
+        <div className={`flex w-full flex-wrap items-center gap-3 ${justify}`}>
           {actions}
           {tokenText && (
             <>
               <Divider />
               <span>{tokenText}</span>
+            </>
+          )}
+          {cacheDiagDisplay && (
+            <>
+              <Divider />
+              <span
+                title={cacheDiagDisplay.title}
+                className={cacheDiagDisplay.className}
+                data-testid="info-bar-cache-diag"
+              >
+                {cacheDiagDisplay.label}
+              </span>
             </>
           )}
         </div>

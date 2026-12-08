@@ -248,6 +248,61 @@ data: {"valid":true}
         expect(newState.pendingWebSearches.has('ws_1')).toBe(false);
       });
 
+      it('shows every query of a multi-query search', () => {
+        const state = createMapperState();
+        state.pendingWebSearches.set('ws_1', { query: '' });
+        const { chunks } = mapResponsesEventToStreamChunks(
+          {
+            type: 'response.output_item.done',
+            data: {
+              item: {
+                type: 'web_search_call',
+                id: 'ws_1',
+                action: {
+                  type: 'search',
+                  query: 'vancouver rain',
+                  queries: ['vancouver rain', 'environment canada vancouver'],
+                },
+              },
+            },
+          },
+          state
+        );
+        expect(chunks).toContainEqual({
+          type: 'web_search',
+          id: 'ws_1',
+          query: 'vancouver rain | environment canada vancouver',
+        });
+      });
+
+      it('emits the sources of a search as results, titled by URL', () => {
+        const state = createMapperState();
+        state.pendingWebSearches.set('ws_1', { query: '' });
+        const { chunks } = mapResponsesEventToStreamChunks(
+          {
+            type: 'response.output_item.done',
+            data: {
+              item: {
+                type: 'web_search_call',
+                id: 'ws_1',
+                action: {
+                  type: 'search',
+                  query: 'vancouver rain',
+                  sources: [{ type: 'url', url: 'https://weather.gc.ca/vancouver' }],
+                },
+              },
+            },
+          },
+          state
+        );
+        expect(chunks).toContainEqual({
+          type: 'web_search.result',
+          tool_use_id: 'ws_1',
+          title: 'https://weather.gc.ca/vancouver',
+          url: 'https://weather.gc.ca/vancouver',
+        });
+      });
+
       it('emits web_search with URL for open_page action', () => {
         const state = createMapperState();
         const { chunks } = mapResponsesEventToStreamChunks(
@@ -324,6 +379,34 @@ data: {"valid":true}
     });
 
     describe('token usage events', () => {
+      it('splits cache writes out of the input count', () => {
+        const { chunks, state: newState } = mapResponsesEventToStreamChunks(
+          {
+            type: 'response.completed',
+            data: {
+              response: {
+                usage: {
+                  input_tokens: 5024,
+                  output_tokens: 101,
+                  input_tokens_details: { cached_tokens: 4453, cache_write_tokens: 105 },
+                  output_tokens_details: { reasoning_tokens: 41 },
+                },
+              },
+            },
+          },
+          createMapperState()
+        );
+        expect(chunks).toContainEqual({
+          type: 'token_usage',
+          inputTokens: 466,
+          outputTokens: 60,
+          cacheReadTokens: 4453,
+          cacheCreationTokens: 105,
+          reasoningTokens: 41,
+        });
+        expect(newState.inputTokens).toBe(466);
+      });
+
       it('emits token_usage on response.completed', () => {
         const state = createMapperState();
         const { chunks, state: newState } = mapResponsesEventToStreamChunks(

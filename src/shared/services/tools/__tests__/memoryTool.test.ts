@@ -9,6 +9,7 @@ import type {
   SystemPromptContext,
 } from '../../../protocol/types';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
+import { createMockVfsAdapter } from '../../vfs/__tests__/_vfsTestHelpers';
 import { stubBackendDeps } from './testStubs';
 
 // Tests construct their own `mockAdapter` and pass it via
@@ -17,44 +18,6 @@ import { stubBackendDeps } from './testStubs';
 vi.mock('../../vfs/treeLock', () => ({
   withTreeLock: (_pid: string, fn: () => Promise<unknown>) => fn(),
 }));
-
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
 
 let mockAdapter: VfsAdapter;
 describe('isMemoriesPath', () => {
@@ -75,7 +38,7 @@ describe('isMemoriesPath', () => {
 describe('memoryTool', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   describe('tool definition', () => {
@@ -311,8 +274,7 @@ describe('memoryTool', () => {
     });
 
     it('returns error when file exceeds 999,999 line limit', async () => {
-      const lines = new Array(1000001).fill('line');
-      (mockAdapter.readFile as Mock).mockResolvedValue(lines.join('\n'));
+      (mockAdapter.readFile as Mock).mockResolvedValue('\n'.repeat(1_000_000));
 
       const result = await executeMemory({ command: 'view', path: '/memories/huge.txt' });
 
@@ -1172,7 +1134,7 @@ describe('memoryTool', () => {
 describe('path normalization', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
     (mockAdapter.readFile as Mock).mockResolvedValue('test content');
   });
 
@@ -1268,7 +1230,7 @@ async function executeMemory(
   const context: ToolContext = {
     projectId,
     vfsAdapter: mockAdapter,
-    createVfsAdapter: () => createMockAdapter(),
+    createVfsAdapter: () => createMockVfsAdapter(),
     signal: new AbortController().signal,
     ...stubBackendDeps,
     ...contextOverrides,

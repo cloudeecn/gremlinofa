@@ -534,29 +534,57 @@ describe('buildReasoningConfig', () => {
     });
   });
 
-  describe('thinking.display (reasoningSummary → summarized)', () => {
-    it('claude-4 adaptive with reasoningSummary set adds display:summarized', () => {
+  describe('thinking.display (reasoningSummary mapping)', () => {
+    it('claude-4 adaptive maps detailed → display:summarized without updates beta', () => {
       const result = buildReasoningConfig('claude-4', {
         enableReasoning: true,
         reasoningBudgetTokens: 0,
         thinkingKeepTurns: -1,
         supportsAdaptiveReasoning: true,
-        reasoningSummary: 'auto',
-      }) as { reasoning_config?: { type: string; display?: string } };
+        reasoningSummary: 'detailed',
+      }) as { reasoning_config?: { type: string; display?: string }; anthropic_beta?: string[] };
       expect(result.reasoning_config).toEqual({ type: 'adaptive', display: 'summarized' });
+      expect(result.anthropic_beta).not.toContain('thinking-display-updates-2026-08-18');
     });
 
-    it('claude-4 adaptive without reasoningSummary omits display', () => {
+    it('claude-4 adaptive maps concise → display:updates and includes updates beta', () => {
       const result = buildReasoningConfig('claude-4', {
         enableReasoning: true,
         reasoningBudgetTokens: 0,
         thinkingKeepTurns: -1,
         supportsAdaptiveReasoning: true,
-      }) as { reasoning_config?: { type: string; display?: string } };
-      expect(result.reasoning_config).toEqual({ type: 'adaptive' });
+        reasoningSummary: 'concise',
+      }) as { reasoning_config?: { type: string; display?: string }; anthropic_beta?: string[] };
+      expect(result.reasoning_config).toEqual({ type: 'adaptive', display: 'updates' });
+      expect(result.anthropic_beta).toContain('thinking-display-updates-2026-08-18');
     });
 
-    it('claude-4 enabled with reasoningSummary set adds display:summarized', () => {
+    it('claude-4 adaptive maps omit → display:omitted', () => {
+      const result = buildReasoningConfig('claude-4', {
+        enableReasoning: true,
+        reasoningBudgetTokens: 0,
+        thinkingKeepTurns: -1,
+        supportsAdaptiveReasoning: true,
+        reasoningSummary: 'omit',
+      }) as { reasoning_config?: { type: string; display?: string } };
+      expect(result.reasoning_config).toEqual({ type: 'adaptive', display: 'omitted' });
+    });
+
+    it('claude-4 adaptive omits display for auto and unset', () => {
+      for (const reasoningSummary of [undefined, 'auto'] as const) {
+        const result = buildReasoningConfig('claude-4', {
+          enableReasoning: true,
+          reasoningBudgetTokens: 0,
+          thinkingKeepTurns: -1,
+          supportsAdaptiveReasoning: true,
+          reasoningSummary,
+        }) as { reasoning_config?: { type: string; display?: string }; anthropic_beta?: string[] };
+        expect(result.reasoning_config).toEqual({ type: 'adaptive' });
+        expect(result.anthropic_beta).not.toContain('thinking-display-updates-2026-08-18');
+      }
+    });
+
+    it('claude-4 enabled with detailed sets display:summarized', () => {
       const result = buildReasoningConfig('claude-4', {
         enableReasoning: true,
         reasoningBudgetTokens: 4096,
@@ -570,13 +598,20 @@ describe('buildReasoningConfig', () => {
       });
     });
 
-    it('claude-3 thinking inherits display', () => {
-      const result = buildReasoningConfig('claude-3', {
+    it('claude-3 thinking inherits mapped display', () => {
+      const detailed = buildReasoningConfig('claude-3', {
+        enableReasoning: true,
+        reasoningBudgetTokens: 2048,
+        reasoningSummary: 'detailed',
+      }) as { thinking?: { type: string; display?: string } };
+      expect(detailed.thinking).toMatchObject({ type: 'enabled', display: 'summarized' });
+
+      const auto = buildReasoningConfig('claude-3', {
         enableReasoning: true,
         reasoningBudgetTokens: 2048,
         reasoningSummary: 'auto',
       }) as { thinking?: { type: string; display?: string } };
-      expect(result.thinking).toMatchObject({ type: 'enabled', display: 'summarized' });
+      expect(auto.thinking).not.toHaveProperty('display');
     });
   });
 });
@@ -637,5 +672,266 @@ describe('BedrockClient stream termination', () => {
 
     expect(result.error).toBeUndefined();
     expect(result.stopReason).toBe('max_tokens');
+  });
+});
+
+describe('BedrockClient multi-type attachments and context tidy', () => {
+  const client = new BedrockClient(stubApiDeps);
+  const apiDef: APIDefinition = {
+    id: 'b1',
+    name: 'Test Bedrock',
+    apiType: 'bedrock',
+    baseUrl: 'bedrock:us-east-1',
+    apiKey: 'k',
+    advancedSettings: { pruneThinking: true, pruneEmptyText: true },
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+
+  const baseOptions = {
+    maxTokens: 1024,
+    enableReasoning: false,
+    reasoningBudgetTokens: 0,
+    signal: new AbortController().signal,
+  };
+
+  const b64 = (raw: string) => Buffer.from(raw, 'utf8').toString('base64');
+
+  it('maps all five AttachmentKinds with correct formats, decoded bytes, and sanitized document names', async () => {
+    const messages: Parameters<typeof client.buildRequest>[0] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: 'Inspect files' },
+        attachments: [
+          { id: 'img_jpg', type: 'image', mimeType: 'image/jpeg', data: b64('jpg') },
+          {
+            id: 'img_heic',
+            type: 'image',
+            mimeType: 'image/heic',
+            data: b64('heic'),
+            filename: 'photo.heic',
+          },
+          {
+            id: 'doc_pdf',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: b64('pdf'),
+            filename: 'Q4   Report (final)!.pdf',
+          },
+          {
+            id: 'doc_pptx',
+            type: 'document',
+            mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+            data: b64('pptx'),
+            filename: 'slides.pptx',
+          },
+          {
+            id: 'txt_md',
+            type: 'text',
+            mimeType: 'text/markdown',
+            data: b64('# Hi'),
+            filename: 'readme.md',
+          },
+          {
+            id: 'txt_ts',
+            type: 'text',
+            mimeType: 'text/typescript',
+            data: b64('export {}'),
+            filename: 'index.ts',
+          },
+          {
+            id: 'aud_mp3',
+            type: 'audio',
+            mimeType: 'audio/mpeg',
+            data: b64('mp3'),
+            filename: 'voice.mp3',
+          },
+          {
+            id: 'aud_aiff',
+            type: 'audio',
+            mimeType: 'audio/aiff',
+            data: b64('aiff'),
+            filename: 'clip.aiff',
+          },
+          {
+            id: 'vid_3gp',
+            type: 'video',
+            mimeType: 'video/3gpp',
+            data: b64('3gp'),
+            filename: 'mobile.3gp',
+          },
+          {
+            id: 'vid_avi',
+            type: 'video',
+            mimeType: 'video/x-msvideo',
+            data: b64('avi'),
+            filename: 'legacy.avi',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'amazon.nova-pro-v1:0', apiDef, baseOptions);
+    const content = built.params.messages?.[0].content ?? [];
+
+    expect(content).toHaveLength(11);
+    expect(content[0]).toEqual({
+      image: { format: 'jpeg', source: { bytes: new Uint8Array(Buffer.from('jpg')) } },
+    });
+    expect(content[1]).toEqual({
+      image: { format: 'heic', source: { bytes: new Uint8Array(Buffer.from('heic')) } },
+    });
+    expect(content[2]).toEqual({
+      document: {
+        format: 'pdf',
+        name: 'Q4 Report (final)--pdf',
+        source: { bytes: new Uint8Array(Buffer.from('pdf')) },
+      },
+    });
+    expect(content[3]).toEqual({
+      document: {
+        format: 'pptx',
+        name: 'slides-pptx',
+        source: { bytes: new Uint8Array(Buffer.from('pptx')) },
+      },
+    });
+    expect(content[4]).toEqual({
+      document: {
+        format: 'md',
+        name: 'readme-md',
+        source: { bytes: new Uint8Array(Buffer.from('# Hi')) },
+      },
+    });
+    expect(content[5]).toEqual({
+      document: {
+        format: 'txt',
+        name: 'index-ts',
+        source: { bytes: new Uint8Array(Buffer.from('export {}')) },
+      },
+    });
+    expect(content[6]).toEqual({
+      audio: { format: 'mp3', source: { bytes: new Uint8Array(Buffer.from('mp3')) } },
+    });
+    expect(content[7]).toEqual({
+      audio: { format: 'aiff', source: { bytes: new Uint8Array(Buffer.from('aiff')) } },
+    });
+    expect(content[8]).toEqual({
+      video: { format: 'three_gp', source: { bytes: new Uint8Array(Buffer.from('3gp')) } },
+    });
+    expect(content[9]).toEqual({
+      video: { format: 'avi', source: { bytes: new Uint8Array(Buffer.from('avi')) } },
+    });
+    expect(content[10]).toEqual({ text: 'Inspect files' });
+  });
+
+  it('sanitizes legacy attachment names without filename and as-file injected paths consistently', async () => {
+    const messages: Parameters<typeof client.buildRequest>[0] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: {
+          type: 'text',
+          content: '',
+          injectionMode: 'as-file',
+          injectedFiles: [{ path: '/src/my   file.ts', content: 'const n = 1;' }],
+        },
+        attachments: [
+          { id: 'att_legacy', type: 'document', mimeType: 'application/pdf', data: b64('pdf') },
+          {
+            id: 'att_spaces',
+            type: 'text',
+            mimeType: 'text/plain',
+            data: b64('txt'),
+            filename: '   ',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'amazon.nova-pro-v1:0', apiDef, baseOptions);
+    const content = built.params.messages?.[0].content ?? [];
+
+    expect(content[0]).toMatchObject({
+      document: { format: 'pdf', name: 'att-legacy-pdf' },
+    });
+    expect(content[1]).toMatchObject({
+      document: { format: 'txt', name: 'att-spaces-txt' },
+    });
+    expect(content[2]).toMatchObject({
+      document: { format: 'txt', name: '-src-my file-ts' },
+    });
+  });
+
+  it('preserves attachment-only user messages across checkpoint tidying and thinking pruning', async () => {
+    const messages: Parameters<typeof client.buildRequest>[0] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: b64('pdf'),
+            filename: 'spec.pdf',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Read it.',
+          modelFamily: 'bedrock',
+          fullContent: [{ text: 'Read it.' }],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [{ id: 'aud2', type: 'audio', mimeType: 'audio/wav', data: b64('wav') }],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Heard it.',
+          modelFamily: 'bedrock',
+          fullContent: [{ text: 'Heard it.' }],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u3',
+        role: 'user',
+        content: { type: 'text', content: 'Summarize' },
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'amazon.nova-pro-v1:0', apiDef, {
+      ...baseOptions,
+      checkpointMessageId: 'a1',
+      tidyToolNames: new Set(['filesystem']),
+      pruneThinkingKeepTurns: 1,
+    });
+
+    expect(built.params.messages).toHaveLength(5);
+    expect(built.params.messages?.[0].content?.[0]).toMatchObject({
+      document: { format: 'pdf', name: 'spec-pdf' },
+    });
+    expect(built.params.messages?.[2].content?.[0]).toMatchObject({
+      audio: { format: 'wav' },
+    });
   });
 });

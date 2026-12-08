@@ -314,6 +314,58 @@ describe('ChatRunner', () => {
         expect.anything()
       );
     });
+
+    describe('agy_turn', () => {
+      const runWithAgyTurn = async (chat: Chat, sessionId: string) => {
+        vi.mocked(storage.getChat).mockResolvedValue(chat);
+        vi.mocked(storage.getProject).mockResolvedValue(mkProject('p1'));
+        vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
+        vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
+        vi.mocked(storage.getMessages).mockResolvedValue([]);
+        runAgenticLoopMock.mockImplementation(() =>
+          fakeLoopGen([{ type: 'agy_turn', sessionId } as AgenticLoopEvent], emptyResult)
+        );
+        const events: LoopEvent[] = [];
+        for await (const ev of runner.run(
+          { chatId: chat.id, mode: 'send', content: 'hi' },
+          new AbortController(),
+          'loop_agy'
+        )) {
+          events.push(ev);
+        }
+        return events;
+      };
+
+      it('persists the session id on the chat row', async () => {
+        const events = await runWithAgyTurn(mkChat('c1', 'p1'), 'agy-sess');
+        expect(storage.patchChat).toHaveBeenCalledWith('c1', { agySessionId: 'agy-sess' });
+        expect(events.some(e => e.type === 'chat_updated')).toBe(true);
+      });
+
+      it('writes nothing when the chat already carries that session', async () => {
+        await runWithAgyTurn({ ...mkChat('c1', 'p1'), agySessionId: 'agy-sess' }, 'agy-sess');
+        expect(storage.patchChat).not.toHaveBeenCalledWith('c1', { agySessionId: 'agy-sess' });
+      });
+
+      it('clears agyForkFromSessionId once the forked session id arrives', async () => {
+        const events = await runWithAgyTurn(
+          { ...mkChat('c1', 'p1'), agyForkFromSessionId: 'agy-parent' },
+          'agy-forked'
+        );
+        expect(storage.patchChat).toHaveBeenCalledWith(
+          'c1',
+          { agySessionId: 'agy-forked' },
+          { unset: ['agyForkFromSessionId'] }
+        );
+        const updated = events
+          .filter(
+            (e): e is Extract<LoopEvent, { type: 'chat_updated' }> => e.type === 'chat_updated'
+          )
+          .at(-1);
+        expect(updated?.chat.agySessionId).toBe('agy-forked');
+        expect(updated?.chat.agyForkFromSessionId).toBeUndefined();
+      });
+    });
   });
 
   describe('happy path', () => {

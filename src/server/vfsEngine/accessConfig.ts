@@ -63,7 +63,7 @@ export function loadVfsAccessConfig(env: NodeJS.ProcessEnv = process.env): VfsAc
       canonical = fs.realpathSync(absPath);
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      throw new Error(`Invalid VFS_EXTRA_ROOTS entry "${trimmed}": ${msg}`);
+      throw new Error(`Invalid VFS_EXTRA_ROOTS entry "${trimmed}": ${msg}`, { cause: e });
     }
 
     if (projectId) {

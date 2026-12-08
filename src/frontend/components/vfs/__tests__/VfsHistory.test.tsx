@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import VfsHistory from '../VfsHistory';
 import type { VfsAdapter } from '../../../../shared/protocol/types/vfs';
 
@@ -80,13 +80,17 @@ describe('VfsHistory', () => {
     renderHistory();
     await screen.findByText('gamma');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
-    await waitFor(() => expect(versionSelect()).toHaveValue('2'));
-    expect(await screen.findByText('Changes in')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
+    });
+    expect(versionSelect()).toHaveValue('2');
+    expect(screen.getByText('Changes in')).toBeInTheDocument();
     expect(screen.queryByText('gamma')).not.toBeInTheDocument();
 
-    fireEvent.change(versionSelect(), { target: { value: '1' } });
-    expect(await screen.findByText('Created')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.change(versionSelect(), { target: { value: '1' } });
+    });
+    expect(screen.getByText('Created')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Previous version' })).toBeDisabled();
   });
 
@@ -103,11 +107,15 @@ describe('VfsHistory', () => {
     renderHistory();
     await screen.findByText('gamma');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
-    await waitFor(() => expect(versionSelect()).toHaveValue('2'));
-    await screen.findByText('Changes in');
-    fireEvent.click(screen.getByRole('button', { name: 'Next version' }));
-    await screen.findByText('gamma');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
+    });
+    expect(versionSelect()).toHaveValue('2');
+    expect(screen.getByText('Changes in')).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Next version' }));
+    });
+    expect(screen.getByText('gamma')).toBeInTheDocument();
 
     const fetched = adapter.getVersion.mock.calls.map(([, v]) => v).sort();
     expect(fetched).toEqual([1, 2, 3]);
@@ -133,13 +141,15 @@ describe('VfsHistory', () => {
   it('rolls back by writing the shown version as a new one', async () => {
     renderHistory();
     await screen.findByText('gamma');
-    fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: /Roll back to v2/ })).toBeEnabled()
-    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
+    });
+    expect(screen.getByRole('button', { name: /Roll back to v2/ })).toBeEnabled();
 
-    fireEvent.click(screen.getByRole('button', { name: /Roll back to v2/ }));
-    await waitFor(() => expect(onRolledBack).toHaveBeenCalled());
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Roll back to v2/ }));
+    });
+    expect(onRolledBack).toHaveBeenCalled();
     expect(adapter.writeFile).toHaveBeenCalledWith('/notes.md', 'alpha\nbeta');
   });
 
@@ -147,13 +157,15 @@ describe('VfsHistory', () => {
     adapter.writeFile.mockRejectedValue(new Error('READONLY'));
     renderHistory();
     await screen.findByText('gamma');
-    fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: /Roll back to v2/ })).toBeEnabled()
-    );
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Previous version' }));
+    });
+    expect(screen.getByRole('button', { name: /Roll back to v2/ })).toBeEnabled();
 
-    fireEvent.click(screen.getByRole('button', { name: /Roll back to v2/ }));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Rollback failed: READONLY');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Roll back to v2/ }));
+    });
+    expect(screen.getByRole('alert')).toHaveTextContent('Rollback failed: READONLY');
     expect(onRolledBack).not.toHaveBeenCalled();
   });
 
@@ -204,7 +216,7 @@ describe('VfsHistory', () => {
       const toggle = screen.getByRole('button', { name: '±10' });
       fireEvent.click(toggle);
       expect(toggle).toHaveAttribute('aria-pressed', 'true');
-      await waitFor(() => expect(screen.queryByText('line 20')).not.toBeInTheDocument());
+      expect(screen.queryByText('line 20')).not.toBeInTheDocument();
 
       expect(screen.getAllByText('···').length).toBeGreaterThanOrEqual(1);
       expect(gutterOf('INSERTED')).toEqual(['', '6']);

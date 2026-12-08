@@ -49,7 +49,7 @@ describe('ChatInput', () => {
     render(<ChatInput {...props({ value: 'next', sendDisabled: true, onRequestSoftStop })} />);
 
     expect(textarea()).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Attach images' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Attach files' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Stop after current step' }));
     expect(onRequestSoftStop).toHaveBeenCalled();
     expect(screen.queryByRole('button', { name: 'Send message' })).not.toBeInTheDocument();
@@ -125,18 +125,47 @@ describe('ChatInput', () => {
     expect(event.defaultPrevented).toBe(false);
   });
 
-  it('checks files dropped elsewhere through the ref, reporting rejects inline', () => {
+  it('attaches a pasted non-image file (e.g. PDF)', () => {
+    const onFilesAdded = vi.fn();
+    render(<ChatInput {...props({ onFilesAdded })} />);
+    const pdf = new File(['%PDF'], 'report.pdf', { type: 'application/pdf' });
+
+    const event = paste([pdf]);
+
+    expect(onFilesAdded).toHaveBeenCalledWith([pdf]);
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it('checks files dropped elsewhere through the ref, accepting multi-type files and reporting rejects inline', () => {
     const onFilesAdded = vi.fn();
     const ref = createRef<ChatInputHandle>();
     render(<ChatInput {...props({ onFilesAdded, ref })} />);
     const image = new File(['png'], 'shot.png', { type: 'image/png' });
+    const pdf = new File(['x'], 'doc.pdf', { type: 'application/pdf' });
+    const binary = new File(['bin'], 'app.exe', { type: 'application/x-msdownload' });
 
-    act(() =>
-      ref.current!.addFiles([image, new File(['x'], 'doc.pdf', { type: 'application/pdf' })])
-    );
+    act(() => ref.current!.addFiles([image, pdf, binary]));
 
-    expect(onFilesAdded).toHaveBeenCalledWith([image]);
-    expect(screen.getByText('Only image files are allowed')).toBeInTheDocument();
+    expect(onFilesAdded).toHaveBeenCalledWith([image, pdf]);
+    expect(screen.getByText('Unsupported file type: app.exe')).toBeInTheDocument();
+  });
+
+  it('renders staged non-image attachments with filename and remove button', () => {
+    const onRemoveAttachment = vi.fn();
+    const pdfAttachment: MessageAttachment = {
+      id: 'att_pdf',
+      type: 'document',
+      mimeType: 'application/pdf',
+      data: 'JVBERi0=',
+      filename: 'spec.pdf',
+      size: 2048,
+    };
+    render(<ChatInput {...props({ attachments: [pdfAttachment], onRemoveAttachment })} />);
+
+    expect(screen.getByText('spec.pdf')).toBeInTheDocument();
+    expect(screen.getByText('PDF')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Remove attachment' }));
+    expect(onRemoveAttachment).toHaveBeenCalledWith('att_pdf');
   });
 
   it('keeps focus in the textarea when Send is clicked', () => {

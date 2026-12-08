@@ -110,7 +110,13 @@ export const XAI_MODELS: ModelKnowledge[] = [
     matches: [
       {
         apiType: ['chatgpt', 'responses_api'],
-        modelIdFuzz: [{ modelIdPrefix: 'grok-4.20', modelIdPostfix: '-non-reasoning' }],
+        modelIdFuzz: [
+          { modelIdPrefix: 'grok-4.20', modelIdPostfix: '-non-reasoning' },
+          // Aliases that don't end in the postfix: `-non-reasoning-latest`,
+          // `-non-reasoning-gv2`, `-experimental-beta-non-reasoning-latest`.
+          { modelIdPrefix: 'grok-4.20-non-reasoning' },
+          { modelIdPrefix: 'grok-4.20', modelIdPostfix: '-non-reasoning-latest' },
+        ],
       },
     ],
     ...GROK_4_3_PRICING,

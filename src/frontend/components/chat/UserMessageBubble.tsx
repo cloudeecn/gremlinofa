@@ -1,15 +1,23 @@
 import { useState } from 'react';
+import {
+  defaultAttachmentFilename,
+  isBrowserPreviewableImage,
+} from '../../../shared/protocol/attachments';
 import type { MessageAttachment } from '../../../shared/protocol/types';
 import { splitInjectedFileBlocks } from '../../../shared/protocol/carriedInjection';
 import { userMessageText } from '../../lib/messageFormatters';
+import AttachmentTile from '../AttachmentTile';
+import AttachmentPreviewModal from '../ui/AttachmentPreviewModal';
 import CopyButton from '../ui/CopyButton';
 import ImageLightbox from '../ui/ImageLightbox';
 import { InjectedFilesList } from './InjectedFilesList';
 import MessageInfoBar, { INFO_BAR_BUTTON } from './MessageInfoBar';
+import MessageInspectButtons from './MessageInspectButtons';
 import type { UserMessageBubbleProps } from './types';
 
 export default function UserMessageBubble({
   message,
+  chatId,
   attachments,
   loadingAttachmentCount = 0,
   onAction,
@@ -18,7 +26,8 @@ export default function UserMessageBubble({
   isLastMessage,
   isClaudeAgentChat,
 }: UserMessageBubbleProps) {
-  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [lightboxAttachment, setLightboxAttachment] = useState<MessageAttachment | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<MessageAttachment | null>(null);
 
   const displayContent = userMessageText(message);
 
@@ -27,6 +36,9 @@ export default function UserMessageBubble({
   const { before: injectedFiles, after: injectedFilesAfter } = splitInjectedFileBlocks(
     message.content.renderingContent
   );
+
+  const imageAttachments = attachments.filter(isBrowserPreviewableImage);
+  const fileAttachments = attachments.filter(att => !isBrowserPreviewableImage(att));
 
   // Attachments load asynchronously; reserve their tiles up front so the bubble
   // doesn't grow after mount (it would shift content when mounted above the viewport).
@@ -65,23 +77,16 @@ export default function UserMessageBubble({
           whose whole content is the file bars around it */}
       {(displayContent.trim() !== '' || hasAttachments) && (
         <div className={'max-w-[90%] rounded-2xl bg-blue-600 px-4 py-3 text-white shadow-sm'}>
-          {/* Image thumbnails with click-to-preview */}
-          {hasAttachments && (
+          {/* Image thumbnails and pending attachment placeholders */}
+          {(imageAttachments.length > 0 || loadingAttachmentCount > 0) && (
             <div className="mb-2 grid grid-cols-3 gap-2">
-              {attachments.map((attachment: MessageAttachment) => (
-                <button
+              {imageAttachments.map((attachment: MessageAttachment) => (
+                <AttachmentTile
                   key={attachment.id}
-                  onClick={() =>
-                    setLightboxImage(`data:${attachment.mimeType};base64,${attachment.data}`)
-                  }
-                  className="cursor-pointer overflow-hidden rounded transition-opacity hover:opacity-80"
-                >
-                  <img
-                    src={`data:${attachment.mimeType};base64,${attachment.data}`}
-                    alt="Attachment"
-                    className="h-24 w-full object-cover"
-                  />
-                </button>
+                  attachment={attachment}
+                  variant="bubble"
+                  onClick={() => setLightboxAttachment(attachment)}
+                />
               ))}
               {Array.from({ length: loadingAttachmentCount }, (_, index) => (
                 <div
@@ -89,6 +94,20 @@ export default function UserMessageBubble({
                   className="h-24 w-full rounded bg-blue-500/60"
                   data-testid="attachment-placeholder"
                   aria-hidden="true"
+                />
+              ))}
+            </div>
+          )}
+
+          {/* Non-image (and unpreviewable image) file chips */}
+          {fileAttachments.length > 0 && (
+            <div className="mb-2 flex flex-wrap gap-2">
+              {fileAttachments.map((attachment: MessageAttachment) => (
+                <AttachmentTile
+                  key={attachment.id}
+                  attachment={attachment}
+                  variant="bubble"
+                  onClick={() => setPreviewAttachment(attachment)}
                 />
               ))}
             </div>
@@ -151,12 +170,7 @@ export default function UserMessageBubble({
                 ⏪ Rollback
               </button>
             )}
-            <CopyButton
-              getText={() => JSON.stringify(message, null, 2)}
-              label="🔍"
-              title="Copy message JSON"
-              className={`${INFO_BAR_BUTTON} hover:text-gray-700`}
-            />
+            <MessageInspectButtons message={message} chatId={chatId} />
             {onDeleteMessage && (
               <button
                 onClick={() => onDeleteMessage(message.id)}
@@ -171,11 +185,20 @@ export default function UserMessageBubble({
       />
 
       {/* Image lightbox */}
-      {lightboxImage && (
+      {lightboxAttachment && (
         <ImageLightbox
-          src={lightboxImage}
-          alt="Attachment preview"
-          onClose={() => setLightboxImage(null)}
+          src={`data:${lightboxAttachment.mimeType};base64,${lightboxAttachment.data}`}
+          alt={lightboxAttachment.filename || 'Attachment preview'}
+          filename={defaultAttachmentFilename(lightboxAttachment)}
+          onClose={() => setLightboxAttachment(null)}
+        />
+      )}
+
+      {/* Non-image attachment preview modal */}
+      {previewAttachment && (
+        <AttachmentPreviewModal
+          attachment={previewAttachment}
+          onClose={() => setPreviewAttachment(null)}
         />
       )}
     </div>

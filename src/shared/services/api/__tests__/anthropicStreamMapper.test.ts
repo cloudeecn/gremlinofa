@@ -70,6 +70,36 @@ data: {"type":"content_block_start","index":0,"content_block":{"type":"text","te
       expect(result.state.currentBlockType).toBe('thinking');
     });
 
+    it('maps content_block_start (fallback) to fallback chunk with from/to models', () => {
+      const sseEvent = {
+        event: 'content_block_start',
+        data: {
+          content_block: {
+            type: 'fallback',
+            from: { model: 'claude-fable-5' },
+            to: { model: 'claude-opus-4-8' },
+            trigger: { type: 'refusal' },
+          },
+        },
+      };
+      const result = mapAnthropicEventToStreamChunks(sseEvent, createMapperState());
+
+      expect(result.chunks).toEqual([
+        { type: 'fallback', fromModel: 'claude-fable-5', toModel: 'claude-opus-4-8' },
+      ]);
+      expect(result.state.currentBlockType).toBe('fallback');
+    });
+
+    it('handles fallback content_block_start when from/to models are omitted', () => {
+      const sseEvent = {
+        event: 'content_block_start',
+        data: { content_block: { type: 'fallback' } },
+      };
+      const result = mapAnthropicEventToStreamChunks(sseEvent, createMapperState());
+
+      expect(result.chunks).toEqual([{ type: 'fallback' }]);
+    });
+
     it('maps content_block_delta (text_delta) to content', () => {
       const sseEvent = {
         event: 'content_block_delta',

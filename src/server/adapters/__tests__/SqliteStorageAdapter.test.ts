@@ -1,25 +1,22 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { SqliteStorageAdapter } from '../SqliteStorageAdapter';
-import { Tables } from '../../../shared/services/storage/StorageAdapter';
+import { Tables, type QueryFilters } from '../../../shared/services/storage/StorageAdapter';
+import Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
 describe('SqliteStorageAdapter', () => {
   let adapter: SqliteStorageAdapter;
-  let dbPath: string;
-  let tmpDir: string;
 
   beforeEach(async () => {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-test-'));
-    dbPath = path.join(tmpDir, 'test.db');
-    adapter = new SqliteStorageAdapter(dbPath);
+    adapter = new SqliteStorageAdapter(':memory:');
     await adapter.initialize();
   });
 
   afterEach(() => {
     adapter.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   // --------------------------------------------------------------------------
@@ -80,6 +77,139 @@ describe('SqliteStorageAdapter', () => {
         orderDirection: 'asc',
       });
       expect(results.map(r => r.encryptedData)).toEqual(['first', 'third', 'second']);
+    });
+  });
+
+  describe('paged query', () => {
+    // Seven chats in p1; c3, c4 and c5 share one timestamp.
+    const timestamps: Record<string, string> = {
+      c1: '2024-01-01T00:00:00.000Z',
+      c2: '2024-01-02T00:00:00.000Z',
+      c3: '2024-01-03T00:00:00.000Z',
+      c4: '2024-01-03T00:00:00.000Z',
+      c5: '2024-01-03T00:00:00.000Z',
+      c6: '2024-01-04T00:00:00.000Z',
+      c7: '2024-01-05T00:00:00.000Z',
+    };
+    const newestFirst = ['c7', 'c6', 'c5', 'c4', 'c3', 'c2', 'c1'];
+
+    beforeEach(async () => {
+      // Insertion order differs from page order
+      for (const id of ['c4', 'c1', 'c7', 'c3', 'c6', 'c5', 'c2']) {
+        await adapter.save(Tables.CHATS, id, `blob_${id}`, {
+          parentId: 'p1',
+          timestamp: timestamps[id],
+        });
+      }
+      await adapter.save(Tables.CHATS, 'other', 'blob_other', {
+        parentId: 'p2',
+        timestamp: '2024-01-06T00:00:00.000Z',
+      });
+    });
+
+    async function readAllPages(pageSize: number, filters: QueryFilters = { parentId: 'p1' }) {
+      const ids: string[] = [];
+      let before: { timestamp: string; id: string } | undefined;
+      for (;;) {
+        const page = await adapter.query(Tables.CHATS, { ...filters, limit: pageSize, before });
+        expect(page.length).toBeLessThanOrEqual(pageSize);
+        ids.push(...page.map(row => row.id!));
+        if (page.length < pageSize) return ids;
+        const last = page[page.length - 1];
+        before = { timestamp: last.timestamp!, id: last.id! };
+      }
+    }
+
+    it('returns the newest page with id and timestamp', async () => {
+      const page = await adapter.query(Tables.CHATS, { parentId: 'p1', limit: 2 });
+      expect(page).toEqual([
+        {
+          id: 'c7',
+          timestamp: timestamps.c7,
+          encryptedData: 'blob_c7',
+          unencryptedData: undefined,
+        },
+        {
+          id: 'c6',
+          timestamp: timestamps.c6,
+          encryptedData: 'blob_c6',
+          unencryptedData: undefined,
+        },
+      ]);
+    });
+
+    it('covers every row once across pages, including timestamp ties', async () => {
+      for (const pageSize of [1, 2, 3, 4, 7, 50]) {
+        expect(await readAllPages(pageSize)).toEqual(newestFirst);
+      }
+    });
+
+    it('pages a whole table when no parentId is given', async () => {
+      expect(await readAllPages(3, {})).toEqual(['other', ...newestFirst]);
+    });
+
+    it('leaves id and timestamp off unpaged rows', async () => {
+      const rows = await adapter.query(Tables.CHATS, { parentId: 'p2' });
+      expect(rows).toEqual([{ encryptedData: 'blob_other', unencryptedData: undefined }]);
+    });
+
+    it('rejects ascending pages, bad limits and a cursor without a limit', async () => {
+      await expect(
+        adapter.query(Tables.CHATS, { limit: 2, orderDirection: 'asc' })
+      ).rejects.toThrow(/newest first/);
+      await expect(adapter.query(Tables.CHATS, { limit: 0 })).rejects.toThrow(/positive integer/);
+      await expect(
+        adapter.query(Tables.CHATS, { before: { timestamp: timestamps.c3, id: 'c3' } })
+      ).rejects.toThrow(/requires `limit`/);
+    });
+  });
+
+  describe('on-disk persistence and indexing', () => {
+    let tmpDir: string;
+    let dbPath: string;
+
+    beforeAll(() => {
+      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sqlite-disk-test-'));
+      dbPath = path.join(tmpDir, 'test.db');
+    });
+
+    afterAll(() => {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it('persists records across close and reopen and walks the parent/timestamp index', async () => {
+      const diskAdapter = new SqliteStorageAdapter(dbPath);
+      await diskAdapter.initialize();
+      await diskAdapter.save(Tables.CHATS, 'c3', 'blob_c3', {
+        parentId: 'p1',
+        timestamp: '2024-01-03T00:00:00.000Z',
+      });
+      diskAdapter.close();
+
+      const reopened = new SqliteStorageAdapter(dbPath);
+      await reopened.initialize();
+      expect(await reopened.get(Tables.CHATS, 'c3')).toEqual({
+        encryptedData: 'blob_c3',
+        timestamp: '2024-01-03T00:00:00.000Z',
+        unencryptedData: undefined,
+      });
+      reopened.close();
+
+      const ro = new Database(dbPath, { readonly: true });
+      try {
+        const plan = ro
+          .prepare(
+            `EXPLAIN QUERY PLAN SELECT id, timestamp, encryptedData, unencryptedData FROM "chats"
+             WHERE parentId = ? AND (timestamp, id) < (?, ?)
+             ORDER BY timestamp DESC, id DESC LIMIT ?`
+          )
+          .all('p1', '2024-01-03T00:00:00.000Z', 'c4', 2) as Array<{ detail: string }>;
+        const details = plan.map(step => step.detail).join('\n');
+        expect(details).toContain('idx_chats_parentId_timestamp');
+        expect(details).not.toMatch(/USE TEMP B-TREE FOR ORDER BY/);
+      } finally {
+        ro.close();
+      }
     });
   });
 

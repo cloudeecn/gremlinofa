@@ -1,39 +1,24 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import { userEvent } from '@testing-library/user-event';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import UserMessageBubble from '../UserMessageBubble';
+import { formatTimestamp } from '../../../lib/messageFormatters';
 import type { Message, MessageAttachment } from '../../../../shared/protocol/types';
 import type { UserMessageBubbleProps } from '../types';
 
-// Mock hooks - use vi.hoisted() to handle hoisting properly
-const mockUseIsMobile = vi.hoisted(() => vi.fn());
-
-vi.mock('../../../hooks/useIsMobile', () => ({
-  useIsMobile: mockUseIsMobile,
-}));
-
-vi.mock('../../../lib/messageFormatters', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../lib/messageFormatters')>()),
-  stripMetadata: (content: string) => content.replace(/<metadata>.*?<\/metadata>/gs, ''),
-  formatTimestamp: (date: Date) => date.toISOString().split('T')[0],
-}));
-
 /** The info bar hides its action buttons until the trigger row is clicked. */
-async function expandInfoBar() {
-  await userEvent.click(screen.getByRole('button', { name: 'Message details' }));
+function expandInfoBar() {
+  fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
 }
 
 vi.mock('../../../lib/alerts', () => ({
   showAlert: vi.fn(),
 }));
 
-// Mock navigator.clipboard
 const mockClipboard = {
   writeText: vi.fn(),
 };
-Object.assign(navigator, { clipboard: mockClipboard });
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
 
-// Helper function to create test messages
 function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unknown> {
   return {
     id: 'msg_user_123',
@@ -47,7 +32,6 @@ function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unkno
   };
 }
 
-// Helper function to create test props
 function createProps(overrides: Partial<UserMessageBubbleProps> = {}): UserMessageBubbleProps {
   return {
     message: createMessage(),
@@ -60,34 +44,39 @@ function createProps(overrides: Partial<UserMessageBubbleProps> = {}): UserMessa
 describe('UserMessageBubble', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockUseIsMobile.mockReturnValue(false);
+    mockClipboard.writeText.mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: mockClipboard,
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
   });
 
   describe('Basic Rendering', () => {
-    it('renders with blue bubble styling', () => {
-      const { container } = render(<UserMessageBubble {...createProps()} />);
-
-      const bubble = container.querySelector('.bg-blue-600');
-      expect(bubble).toBeInTheDocument();
-      expect(bubble).toHaveClass('text-white', 'rounded-2xl');
-    });
-
-    it('renders right-aligned (flex-col items-end)', () => {
-      const { container } = render(<UserMessageBubble {...createProps()} />);
-
-      const wrapper = container.querySelector('.flex-col.items-end');
-      expect(wrapper).toBeInTheDocument();
-    });
-
-    it('displays message content', () => {
+    it('renders right-aligned blue bubble with max 90% width, message text, and formatted timestamp', () => {
+      const timestamp = new Date('2024-01-01T12:00:00Z');
       const props = createProps({
         message: createMessage({
           content: { type: 'text', content: 'Hello, world!' },
+          timestamp,
         }),
       });
-      render(<UserMessageBubble {...props} />);
+      const { container } = render(<UserMessageBubble {...props} />);
 
+      const bubble = container.querySelector('.bg-blue-600');
+      expect(bubble).toBeInTheDocument();
+      expect(bubble).toHaveClass('text-white', 'rounded-2xl', 'max-w-[90%]');
+      expect(container.querySelector('.flex-col.items-end')).toBeInTheDocument();
       expect(screen.getByText('Hello, world!')).toBeInTheDocument();
+      expect(screen.getByText(formatTimestamp(timestamp))).toBeInTheDocument();
     });
 
     it('strips metadata from displayed content', () => {
@@ -103,17 +92,6 @@ describe('UserMessageBubble', () => {
 
       expect(screen.getByText('Hello!')).toBeInTheDocument();
       expect(screen.queryByText('<metadata>')).not.toBeInTheDocument();
-    });
-
-    it('shows timestamp in metadata line', () => {
-      const props = createProps({
-        message: createMessage({
-          timestamp: new Date('2024-01-01T12:00:00Z'),
-        }),
-      });
-      render(<UserMessageBubble {...props} />);
-
-      expect(screen.getByText('2024-01-01')).toBeInTheDocument();
     });
   });
 
@@ -140,68 +118,105 @@ describe('UserMessageBubble', () => {
       const images = container.querySelectorAll('img');
       expect(images).toHaveLength(0);
     });
+
+    it('opens ImageLightbox with download action for images and AttachmentPreviewModal for non-image files', () => {
+      const originalCreateObjectURL = URL.createObjectURL;
+      const originalRevokeObjectURL = URL.revokeObjectURL;
+      URL.createObjectURL = vi.fn(() => 'blob:mock-url');
+      URL.revokeObjectURL = vi.fn();
+
+      try {
+        const attachments: MessageAttachment[] = [
+          {
+            id: 'att_img',
+            type: 'image',
+            mimeType: 'image/png',
+            data: 'AAAA',
+            filename: 'diagram.png',
+            size: 3,
+          },
+          {
+            id: 'att_txt',
+            type: 'text',
+            mimeType: 'text/plain',
+            data: Buffer.from('hello from file', 'utf8').toString('base64'),
+            filename: 'notes.txt',
+            size: 15,
+          },
+        ];
+
+        render(<UserMessageBubble {...createProps({ attachments })} />);
+
+        // Clicking image opens ImageLightbox with filename and Download link
+        fireEvent.click(screen.getByAltText('diagram.png'));
+        expect(screen.getByRole('dialog', { name: 'diagram.png' })).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: 'Download' })).toHaveAttribute(
+          'download',
+          'diagram.png'
+        );
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+        expect(screen.queryByRole('dialog', { name: 'diagram.png' })).not.toBeInTheDocument();
+
+        // Clicking non-image file chip opens AttachmentPreviewModal
+        fireEvent.click(screen.getByText('notes.txt'));
+        expect(screen.getByRole('dialog', { name: 'notes.txt' })).toBeInTheDocument();
+        expect(screen.getByText('hello from file')).toBeInTheDocument();
+        fireEvent.click(screen.getByRole('button', { name: 'Close' }));
+        expect(screen.queryByRole('dialog', { name: 'notes.txt' })).not.toBeInTheDocument();
+      } finally {
+        URL.createObjectURL = originalCreateObjectURL;
+        URL.revokeObjectURL = originalRevokeObjectURL;
+      }
+    });
   });
 
   describe('Action Buttons', () => {
-    it('keeps Copy and Edit on the trigger row and the rest behind it', async () => {
+    it('keeps Copy and Edit on the trigger row and Fork behind it', () => {
       render(<UserMessageBubble {...createProps()} />);
       expect(screen.getByTitle('Copy message')).toBeInTheDocument();
       expect(screen.getByTitle('Edit message')).toBeInTheDocument();
       expect(screen.queryByTitle('Fork chat from here')).not.toBeInTheDocument();
-      await expandInfoBar();
+      expandInfoBar();
       expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
     });
 
-    it('offers only the actions the list supports', async () => {
+    it('offers only the actions the list supports', () => {
       render(<UserMessageBubble {...createProps({ actions: new Set(['rollback'] as const) })} />);
-      await expandInfoBar();
+      expandInfoBar();
       expect(screen.queryByTitle('Edit message')).not.toBeInTheDocument();
       expect(screen.queryByTitle('Fork chat from here')).not.toBeInTheDocument();
       expect(screen.getByTitle('Copy message')).toBeInTheDocument();
     });
 
-    it('shows Fork button', async () => {
-      render(<UserMessageBubble {...createProps()} />);
-      await expandInfoBar();
-      expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
-    });
-
-    it('shows Copy button', async () => {
-      render(<UserMessageBubble {...createProps()} />);
-      await expandInfoBar();
-      expect(screen.getByTitle('Copy message')).toBeInTheDocument();
-    });
-
-    it('Edit button triggers onAction with edit action', async () => {
+    it('Edit button triggers onAction with edit action', () => {
       const onAction = vi.fn();
       const props = createProps({
         message: createMessage({ id: 'msg_user_456' }),
         onAction,
       });
       render(<UserMessageBubble {...props} />);
-      await expandInfoBar();
+      expandInfoBar();
 
-      await userEvent.click(screen.getByTitle('Edit message'));
+      fireEvent.click(screen.getByTitle('Edit message'));
 
       expect(onAction).toHaveBeenCalledWith('edit', 'msg_user_456');
     });
 
-    it('Fork button triggers onAction with fork action', async () => {
+    it('Fork button triggers onAction with fork action', () => {
       const onAction = vi.fn();
       const props = createProps({
         message: createMessage({ id: 'msg_user_789' }),
         onAction,
       });
       render(<UserMessageBubble {...props} />);
-      await expandInfoBar();
+      expandInfoBar();
 
-      await userEvent.click(screen.getByTitle('Fork chat from here'));
+      fireEvent.click(screen.getByTitle('Fork chat from here'));
 
       expect(onAction).toHaveBeenCalledWith('fork', 'msg_user_789');
     });
 
     it('Copy button copies message text to clipboard', async () => {
-      mockClipboard.writeText.mockResolvedValue(undefined);
       const props = createProps({
         message: createMessage({
           content: { type: 'text', content: 'Copy this text' },
@@ -209,10 +224,12 @@ describe('UserMessageBubble', () => {
       });
       render(<UserMessageBubble {...props} />);
 
-      await userEvent.click(screen.getByTitle('Copy message'));
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('Copy message'));
+      });
 
       expect(mockClipboard.writeText).toHaveBeenCalledWith('Copy this text');
-      expect(await screen.findByTitle('Copied')).toHaveTextContent('✓');
+      expect(screen.getByTitle('Copied')).toHaveTextContent('✓');
     });
   });
 
@@ -241,9 +258,7 @@ describe('UserMessageBubble', () => {
       });
       render(<UserMessageBubble {...props} />);
 
-      // Message text shown
       expect(screen.getByText('Analyze these')).toBeInTheDocument();
-      // File paths shown
       expect(screen.getByText('src/foo/bar.ts')).toBeInTheDocument();
       expect(screen.getByText('src/baz/qux.ts')).toBeInTheDocument();
     });
@@ -300,7 +315,6 @@ describe('UserMessageBubble', () => {
       expect(container.querySelector('.bg-blue-600')).toBeNull();
       const rendered = container.textContent ?? '';
       expect(rendered.indexOf('lead.ts')).toBeLessThan(rendered.indexOf('trail.ts'));
-      // The trailing bar sits below the (absent) bubble slot, not merged into the leading list.
       expect(container.querySelector('.mt-1.w-full')?.textContent).toContain('trail.ts');
       expect(container.querySelector('.mb-1.w-full')?.textContent).toContain('lead.ts');
     });
@@ -323,7 +337,6 @@ describe('UserMessageBubble', () => {
       const { container } = render(<UserMessageBubble {...props} />);
 
       expect(screen.getByText('Plain message')).toBeInTheDocument();
-      // No file bars (space-y-1 is the InjectedFilesList container)
       expect(container.querySelector('.space-y-1')).not.toBeInTheDocument();
     });
 
@@ -356,28 +369,7 @@ describe('UserMessageBubble', () => {
       const { container } = render(<UserMessageBubble {...props} />);
 
       expect(screen.getByText('missing.ts')).toBeInTheDocument();
-      // Error file bar has red border
       expect(container.querySelector('.border-red-200')).toBeInTheDocument();
-    });
-  });
-
-  describe('Responsive Behavior', () => {
-    it('desktop: max 85% width', () => {
-      mockUseIsMobile.mockReturnValue(false);
-
-      const { container } = render(<UserMessageBubble {...createProps()} />);
-
-      const bubble = container.querySelector('.max-w-\\[90\\%\\]');
-      expect(bubble).toBeInTheDocument();
-    });
-
-    it('mobile: max 90% width', () => {
-      mockUseIsMobile.mockReturnValue(true);
-
-      const { container } = render(<UserMessageBubble {...createProps()} />);
-
-      const bubble = container.querySelector('.max-w-\\[90\\%\\]');
-      expect(bubble).toBeInTheDocument();
     });
   });
 

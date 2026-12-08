@@ -7,6 +7,7 @@ import { hasUsableApiDefinition } from '../../../shared/protocol/apiDefinition';
 import { getStorageConfig } from '../../lib/localStorageBoot';
 import type {
   APIType,
+  GptCacheTtl,
   ModelReference,
   ToolOptionValue,
   Verbosity,
@@ -415,24 +416,6 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                 </span>
                 <span className="ml-2 flex-shrink-0 text-gray-600">✏️</span>
               </div>
-            </div>
-
-            {/* Temperature - moved here for prominence */}
-            <div className="mb-6">
-              <label className="mb-2 block text-sm font-semibold text-gray-900">
-                Temperature (0-1)
-              </label>
-              <p className="mb-2 text-xs text-gray-500">Ignored by most reasoning models.</p>
-              <input
-                type="number"
-                step="0.1"
-                min="0"
-                max="1"
-                value={form.temperature}
-                onChange={e => patch({ temperature: e.target.value })}
-                placeholder="Use model default"
-                className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              />
             </div>
 
             {/* Unified Reasoning Section */}
@@ -1247,6 +1230,24 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                     />
                   </div>
 
+                  {/* Temperature */}
+                  <div>
+                    <label className="mb-2 block text-sm font-medium text-gray-900">
+                      Temperature (0-1)
+                    </label>
+                    <p className="mb-2 text-xs text-gray-500">Ignored by most reasoning models.</p>
+                    <input
+                      type="number"
+                      step="0.1"
+                      min="0"
+                      max="1"
+                      value={form.temperature}
+                      onChange={e => patch({ temperature: e.target.value })}
+                      placeholder="Use model default"
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+
                   {/* Disable Streaming */}
                   <div className="flex items-center justify-between">
                     <div>
@@ -1317,6 +1318,60 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                       onChange={e => patch({ useAnthropicOneHourCache: e.target.checked })}
                       className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
                     />
+                  </div>
+
+                  {/* GPT Explicit Prompt-Cache Breakpoints */}
+                  <div className="flex items-center justify-between">
+                    <div className="pr-3">
+                      <label
+                        htmlFor="useGptPromptCacheBreakpoints"
+                        className="cursor-pointer text-sm font-medium text-gray-900"
+                      >
+                        GPT Explicit Cache Breakpoints
+                      </label>
+                      <p className="text-xs text-gray-500">
+                        OpenAI gpt-5.6+ (Responses &amp; Chat Completions). Sets{' '}
+                        <code>prompt_cache_options.mode = &quot;explicit&quot;</code> and places up
+                        to 4 breakpoints using the same layout as Anthropic (system, checkpoint
+                        anchor, previous user turn, tail).
+                      </p>
+                    </div>
+                    <input
+                      id="useGptPromptCacheBreakpoints"
+                      type="checkbox"
+                      checked={form.useGptPromptCacheBreakpoints}
+                      onChange={e => patch({ useGptPromptCacheBreakpoints: e.target.checked })}
+                      className="h-5 w-5 flex-shrink-0 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+
+                  {/* GPT Cache TTL */}
+                  <div>
+                    <label
+                      htmlFor="gptCacheTtl"
+                      className="mb-1 block text-sm font-medium text-gray-900"
+                    >
+                      GPT Cache TTL
+                    </label>
+                    <p className="mb-2 text-xs text-gray-500">
+                      OpenAI gpt-5.6+. Sets <code>prompt_cache_options.ttl</code>. <code>12h</code>{' '}
+                      is Responses API only (ignored on Chat Completions).
+                    </p>
+                    <select
+                      id="gptCacheTtl"
+                      value={form.gptCacheTtl ?? ''}
+                      onChange={e =>
+                        patch({
+                          gptCacheTtl:
+                            e.target.value === '' ? undefined : (e.target.value as GptCacheTtl),
+                        })
+                      }
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    >
+                      <option value="">(unset)</option>
+                      <option value="30m">30m</option>
+                      <option value="12h">12h</option>
+                    </select>
                   </div>
 
                   {/* Cache Routing Scope */}

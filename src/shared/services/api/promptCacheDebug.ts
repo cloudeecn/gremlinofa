@@ -17,6 +17,8 @@
  * context that is a few hundred KB per call.
  */
 
+import type { APIType, CacheDiagnostics, Message } from '../../protocol/types';
+
 /** Per-call cache numbers, as the clients already report them. */
 export interface CacheUsageSample {
   /** Input tokens excluding cache reads — the house convention for `StreamResult`. */
@@ -24,6 +26,28 @@ export interface CacheUsageSample {
   cacheReadTokens?: number;
   cacheCreationTokens?: number;
   servedModel?: string;
+  cacheDiagnostics?: CacheDiagnostics;
+}
+
+/**
+ * Walk backwards through message history and return the most recent provider
+ * response id (`msg_...` / `resp_...`) produced by `ownFamily`.
+ */
+export function findPreviousProviderResponseId(
+  messages: ReadonlyArray<Message<unknown>>,
+  ownFamily: APIType
+): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (
+      msg.role === 'assistant' &&
+      msg.content.modelFamily === ownFamily &&
+      msg.metadata?.providerResponseId
+    ) {
+      return msg.metadata.providerResponseId;
+    }
+  }
+  return undefined;
 }
 
 /** Whether the prefix probe is armed. Dev-only; no UI, no persisted setting. */
@@ -51,6 +75,7 @@ export function logCacheUsage(
     cacheRead,
     cacheWrite: usage.cacheCreationTokens ?? 0,
     hitPct: totalInput > 0 ? Math.round((cacheRead / totalInput) * 100) : 0,
+    ...(usage.cacheDiagnostics && { diagnostics: usage.cacheDiagnostics }),
   });
 }
 

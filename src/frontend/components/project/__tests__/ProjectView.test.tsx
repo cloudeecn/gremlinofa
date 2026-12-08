@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { StrictMode } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import type { Chat, Project } from '../../../../shared/protocol/types';
+import type { Chat, ChatListPage, Project } from '../../../../shared/protocol/types';
 import type { ActiveLoop } from '../../../../shared/protocol/protocol';
 
 /**
@@ -144,7 +144,7 @@ function buildChats(count: number): Chat[] {
 describe('ProjectView', () => {
   beforeEach(() => {
     vi.mocked(gremlinClient.getProject).mockResolvedValue(project);
-    vi.mocked(gremlinClient.getChats).mockResolvedValue(buildChats(50));
+    vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats: buildChats(1) });
     vi.mocked(gremlinClient.saveChat).mockReset().mockResolvedValue(undefined);
     vi.mocked(gremlinClient.startLoop).mockReset().mockResolvedValue({ loopId: 'loop_1' });
     vi.mocked(useAlert().showAlert).mockClear();
@@ -156,14 +156,28 @@ describe('ProjectView', () => {
 
   const composer = () => screen.getByPlaceholderText('Type your message here...');
 
+  async function renderProjectView(strict = false) {
+    const view = render(
+      strict ? (
+        <StrictMode>
+          <ProjectView projectId="p1" />
+        </StrictMode>
+      ) : (
+        <ProjectView projectId="p1" />
+      )
+    );
+    await act(async () => {});
+    return view;
+  }
+
   async function typeAndSend(text: string) {
     await act(async () => fireEvent.change(composer(), { target: { value: text } }));
     await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
   }
 
   it('starts the chat, then clears the composer and opens the chat', async () => {
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await typeAndSend('hello');
 
@@ -182,8 +196,8 @@ describe('ProjectView', () => {
     vi.mocked(gremlinClient.startLoop).mockRejectedValueOnce(
       new ProtocolError('CHAT_BUSY', 'busy')
     );
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await typeAndSend('hello');
 
@@ -197,8 +211,8 @@ describe('ProjectView', () => {
 
   it('retries on the chat it already created instead of making another', async () => {
     vi.mocked(gremlinClient.startLoop).mockRejectedValueOnce(new Error('socket closed'));
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await typeAndSend('hello');
     await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
@@ -212,8 +226,8 @@ describe('ProjectView', () => {
 
   it('creates a new chat on retry when the text changed', async () => {
     vi.mocked(gremlinClient.startLoop).mockRejectedValueOnce(new Error('socket closed'));
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await typeAndSend('hello');
     await typeAndSend('hello again');
@@ -228,8 +242,8 @@ describe('ProjectView', () => {
         finishStart = () => resolve({ loopId: 'loop_1' });
       })
     );
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await typeAndSend('hello');
     expect(composer()).toHaveAttribute('readonly');
@@ -246,8 +260,8 @@ describe('ProjectView', () => {
       frames.push(cb);
       return frames.length;
     });
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await act(async () => fireEvent.change(composer(), { target: { value: 'こんにちは' } }));
     fireEvent.compositionEnd(composer());
@@ -258,8 +272,9 @@ describe('ProjectView', () => {
   });
 
   it('typing in the new-chat box re-renders no chat rows', async () => {
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 49');
+    vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats: buildChats(50) });
+    await renderProjectView();
+    expect(screen.getByText('Chat 49')).toBeInTheDocument();
 
     rowRenders.count = 0;
     const textarea = screen.getByPlaceholderText('Type your message here...');
@@ -272,12 +287,8 @@ describe('ProjectView', () => {
   });
 
   it('navigates to settings once, from the menu click, under StrictMode', async () => {
-    render(
-      <StrictMode>
-        <ProjectView projectId="p1" />
-      </StrictMode>
-    );
-    await screen.findByText('Chat 0');
+    await renderProjectView(true);
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     fireEvent.click(screen.getByText('🔧'));
     await act(async () => {
@@ -290,8 +301,8 @@ describe('ProjectView', () => {
   });
 
   it('goes home from the bottom of the 🔧 menu', async () => {
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     fireEvent.click(screen.getByText('🔧'));
     fireEvent.click(screen.getByText('Home'));
@@ -310,13 +321,13 @@ describe('ProjectView', () => {
       modelId: 'model_1',
     });
     const rowOf = (name: string) =>
-      screen.getByRole('heading', { name }).parentElement!.parentElement!;
+      screen.getByText(name, { selector: 'h1,h2,h3,h4' }).parentElement!.parentElement!;
 
     it('breathes green on a chat with a running loop until the loop ends', async () => {
-      vi.mocked(gremlinClient.getChats).mockResolvedValue(buildChats(3));
+      vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats: buildChats(3) });
       liveLoops.loops = [loopOn('chat_1')];
-      render(<ProjectView projectId="p1" />);
-      await screen.findByText('Chat 2');
+      await renderProjectView();
+      expect(screen.getByText('Chat 2')).toBeInTheDocument();
 
       expect(rowOf('Chat 1')).toHaveClass('animate-running-border');
       expect(rowOf('Chat 0')).not.toHaveClass('animate-running-border');
@@ -331,10 +342,10 @@ describe('ProjectView', () => {
 
     it("shows a running chat's live stats, re-rendering only its row", async () => {
       const chats = buildChats(3);
-      vi.mocked(gremlinClient.getChats).mockResolvedValue(chats);
+      vi.mocked(gremlinClient.getChats).mockResolvedValue({ chats });
       liveLoops.loops = [loopOn('chat_1')];
-      render(<ProjectView projectId="p1" />);
-      await screen.findByText('Chat 2');
+      await renderProjectView();
+      expect(screen.getByText('Chat 2')).toBeInTheDocument();
 
       const lastModifiedAt = new Date(2026, 9, 10);
       const live: Chat = {
@@ -356,16 +367,103 @@ describe('ProjectView', () => {
     });
   });
 
+  describe('chat list paging', () => {
+    const cursor = 'cursor-after-chat_2';
+
+    it('shows a spinner, not the empty state, while the first page loads', async () => {
+      let resolveChats: (page: ChatListPage) => void = () => {};
+      vi.mocked(gremlinClient.getChats).mockReturnValue(
+        new Promise(resolve => {
+          resolveChats = resolve;
+        })
+      );
+      await renderProjectView();
+
+      expect(
+        document.querySelector('[role="status"][aria-label="Loading chats"]')
+      ).toBeInTheDocument();
+      expect(screen.queryByText('No chats yet')).not.toBeInTheDocument();
+
+      await act(async () => resolveChats({ chats: [] }));
+
+      expect(screen.getByText('No chats yet')).toBeInTheDocument();
+      expect(
+        document.querySelector('[role="status"][aria-label="Loading chats"]')
+      ).not.toBeInTheDocument();
+    });
+
+    it('offers older chats only while a next page exists', async () => {
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+        chats: buildChats(3),
+        nextCursor: cursor,
+      });
+      await renderProjectView();
+      expect(screen.getByText('Chat 2')).toBeInTheDocument();
+      expect(screen.queryByText('Chat 3')).not.toBeInTheDocument();
+
+      vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: buildChats(5).slice(3) });
+      await act(async () => {
+        fireEvent.click(screen.getByText('Load older chats'));
+      });
+
+      expect(screen.getByText('Chat 4')).toBeInTheDocument();
+      expect(gremlinClient.getChats).toHaveBeenLastCalledWith('p1', { before: cursor });
+      expect(screen.queryByText('Load older chats')).not.toBeInTheDocument();
+    });
+
+    it('loads the next page when the end of the list scrolls into view', async () => {
+      const observers: Array<{ callback: IntersectionObserverCallback; target?: Element }> = [];
+      vi.stubGlobal(
+        'IntersectionObserver',
+        class {
+          private entry: (typeof observers)[number];
+          constructor(callback: IntersectionObserverCallback) {
+            this.entry = { callback };
+            observers.push(this.entry);
+          }
+          observe(target: Element) {
+            this.entry.target = target;
+          }
+          disconnect() {
+            this.entry.target = undefined;
+          }
+        }
+      );
+      try {
+        vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({
+          chats: buildChats(3),
+          nextCursor: cursor,
+        });
+        await renderProjectView();
+        expect(screen.getByText('Chat 2')).toBeInTheDocument();
+        const watching = observers.find(observer => observer.target);
+        expect(watching?.target).toContainElement(screen.getByText('Load older chats'));
+
+        vi.mocked(gremlinClient.getChats).mockResolvedValueOnce({ chats: buildChats(5).slice(3) });
+        await act(async () => {
+          watching!.callback(
+            [{ isIntersecting: true } as IntersectionObserverEntry],
+            {} as IntersectionObserver
+          );
+        });
+
+        expect(screen.getByText('Chat 4')).toBeInTheDocument();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    });
+  });
+
   // jsdom has no layout, so this pins the classes that keep an unbreakable title from
   // setting the row's min-content width (iPhone horizontal scrollbar).
   it('truncates a chat title with an unbreakable token instead of widening the row', async () => {
     const longName = '/minion minion_v53raviwxlqzz24rbwpwoi435eqoll2ivb';
-    vi.mocked(gremlinClient.getChats).mockResolvedValue([
-      { ...buildChats(1)[0], name: longName } as Chat,
-    ]);
-    render(<ProjectView projectId="p1" />);
+    vi.mocked(gremlinClient.getChats).mockResolvedValue({
+      chats: [{ ...buildChats(1)[0], name: longName } as Chat],
+    });
+    await renderProjectView();
 
-    const title = await screen.findByRole('heading', { name: longName });
+    const title = screen.getByText(longName, { selector: 'h1,h2,h3,h4' });
     expect(title).toHaveClass('truncate');
     expect(title.parentElement).toHaveClass('min-w-0', 'flex-1');
   });
@@ -373,8 +471,8 @@ describe('ProjectView', () => {
   it('keeps the system prompt modal open when the save fails', async () => {
     const { patchProject } = useAppActions();
     vi.mocked(patchProject).mockRejectedValueOnce(new Error('offline'));
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     let saved: boolean | undefined;
     await act(async () => {
@@ -387,8 +485,8 @@ describe('ProjectView', () => {
 
   it('the system prompt and name/icon modals patch only the fields they edit', async () => {
     const { patchProject } = useAppActions();
-    render(<ProjectView projectId="p1" />);
-    await screen.findByText('Chat 0');
+    await renderProjectView();
+    expect(screen.getByText('Chat 0')).toBeInTheDocument();
 
     await act(async () => {
       await modalSaves.systemPrompt!('Be terse.');

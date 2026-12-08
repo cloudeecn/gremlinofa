@@ -282,6 +282,7 @@ describe('TouchGrassClient requests', () => {
   });
 
   it('adds the CORS hint to a browser fetch TypeError', async () => {
+    vi.stubGlobal('location', { protocol: 'http:', origin: 'http://app.test' });
     stubFetch(() => Promise.reject(new TypeError('Failed to fetch')));
     const err = await client('browser')
       .createSession(null)
@@ -289,7 +290,7 @@ describe('TouchGrassClient requests', () => {
     expect(err.kind).toBe('network');
     expect(err.retryable).toBe(true);
     expect(err.message).toContain('Failed to fetch');
-    expect(err.message).toContain(`CORS_ORIGIN=${globalThis.location.origin}`);
+    expect(err.message).toContain('CORS_ORIGIN=http://app.test');
   });
 
   it('calls out mixed content when an HTTPS app targets an http:// endpoint', async () => {
@@ -956,11 +957,10 @@ describe('retryCancelInBackground', () => {
   it("unrefs its backoff timers so they don't hold a Node process open", async () => {
     backendBackAfter(2);
     const unrefDelays: Array<number | undefined> = [];
+    // Wrap the fake timer directly instead of `vi.spyOn(globalThis, 'setTimeout')`:
+    // spying over Sinon's fake clock prevents `vi.useRealTimers()` from restoring real timers.
     const fakeSetTimeout = globalThis.setTimeout;
-    const spy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
-      handler: () => void,
-      ms?: number
-    ) => {
+    globalThis.setTimeout = ((handler: () => void, ms?: number) => {
       const timer = fakeSetTimeout(handler, ms) as unknown as { unref: () => unknown };
       const unref = timer.unref.bind(timer);
       timer.unref = () => {
@@ -968,7 +968,7 @@ describe('retryCancelInBackground', () => {
         return unref();
       };
       return timer;
-    }) as unknown as typeof setTimeout);
+    }) as unknown as typeof setTimeout;
     try {
       const tg = client();
       const finished = retryCancelInBackground(tg, 'r1', tg.cancel('r1'), Date.now() + 600_000);
@@ -976,7 +976,7 @@ describe('retryCancelInBackground', () => {
       await finished;
       expect(unrefDelays).toEqual([1_000, 2_000]);
     } finally {
-      spy.mockRestore();
+      globalThis.setTimeout = fakeSetTimeout;
     }
   });
 });

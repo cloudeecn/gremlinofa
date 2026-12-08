@@ -176,6 +176,40 @@ export function parseResponsesStreamEvent(
   };
 }
 
+interface WebSearchAction {
+  type?: string;
+  query?: string;
+  /** Every query of the call; `query` repeats the first. */
+  queries?: string[];
+  url?: string;
+  /** Present only when the request includes `web_search_call.action.sources`. Entries carry a URL and no title. */
+  sources?: Array<{ url?: string; title?: string }>;
+}
+
+/** Chunks for a finished `web_search_call`, shared by the streamed and the non-streamed path. */
+function webSearchActionChunks(itemId: string, action: WebSearchAction | undefined): StreamChunk[] {
+  const chunks: StreamChunk[] = [];
+  if (action?.type === 'search') {
+    const queries = (action.queries ?? []).filter(Boolean);
+    // The search block has one line, so several queries share it.
+    const query = queries.length > 0 ? queries.join(' | ') : action.query;
+    if (query) chunks.push({ type: 'web_search', id: itemId, query });
+    for (const source of action.sources ?? []) {
+      if (!source.url) continue;
+      chunks.push({
+        type: 'web_search.result',
+        tool_use_id: itemId,
+        title: source.title || source.url,
+        url: source.url,
+      });
+    }
+  } else if (action?.type === 'open_page' && action.url) {
+    // A page open has no block type of its own; it shows as a search line.
+    chunks.push({ type: 'web_search', id: itemId, query: `Opening: ${action.url}` });
+  }
+  return chunks;
+}
+
 /**
  * Map a single Responses API event to StreamChunk(s)
  * Returns chunks and updated state
@@ -248,22 +282,7 @@ export function mapResponsesEventToStreamChunks(
         }
       } else if (itemType === 'web_search_call') {
         // Web search completed - extract query from action
-        const action = item.action as Record<string, unknown> | undefined;
-        if (action) {
-          const actionType = action.type as string;
-          if (actionType === 'search') {
-            const query = action.query as string;
-            if (query) {
-              chunks.push({ type: 'web_search', id: itemId, query });
-            }
-          } else if (actionType === 'open_page') {
-            // open_page events have a URL, emit as web_search with URL as query for now
-            const url = action.url as string;
-            if (url) {
-              chunks.push({ type: 'web_search', id: itemId, query: `Opening: ${url}` });
-            }
-          }
-        }
+        chunks.push(...webSearchActionChunks(itemId, item.action as WebSearchAction | undefined));
         newState.pendingWebSearches.delete(itemId);
       } else if (itemType === 'function_call') {
         // Emit tool_use chunk for function call
@@ -362,18 +381,21 @@ export function mapResponsesEventToStreamChunks(
         const inputDetails = usage.input_tokens_details as Record<string, unknown> | undefined;
         const outputDetails = usage.output_tokens_details as Record<string, unknown> | undefined;
         const cachedTokens = (inputDetails?.cached_tokens as number) || 0;
+        const cacheWriteTokens = (inputDetails?.cache_write_tokens as number) || 0;
         const reasoningTokens = (outputDetails?.reasoning_tokens as number) || 0;
+        const uncachedInput = Math.max(0, inputTokens - cachedTokens - cacheWriteTokens);
 
-        newState.inputTokens = inputTokens - cachedTokens;
+        newState.inputTokens = uncachedInput;
         newState.outputTokens = outputTokens - reasoningTokens;
         newState.cacheReadTokens = cachedTokens;
         newState.reasoningTokens = reasoningTokens;
 
         chunks.push({
           type: 'token_usage',
-          inputTokens: inputTokens - cachedTokens,
+          inputTokens: uncachedInput,
           outputTokens: outputTokens - reasoningTokens,
           cacheReadTokens: cachedTokens,
+          cacheCreationTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
           reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
         });
       }
@@ -443,48 +465,10 @@ export function convertOutputToStreamChunks(
       case 'web_search_call': {
         // SDK's ResponseFunctionWebSearch type doesn't expose 'action' property,
         // but the runtime response includes it. Cast to access the actual structure.
-        const webSearchItem = item as unknown as {
-          id: string;
-          action?: {
-            type: string;
-            query?: string;
-            url?: string;
-            sources?: Array<{ url: string; title?: string }>;
-          };
-        };
-        const action = webSearchItem.action;
+        const webSearchItem = item as unknown as { id: string; action?: WebSearchAction };
 
-        // Emit web_search.start first
         chunks.push({ type: 'web_search.start', id: webSearchItem.id });
-
-        if (action) {
-          if (action.type === 'search' && action.query) {
-            chunks.push({
-              type: 'web_search',
-              id: webSearchItem.id,
-              query: action.query,
-            });
-          } else if (action.type === 'open_page' && action.url) {
-            // Emit as web_search with URL info
-            chunks.push({
-              type: 'web_search',
-              id: webSearchItem.id,
-              query: `Opening: ${action.url}`,
-            });
-          }
-
-          // Emit sources as results if available
-          if (action.type === 'search' && action.sources && action.sources.length > 0) {
-            for (const source of action.sources) {
-              chunks.push({
-                type: 'web_search.result',
-                tool_use_id: webSearchItem.id,
-                url: source.url,
-                title: source.title,
-              });
-            }
-          }
-        }
+        chunks.push(...webSearchActionChunks(webSearchItem.id, webSearchItem.action));
         break;
       }
 
@@ -570,19 +554,21 @@ export function convertOutputToStreamChunks(
 export function createTokenUsageChunk(usage: {
   input_tokens?: number;
   output_tokens?: number;
-  input_tokens_details?: { cached_tokens?: number };
+  input_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number };
   output_tokens_details?: { reasoning_tokens?: number };
 }): StreamChunk {
   const inputTokens = usage.input_tokens || 0;
   const outputTokens = usage.output_tokens || 0;
   const cachedTokens = usage.input_tokens_details?.cached_tokens || 0;
+  const cacheWriteTokens = usage.input_tokens_details?.cache_write_tokens || 0;
   const reasoningTokens = usage.output_tokens_details?.reasoning_tokens || 0;
 
   return {
     type: 'token_usage',
-    inputTokens: inputTokens - cachedTokens,
+    inputTokens: Math.max(0, inputTokens - cachedTokens - cacheWriteTokens),
     outputTokens: outputTokens - reasoningTokens,
     cacheReadTokens: cachedTokens,
+    cacheCreationTokens: cacheWriteTokens > 0 ? cacheWriteTokens : undefined,
     reasoningTokens: reasoningTokens > 0 ? reasoningTokens : undefined,
   };
 }

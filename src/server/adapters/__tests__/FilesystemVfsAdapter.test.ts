@@ -1,4 +1,5 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+// @vitest-environment node
+import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { FilesystemVfsAdapter } from '../FilesystemVfsAdapter';
 import { VfsError } from '../../../shared/services/vfs/vfsService';
 import type { VfsAccessConfig } from '../../vfsEngine/accessConfig';
@@ -15,15 +16,20 @@ const DEFAULT_ACCESS_CONFIG: VfsAccessConfig = {
 describe('FilesystemVfsAdapter', () => {
   let adapter: FilesystemVfsAdapter;
   let tmpDir: string;
-  const projectId = 'test-project';
+  let projectSeq = 0;
+  let projectId: string;
 
-  beforeEach(() => {
+  beforeAll(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsvfs-test-'));
-    adapter = new FilesystemVfsAdapter(tmpDir, projectId, DEFAULT_ACCESS_CONFIG);
   });
 
-  afterEach(() => {
+  afterAll(() => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    projectId = `test-project-${++projectSeq}`;
+    adapter = new FilesystemVfsAdapter(tmpDir, projectId, DEFAULT_ACCESS_CONFIG);
   });
 
   // --------------------------------------------------------------------------
@@ -592,17 +598,21 @@ describe('FilesystemVfsAdapter', () => {
 
   describe('symlinks (follow=false, default)', () => {
     let outside: string;
-    beforeEach(async () => {
+
+    beforeAll(() => {
       outside = fs.mkdtempSync(path.join(os.tmpdir(), 'fsvfs-outside-'));
+      fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+    });
+
+    afterAll(() => {
+      fs.rmSync(outside, { recursive: true, force: true });
+    });
+
+    beforeEach(async () => {
       const projectRoot = path.join(tmpDir, projectId);
       // Write through the adapter to ensure project dir exists, then plant symlinks.
       await adapter.writeFile('/real.txt', 'real');
-      fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
       fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(projectRoot, 'link.txt'));
-    });
-
-    afterEach(() => {
-      fs.rmSync(outside, { recursive: true, force: true });
     });
 
     it('readFile rejects symlink', async () => {
@@ -628,9 +638,16 @@ describe('FilesystemVfsAdapter', () => {
     let extra: string;
     let altAdapter: FilesystemVfsAdapter;
 
-    beforeEach(async () => {
+    beforeAll(() => {
       extra = fs.mkdtempSync(path.join(os.tmpdir(), 'fsvfs-extra-'));
       fs.writeFileSync(path.join(extra, 'shared.txt'), 'shared');
+    });
+
+    afterAll(() => {
+      fs.rmSync(extra, { recursive: true, force: true });
+    });
+
+    beforeEach(async () => {
       const accessConfig: VfsAccessConfig = {
         followSymlinks: true,
         globalAllowedRoots: [fs.realpathSync(extra)],
@@ -641,10 +658,6 @@ describe('FilesystemVfsAdapter', () => {
       await altAdapter.exists('/');
       const projectRoot = path.join(tmpDir, projectId);
       fs.symlinkSync(path.join(extra, 'shared.txt'), path.join(projectRoot, 'link.txt'));
-    });
-
-    afterEach(() => {
-      fs.rmSync(extra, { recursive: true, force: true });
     });
 
     it('readFile follows the symlink', async () => {
@@ -661,9 +674,16 @@ describe('FilesystemVfsAdapter', () => {
     let outside: string;
     let altAdapter: FilesystemVfsAdapter;
 
-    beforeEach(async () => {
+    beforeAll(() => {
       outside = fs.mkdtempSync(path.join(os.tmpdir(), 'fsvfs-outside2-'));
       fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+    });
+
+    afterAll(() => {
+      fs.rmSync(outside, { recursive: true, force: true });
+    });
+
+    beforeEach(async () => {
       const accessConfig: VfsAccessConfig = {
         followSymlinks: true,
         globalAllowedRoots: [], // outside is NOT in the allow-list
@@ -673,10 +693,6 @@ describe('FilesystemVfsAdapter', () => {
       await altAdapter.exists('/');
       const projectRoot = path.join(tmpDir, projectId);
       fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(projectRoot, 'link.txt'));
-    });
-
-    afterEach(() => {
-      fs.rmSync(outside, { recursive: true, force: true });
     });
 
     it('readFile rejects with INVALID_PATH', async () => {

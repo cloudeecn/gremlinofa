@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   isAnthropicEffort,
   mapAnthropicEffort,
+  mapAnthropicThinkingDisplay,
+  mapOpenAIReasoningSummary,
   mapReasoningEffort,
   REASONING_EFFORTS,
 } from '../reasoningEffort';
@@ -207,5 +209,25 @@ describe('mapAnthropicEffort', () => {
     it('falls back to the highest supported level when max is not', () => {
       expect(mapAnthropicEffort('xhigh', ['low', 'medium', 'high'])).toBe('high');
     });
+  });
+});
+
+describe('mapAnthropicThinkingDisplay', () => {
+  it('maps shared reasoningSummary values to Anthropic thinking.display', () => {
+    expect(mapAnthropicThinkingDisplay('detailed')).toBe('summarized');
+    expect(mapAnthropicThinkingDisplay('concise')).toBe('updates');
+    expect(mapAnthropicThinkingDisplay('omit')).toBe('omitted');
+    expect(mapAnthropicThinkingDisplay('auto')).toBeUndefined();
+    expect(mapAnthropicThinkingDisplay(undefined)).toBeUndefined();
+  });
+});
+
+describe('mapOpenAIReasoningSummary', () => {
+  it('passes through OpenAI values and unsets omit', () => {
+    expect(mapOpenAIReasoningSummary('auto')).toBe('auto');
+    expect(mapOpenAIReasoningSummary('concise')).toBe('concise');
+    expect(mapOpenAIReasoningSummary('detailed')).toBe('detailed');
+    expect(mapOpenAIReasoningSummary('omit')).toBeUndefined();
+    expect(mapOpenAIReasoningSummary(undefined)).toBeUndefined();
   });
 });

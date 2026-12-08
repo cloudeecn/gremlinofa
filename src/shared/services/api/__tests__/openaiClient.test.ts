@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { MockedClass } from 'vitest';
 import OpenAI from 'openai';
-import { OpenAIClient } from '../openaiClient';
+import { OpenAIClient, tidyMessages as tidyOpenAIMessages } from '../openaiClient';
 import type { CompletionMessage } from '../completionStreamMapper';
 import type { StreamChunk, StreamResult } from '../baseClient';
 import type { APIDefinition, Message } from '../../../protocol/types';
@@ -985,5 +985,287 @@ describe('OpenAIClient served model', () => {
     const result = await drain(false);
 
     expect(result.servedModel).toBe('gpt-5-2026-08-01');
+  });
+});
+
+describe('OpenAIClient multi-type attachments and context tidy', () => {
+  const mockGetModel = vi.fn().mockResolvedValue(undefined);
+  const client = new OpenAIClient({
+    ...stubApiDeps,
+    storage: { getModel: mockGetModel } as unknown as UnifiedStorage,
+  });
+
+  const apiDef: APIDefinition = {
+    id: 'def_openai',
+    apiType: 'chatgpt',
+    name: 'OpenAI',
+    baseUrl: '',
+    apiKey: 'test-key',
+    advancedSettings: { pruneThinking: true },
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+
+  it('maps all five AttachmentKinds (strict as-file for text) and legacy attachments without filename', async () => {
+    const messages: Message<unknown>[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: 'Review these' },
+        attachments: [
+          { id: 'img1', type: 'image', mimeType: 'image/jpeg', data: 'JPG_B64' },
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'report.pdf',
+          },
+          {
+            id: 'txt1',
+            type: 'text',
+            mimeType: 'text/x-python',
+            data: 'cHJpbnQoMSk=',
+            filename: 'main.py',
+          },
+          {
+            id: 'aud1',
+            type: 'audio',
+            mimeType: 'audio/mpeg',
+            data: 'MP3_B64',
+            filename: 'voice.mp3',
+          },
+          {
+            id: 'aud2',
+            type: 'audio',
+            mimeType: 'audio/wav',
+            data: 'WAV_B64',
+          },
+          {
+            id: 'vid1',
+            type: 'video',
+            mimeType: 'video/mp4',
+            data: 'MP4_B64',
+            filename: 'demo.mp4',
+          },
+          {
+            id: 'txt_legacy',
+            type: 'text',
+            mimeType: 'text/plain',
+            data: 'aGk=',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'gpt-5', apiDef, {
+      temperature: 0.5,
+      maxTokens: 1024,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      signal: new AbortController().signal,
+    });
+
+    expect(built.params.messages[0]).toEqual({
+      role: 'user',
+      content: [
+        { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,JPG_B64' } },
+        {
+          type: 'file',
+          file: { filename: 'report.pdf', file_data: 'data:application/pdf;base64,PDF_B64' },
+        },
+        {
+          type: 'file',
+          file: { filename: 'main.py', file_data: 'data:text/x-python;base64,cHJpbnQoMSk=' },
+        },
+        { type: 'input_audio', input_audio: { data: 'MP3_B64', format: 'mp3' } },
+        { type: 'input_audio', input_audio: { data: 'WAV_B64', format: 'wav' } },
+        { type: 'video_url', video_url: { url: 'data:video/mp4;base64,MP4_B64' } },
+        {
+          type: 'file',
+          file: { filename: 'txt_legacy.txt', file_data: 'data:text/plain;base64,aGk=' },
+        },
+        { type: 'text', text: 'Review these' },
+      ],
+    });
+  });
+
+  it('preserves attachment-only user messages across checkpoint tidying and thinking pruning', async () => {
+    const messages: Message<unknown>[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'early.pdf',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: { type: 'text', content: 'Noted.' },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [{ id: 'img2', type: 'image', mimeType: 'image/png', data: 'PNG_B64' }],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: { type: 'text', content: 'Saw it.' },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u3',
+        role: 'user',
+        content: { type: 'text', content: 'Continue' },
+        timestamp: new Date(0),
+      },
+    ];
+
+    const tidied = tidyOpenAIMessages(messages, 'a1', new Set(['filesystem']), true, 1);
+    expect(tidied.map(m => m.id)).toEqual(['u1', 'a1', 'u2', 'a2', 'u3']);
+
+    const built = await client.buildRequest(messages, 'gpt-5', apiDef, {
+      temperature: 0.5,
+      maxTokens: 1024,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      checkpointMessageId: 'a1',
+      tidyToolNames: new Set(['filesystem']),
+      pruneThinkingKeepTurns: 1,
+      signal: new AbortController().signal,
+    });
+
+    expect(built.params.messages).toHaveLength(5);
+    expect(built.params.messages[0]).toEqual({
+      role: 'user',
+      content: [
+        {
+          type: 'file',
+          file: { filename: 'early.pdf', file_data: 'data:application/pdf;base64,PDF_B64' },
+        },
+      ],
+    });
+    expect(built.params.messages[2]).toEqual({
+      role: 'user',
+      content: [{ type: 'image_url', image_url: { url: 'data:image/png;base64,PNG_B64' } }],
+    });
+  });
+
+  describe('GPT prompt-cache breakpoints and TTL', () => {
+    const mkUser = (id: string, content: string): Message<unknown> => ({
+      id,
+      role: 'user',
+      content: { type: 'text', content },
+      timestamp: new Date(0),
+    });
+    const mkAsst = (id: string, content: string): Message<unknown> => ({
+      id,
+      role: 'assistant',
+      content: { type: 'text', content },
+      timestamp: new Date(0),
+    });
+    const baseOpts = {
+      temperature: 0.7,
+      maxTokens: 1024,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      signal: new AbortController().signal,
+    };
+    const hasBp = (msg: OpenAI.ChatCompletionMessageParam): boolean =>
+      'content' in msg &&
+      Array.isArray(msg.content) &&
+      msg.content.some(
+        p =>
+          typeof p === 'object' &&
+          p !== null &&
+          'prompt_cache_breakpoint' in p &&
+          Boolean((p as { prompt_cache_breakpoint?: unknown }).prompt_cache_breakpoint)
+      );
+
+    it('places 4-slot breakpoints (system, checkpoint anchor, prev real user, tail) and sets mode:explicit', async () => {
+      const history: Message<unknown>[] = [
+        mkUser('u1', 'Old turn'),
+        mkAsst('a1', 'Checkpoint'),
+        mkUser('u2', 'Second user'),
+        mkAsst('a2', 'Reply'),
+        {
+          id: 'tr1',
+          role: 'user',
+          content: {
+            type: 'text',
+            content: '',
+            toolResults: [{ type: 'tool_result', tool_use_id: 'call_1', content: 'tool out' }],
+          },
+          timestamp: new Date(0),
+        },
+        mkAsst('a3', 'After tool'),
+        mkUser('u3', 'Latest user'),
+      ];
+
+      const built = await client.buildRequest(history, 'gpt-5.6', apiDef, {
+        ...baseOpts,
+        systemPrompt: 'Sys prompt',
+        checkpointMessageId: 'a1',
+        useGptPromptCacheBreakpoints: true,
+        gptCacheTtl: '30m',
+      });
+
+      const msgs = built.params.messages;
+      // 0: system/developer (Slot 1), 1: u1 (Slot 2), 2: a1, 3: u2 (Slot 3),
+      // 4: a2, 5: tool, 6: a3, 7: u3 (Slot 4)
+      expect(hasBp(msgs[0])).toBe(true);
+      expect(hasBp(msgs[1])).toBe(true);
+      expect(hasBp(msgs[2])).toBe(false);
+      expect(hasBp(msgs[3])).toBe(true);
+      expect(hasBp(msgs[5])).toBe(false);
+      expect(hasBp(msgs[7])).toBe(true);
+      expect(built.params.prompt_cache_options).toEqual({ mode: 'explicit', ttl: '30m' });
+    });
+
+    it('shifts tail breakpoint to preceding assistant when nudgeThinking is active and omits 12h ttl on Chat Completions', async () => {
+      const history = [mkUser('u1', 'First'), mkAsst('a1', 'Answer'), mkUser('u2', 'Nudged')];
+      const built = await client.buildRequest(history, 'gpt-5.6', apiDef, {
+        ...baseOpts,
+        useGptPromptCacheBreakpoints: true,
+        gptCacheTtl: '12h',
+        nudgeThinking: 'think step by step',
+      });
+
+      const msgs = built.params.messages;
+      // u1 (Slot 3), a1 (Slot 4 shifted off nudged u2), u2 unmarked
+      expect(hasBp(msgs[0])).toBe(true);
+      expect(hasBp(msgs[1])).toBe(true);
+      expect(hasBp(msgs[2])).toBe(false);
+      // 12h is Responses-only; Chat Completions omits ttl
+      expect(built.params.prompt_cache_options).toEqual({ mode: 'explicit' });
+    });
+
+    it('sends prompt_cache_options.ttl:30m even without explicit breakpoints, and omits options for 12h alone', async () => {
+      const with30m = await client.buildRequest([mkUser('u1', 'Hi')], 'gpt-5.6', apiDef, {
+        ...baseOpts,
+        gptCacheTtl: '30m',
+      });
+      expect(with30m.params.prompt_cache_options).toEqual({ ttl: '30m' });
+
+      const with12h = await client.buildRequest([mkUser('u1', 'Hi')], 'gpt-5.6', apiDef, {
+        ...baseOpts,
+        gptCacheTtl: '12h',
+      });
+      expect(with12h.params.prompt_cache_options).toBeUndefined();
+    });
   });
 });

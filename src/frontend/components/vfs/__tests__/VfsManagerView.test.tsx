@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter, Route, Routes, useLocation, useParams } from 'react-router-dom';
 import VfsManagerView from '../VfsManagerView';
 import { normalizePath } from '../../../lib/vfsPath';
@@ -63,8 +63,8 @@ function Route_() {
   );
 }
 
-function renderAt(url: string) {
-  return render(
+async function renderAt(url: string) {
+  const view = render(
     <MemoryRouter initialEntries={[url]}>
       <Routes>
         <Route path="/project/:projectId/vfs/*" element={<Route_ />} />
@@ -73,11 +73,32 @@ function renderAt(url: string) {
       <Location />
     </MemoryRouter>
   );
+  await act(async () => {});
+  return view;
 }
 
 const location = () => screen.getByTestId('location').textContent;
-const treeRow = (name: string) =>
-  within(screen.getByRole('tree')).getByRole('treeitem', { name: new RegExp(name) });
+const treeRow = (name: string) => {
+  const tree = document.querySelector<HTMLElement>('[role="tree"]')!;
+  const pattern = new RegExp(name);
+  const found = Array.from(tree.querySelectorAll<HTMLElement>('[role="treeitem"]')).find(el =>
+    pattern.test(el.textContent ?? '')
+  );
+  if (!found) throw new Error(`No treeitem matching /${name}/`);
+  return found;
+};
+const folderListing = () => document.querySelector<HTMLElement>('ul[aria-label="Folder contents"]');
+const queryDialog = (name?: string) =>
+  document.querySelector<HTMLElement>(
+    name ? `[role="dialog"][aria-label="${name}"]` : '[role="dialog"]'
+  );
+const findLink = (name: string, root: ParentNode = document) => {
+  const found = Array.from(root.querySelectorAll<HTMLAnchorElement>('a')).find(
+    a => a.textContent === name
+  );
+  if (!found) throw new Error(`No link named "${name}"`);
+  return found;
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -120,14 +141,11 @@ beforeEach(() => {
 describe('VfsManagerView', () => {
   describe('URL follows the selection', () => {
     it('opens on the root folder and lists its contents, folders first', async () => {
-      renderAt('/project/p1/vfs');
-      expect(await screen.findByRole('heading', { name: 'Memory Files' })).toBeInTheDocument();
-      const listing = await screen.findByRole('list', { name: 'Folder contents' });
-      expect(
-        within(listing)
-          .getAllByRole('button')
-          .map(b => b.textContent)
-      ).toEqual([
+      await renderAt('/project/p1/vfs');
+      expect(screen.getByText('Memory Files', { selector: 'h1,h2,h3' })).toBeInTheDocument();
+      const listing = folderListing()!;
+      expect(listing).toBeInTheDocument();
+      expect(Array.from(listing.querySelectorAll('button')).map(b => b.textContent)).toEqual([
         expect.stringContaining('docs'),
         expect.stringContaining('my notes #1.md'),
         expect.stringContaining('notes.md'),
@@ -135,64 +153,67 @@ describe('VfsManagerView', () => {
     });
 
     it('rewrites the URL when a file is picked in the tree', async () => {
-      renderAt('/project/p1/vfs');
-      fireEvent.click(await screen.findByRole('treeitem', { name: /notes\.md/ }));
+      await renderAt('/project/p1/vfs');
+      await act(async () => {
+        fireEvent.click(treeRow('notes\\.md'));
+      });
 
       expect(location()).toBe('/project/p1/vfs/notes.md');
-      expect(await screen.findByText('Note content')).toBeInTheDocument();
+      expect(screen.getByText('Note content')).toBeInTheDocument();
     });
 
     it('round-trips names with spaces, # and % through the URL', async () => {
-      renderAt('/project/p1/vfs');
-      fireEvent.click(await screen.findByRole('treeitem', { name: /my notes #1/ }));
+      await renderAt('/project/p1/vfs');
+      await act(async () => {
+        fireEvent.click(treeRow('my notes #1'));
+      });
 
       expect(location()).toBe('/project/p1/vfs/my%20notes%20%231.md');
-      expect(await screen.findByText('odd name')).toBeInTheDocument();
+      expect(screen.getByText('odd name')).toBeInTheDocument();
       expect(treeRow('my notes #1')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('opens a folder from the contents list and reveals it in the tree', async () => {
-      renderAt('/project/p1/vfs');
-      const listing = await screen.findByRole('list', { name: 'Folder contents' });
-      fireEvent.click(within(listing).getByRole('button', { name: /docs/ }));
+      await renderAt('/project/p1/vfs');
+      const listing = folderListing()!;
+      await act(async () => {
+        fireEvent.click(within(listing).getByText('docs').closest('button')!);
+      });
 
       expect(location()).toBe('/project/p1/vfs/docs');
-      expect(await screen.findByRole('treeitem', { name: /guide\.md/ })).toBeInTheDocument();
+      expect(treeRow('guide\\.md')).toBeInTheDocument();
       expect(treeRow('docs')).toHaveAttribute('aria-selected', 'true');
     });
   });
 
   describe('deep links', () => {
     it('opens a nested file with its folders expanded', async () => {
-      renderAt('/project/p1/vfs/docs/guide.md');
-      expect(await screen.findByText('Guide content')).toBeInTheDocument();
-      expect(await screen.findByRole('treeitem', { name: /guide\.md/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
-      );
+      await renderAt('/project/p1/vfs/docs/guide.md');
+      expect(screen.getByText('Guide content')).toBeInTheDocument();
+      expect(treeRow('guide\\.md')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('reads a trailing slash as the folder itself', async () => {
-      renderAt('/project/p1/vfs/docs/');
-      await screen.findByRole('list', { name: 'Folder contents' });
-      expect(await screen.findByRole('treeitem', { name: /docs/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
-      );
+      await renderAt('/project/p1/vfs/docs/');
+      expect(folderListing()).toBeInTheDocument();
+      expect(treeRow('docs')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('opens a folder', async () => {
-      renderAt('/project/p1/vfs/docs');
-      const listing = await screen.findByRole('list', { name: 'Folder contents' });
-      expect(within(listing).getByRole('button', { name: /guide\.md/ })).toBeInTheDocument();
+      await renderAt('/project/p1/vfs/docs');
+      const listing = folderListing()!;
+      expect(listing).toBeInTheDocument();
+      expect(within(listing).getByText('guide.md').closest('button')).toBeInTheDocument();
     });
 
     it('explains a path that does not exist and offers its parent', async () => {
-      renderAt('/project/p1/vfs/docs/gone.md');
-      expect(await screen.findByText(/It may have been deleted or moved/)).toBeInTheDocument();
+      await renderAt('/project/p1/vfs/docs/gone.md');
+      expect(screen.getByText(/It may have been deleted or moved/)).toBeInTheDocument();
       expect(screen.getByText('/docs/gone.md')).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Open parent folder' }));
+      await act(async () => {
+        fireEvent.click(screen.getByText('Open parent folder'));
+      });
       expect(location()).toBe('/project/p1/vfs/docs');
     });
 
@@ -202,41 +223,42 @@ describe('VfsManagerView', () => {
         path === '/slow' ? slowListing.promise : listings[path]
       );
 
-      renderAt('/project/p1/vfs/slow/file.md');
-      fireEvent.click(await screen.findByRole('treeitem', { name: /notes\.md/ }));
+      await renderAt('/project/p1/vfs/slow/file.md');
+      await act(async () => {
+        fireEvent.click(treeRow('notes\\.md'));
+      });
       await act(async () => slowListing.resolve([entry('file.md', 'file')]));
 
       expect(location()).toBe('/project/p1/vfs/notes.md');
-      expect(await screen.findByText('Note content')).toBeInTheDocument();
+      expect(screen.getByText('Note content')).toBeInTheDocument();
     });
   });
 
   describe('links in rendered Markdown', () => {
     const openLinkFrom = async (markdown: string, name: string) => {
       contents['/notes.md'] = markdown;
-      renderAt('/project/p1/vfs/notes.md');
-      fireEvent.click(await screen.findByRole('link', { name }));
+      await renderAt('/project/p1/vfs/notes.md');
+      await act(async () => {
+        fireEvent.click(findLink(name));
+      });
     };
 
     it('open a file in a folder the tree hasn’t loaded yet', async () => {
       await openLinkFrom('[guide](docs/guide.md)', 'guide');
-      expect(await screen.findByText('Guide content')).toBeInTheDocument();
+      expect(screen.getByText('Guide content')).toBeInTheDocument();
       expect(location()).toBe('/project/p1/vfs/docs/guide.md');
-      expect(await screen.findByRole('treeitem', { name: /guide\.md/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
-      );
+      expect(treeRow('guide\\.md')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('open a folder', async () => {
       await openLinkFrom('[docs](./docs)', 'docs');
-      expect(await screen.findByRole('list', { name: 'Folder contents' })).toBeInTheDocument();
+      expect(folderListing()).toBeInTheDocument();
       expect(location()).toBe('/project/p1/vfs/docs');
     });
 
     it('explain a link to nothing', async () => {
       await openLinkFrom('[old](archive/old.md)', 'old');
-      expect(await screen.findByText(/It may have been deleted or moved/)).toBeInTheDocument();
+      expect(screen.getByText(/It may have been deleted or moved/)).toBeInTheDocument();
       expect(location()).toBe('/project/p1/vfs/archive/old.md');
     });
   });
@@ -247,54 +269,63 @@ describe('VfsManagerView', () => {
     });
 
     it('opens a tapped file in a sheet and keeps the selection when it closes', async () => {
-      renderAt('/project/p1/vfs');
-      fireEvent.click(await screen.findByRole('treeitem', { name: /notes\.md/ }));
+      await renderAt('/project/p1/vfs');
+      await act(async () => {
+        fireEvent.click(treeRow('notes\\.md'));
+      });
 
-      const sheet = await screen.findByRole('dialog', { name: 'notes.md' });
-      expect(await within(sheet).findByText('Note content')).toBeInTheDocument();
-      fireEvent.click(within(sheet).getByRole('button', { name: 'Close' }));
+      const sheet = queryDialog('notes.md')!;
+      expect(sheet).toBeInTheDocument();
+      expect(within(sheet).getByText('Note content')).toBeInTheDocument();
+      fireEvent.click(within(sheet).getByLabelText('Close'));
 
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(queryDialog()).not.toBeInTheDocument();
       expect(location()).toBe('/project/p1/vfs/notes.md');
-      expect(treeRow('notes.md')).toHaveAttribute('aria-selected', 'true');
+      expect(treeRow('notes\\.md')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('opens a deep-linked file in the sheet', async () => {
-      renderAt('/project/p1/vfs/notes.md');
-      expect(await screen.findByRole('dialog', { name: 'notes.md' })).toBeInTheDocument();
+      await renderAt('/project/p1/vfs/notes.md');
+      expect(queryDialog('notes.md')).toBeInTheDocument();
     });
 
     it('does not open the sheet when the viewport later crosses into mobile', async () => {
       mockIsMobile = false;
-      const view = renderAt('/project/p1/vfs/notes.md');
-      await screen.findByText('Note content');
+      const view = await renderAt('/project/p1/vfs/notes.md');
+      expect(screen.getByText('Note content')).toBeInTheDocument();
 
       mockIsMobile = true;
-      view.rerender(
-        <MemoryRouter initialEntries={['/project/p1/vfs/notes.md']}>
-          <Routes>
-            <Route path="/project/:projectId/vfs/*" element={<Route_ />} />
-          </Routes>
-          <Location />
-        </MemoryRouter>
-      );
-      await screen.findByRole('treeitem', { name: /notes\.md/ });
-      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      await act(async () => {
+        view.rerender(
+          <MemoryRouter initialEntries={['/project/p1/vfs/notes.md']}>
+            <Routes>
+              <Route path="/project/:projectId/vfs/*" element={<Route_ />} />
+            </Routes>
+            <Location />
+          </MemoryRouter>
+        );
+      });
+      expect(treeRow('notes\\.md')).toBeInTheDocument();
+      expect(queryDialog()).not.toBeInTheDocument();
     });
 
     it('follows a rendered link to a file in the sheet', async () => {
       contents['/notes.md'] = '[guide](docs/guide.md)';
-      renderAt('/project/p1/vfs/notes.md');
-      const sheet = await screen.findByRole('dialog', { name: 'notes.md' });
-      fireEvent.click(await within(sheet).findByRole('link', { name: 'guide' }));
+      await renderAt('/project/p1/vfs/notes.md');
+      const sheet = queryDialog('notes.md')!;
+      expect(sheet).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(findLink('guide', sheet));
+      });
 
-      const next = await screen.findByRole('dialog', { name: 'guide.md' });
-      expect(await within(next).findByText('Guide content')).toBeInTheDocument();
+      const next = queryDialog('guide.md')!;
+      expect(next).toBeInTheDocument();
+      expect(within(next).getByText('Guide content')).toBeInTheDocument();
     });
 
     it('offers the folder actions for the selected file’s folder', async () => {
-      renderAt('/project/p1/vfs/docs/guide.md');
-      await screen.findByRole('dialog');
+      await renderAt('/project/p1/vfs/docs/guide.md');
+      expect(queryDialog()).toBeInTheDocument();
       expect(screen.getByText(/^In/)).toHaveTextContent('In /docs');
     });
   });
@@ -303,93 +334,102 @@ describe('VfsManagerView', () => {
     it('creates a file in the selected folder, then shows it in the editor', async () => {
       alerts.showPrompt.mockResolvedValue('new.md');
       contents['/docs/new.md'] = '';
-      renderAt('/project/p1/vfs/docs');
-      await screen.findByRole('list', { name: 'Folder contents' });
+      await renderAt('/project/p1/vfs/docs');
+      expect(folderListing()).toBeInTheDocument();
 
       listings['/docs'] = [...listings['/docs'], entry('new.md', 'file')];
-      fireEvent.click(screen.getByRole('button', { name: 'New file' }));
+      await act(async () => {
+        fireEvent.click(screen.getByText('New file'));
+      });
 
-      await waitFor(() => expect(mockAdapter.createFile).toHaveBeenCalledWith('/docs/new.md', ''));
+      expect(mockAdapter.createFile).toHaveBeenCalledWith('/docs/new.md', '');
       expect(alerts.showPrompt).toHaveBeenCalledWith(
         expect.objectContaining({ title: 'New file', message: 'In /docs' })
       );
-      await waitFor(() => expect(location()).toBe('/project/p1/vfs/docs/new.md'));
-      expect(await screen.findByRole('textbox', { name: 'File content' })).toBeInTheDocument();
-      expect(await screen.findByRole('treeitem', { name: /new\.md/ })).toHaveAttribute(
-        'aria-selected',
-        'true'
-      );
+      expect(location()).toBe('/project/p1/vfs/docs/new.md');
+      expect(screen.getByLabelText('File content')).toBeInTheDocument();
+      expect(treeRow('new\\.md')).toHaveAttribute('aria-selected', 'true');
     });
 
     it('does nothing when the name prompt is cancelled', async () => {
       alerts.showPrompt.mockResolvedValue(null);
-      renderAt('/project/p1/vfs');
-      await screen.findByRole('list', { name: 'Folder contents' });
-      fireEvent.click(screen.getByRole('button', { name: 'New folder' }));
-      await waitFor(() => expect(alerts.showPrompt).toHaveBeenCalled());
+      await renderAt('/project/p1/vfs');
+      expect(folderListing()).toBeInTheDocument();
+      await act(async () => {
+        fireEvent.click(screen.getByText('New folder'));
+      });
+      expect(alerts.showPrompt).toHaveBeenCalled();
       expect(mockAdapter.mkdir).not.toHaveBeenCalled();
     });
 
     it('selects the parent after deleting the open file', async () => {
       alerts.showDestructiveConfirm.mockResolvedValue(true);
-      renderAt('/project/p1/vfs/docs/guide.md');
-      await screen.findByText('Guide content');
+      await renderAt('/project/p1/vfs/docs/guide.md');
+      expect(screen.getByText('Guide content')).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Delete file' }));
-      await waitFor(() => expect(mockAdapter.deleteFile).toHaveBeenCalledWith('/docs/guide.md'));
-      await waitFor(() => expect(location()).toBe('/project/p1/vfs/docs'));
+      await act(async () => {
+        fireEvent.click(screen.getByLabelText('Delete file'));
+      });
+      expect(mockAdapter.deleteFile).toHaveBeenCalledWith('/docs/guide.md');
+      expect(location()).toBe('/project/p1/vfs/docs');
     });
 
     it('selects the parent after deleting a folder that holds the selection', async () => {
       alerts.showDestructiveConfirm.mockResolvedValue(true);
-      renderAt('/project/p1/vfs/docs');
-      await screen.findByRole('list', { name: 'Folder contents' });
+      await renderAt('/project/p1/vfs/docs');
+      expect(folderListing()).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
-      await waitFor(() => expect(mockAdapter.rmdir).toHaveBeenCalledWith('/docs', true));
-      await waitFor(() => expect(location()).toBe('/project/p1/vfs'));
+      await act(async () => {
+        fireEvent.click(screen.getByText('Delete'));
+      });
+      expect(mockAdapter.rmdir).toHaveBeenCalledWith('/docs', true);
+      expect(location()).toBe('/project/p1/vfs');
     });
 
     it('has no Delete for the root folder', async () => {
-      renderAt('/project/p1/vfs');
-      await screen.findByRole('list', { name: 'Folder contents' });
-      expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
+      await renderAt('/project/p1/vfs');
+      expect(folderListing()).toBeInTheDocument();
+      expect(screen.queryByText('Delete')).not.toBeInTheDocument();
     });
 
     it('reports a failed delete in a dialog', async () => {
       alerts.showDestructiveConfirm.mockResolvedValue(true);
       mockAdapter.deleteFile.mockRejectedValue(new Error('READONLY'));
-      renderAt('/project/p1/vfs/notes.md');
-      await screen.findByText('Note content');
+      await renderAt('/project/p1/vfs/notes.md');
+      expect(screen.getByText('Note content')).toBeInTheDocument();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Delete file' }));
-      await waitFor(() =>
-        expect(alerts.showAlert).toHaveBeenCalledWith('Couldn’t delete file', 'READONLY')
-      );
+      await act(async () => {
+        fireEvent.click(screen.getByLabelText('Delete file'));
+      });
+      expect(alerts.showAlert).toHaveBeenCalledWith('Couldn’t delete file', 'READONLY');
       expect(location()).toBe('/project/p1/vfs/notes.md');
     });
 
     it('shows upload progress in the status strip and disables the actions meanwhile', async () => {
       const write = deferred<void>();
       mockAdapter.writeFile.mockReturnValueOnce(write.promise);
-      renderAt('/project/p1/vfs');
-      await screen.findByRole('list', { name: 'Folder contents' });
+      await renderAt('/project/p1/vfs');
+      expect(folderListing()).toBeInTheDocument();
 
       const file = new File(['hello'], 'hello.txt', { type: 'text/plain' });
       // jsdom's File has no arrayBuffer()
       Object.defineProperty(file, 'arrayBuffer', {
         value: async () => new TextEncoder().encode('hello').buffer,
       });
-      fireEvent.change(screen.getByTestId('vfs-upload-input'), { target: { files: [file] } });
+      await act(async () => {
+        fireEvent.change(screen.getByTestId('vfs-upload-input'), { target: { files: [file] } });
+      });
 
-      expect(await screen.findByText(/Uploading/)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'New file' })).toBeDisabled();
+      expect(screen.getByText(/Uploading/)).toBeInTheDocument();
+      expect(screen.getByText('New file')).toBeDisabled();
 
       contents['/hello.txt'] = 'hello';
-      await act(async () => write.resolve());
-      await waitFor(() => expect(screen.queryByText(/Uploading/)).not.toBeInTheDocument());
+      await act(async () => {
+        write.resolve();
+      });
+      expect(screen.queryByText(/Uploading/)).not.toBeInTheDocument();
       expect(mockAdapter.writeFile).toHaveBeenCalledWith('/hello.txt', 'hello');
-      await waitFor(() => expect(location()).toBe('/project/p1/vfs/hello.txt'));
+      expect(location()).toBe('/project/p1/vfs/hello.txt');
     });
   });
 });

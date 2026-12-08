@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { MockedClass } from 'vitest';
 import OpenAI from 'openai';
 import type {
@@ -15,6 +15,7 @@ import {
   rewriteSubscriptionError,
 } from '../chatgptSubscriptionClient';
 import { stubApiDeps } from './testStubs';
+import { ClientSideToolRegistry } from '../../tools/clientSideTools';
 
 vi.mock('openai');
 
@@ -229,10 +230,8 @@ describe('ChatgptSubscriptionClient', () => {
   });
 
   describe('discoverModels', () => {
-    const originalFetch = globalThis.fetch;
-
-    beforeEach(() => {
-      globalThis.fetch = originalFetch;
+    afterEach(() => {
+      vi.unstubAllGlobals();
     });
 
     it('returns the fallback list when not signed in', async () => {
@@ -260,7 +259,7 @@ describe('ChatgptSubscriptionClient', () => {
             { status: 200 }
           )
       );
-      globalThis.fetch = fetchMock as unknown as typeof fetch;
+      vi.stubGlobal('fetch', fetchMock);
 
       const models = await client.discoverModels(apiDef);
       expect(models.map(m => m.id)).toEqual(['gpt-5.2']);
@@ -277,9 +276,10 @@ describe('ChatgptSubscriptionClient', () => {
     });
 
     it('falls back when the backend errors', async () => {
-      globalThis.fetch = vi.fn(
-        async () => new Response('nope', { status: 500 })
-      ) as unknown as typeof fetch;
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('nope', { status: 500 }))
+      );
       const models = await client.discoverModels(apiDef);
       expect(models.map(m => m.id)).toEqual(CHATGPT_SUBSCRIPTION_FALLBACK_MODELS);
     });
@@ -297,7 +297,8 @@ describe('ChatgptSubscriptionClient', () => {
 
   it('applies a chatgpt-subscription tool override', async () => {
     const override = { type: 'custom', name: 'ping', description: 'pong' };
-    stubApiDeps.toolRegistry.registerAll([
+    const registry = new ClientSideToolRegistry();
+    registry.registerAll([
       {
         name: 'ping',
         description: 'ping',
@@ -307,9 +308,172 @@ describe('ChatgptSubscriptionClient', () => {
           apiType === 'chatgpt-subscription' ? (override as OpenAI.Responses.Tool) : undefined,
       } as unknown as ClientSideTool,
     ]);
+    client = new ChatgptSubscriptionClient({
+      ...stubApiDeps,
+      storage: storage as unknown as UnifiedStorage,
+      toolRegistry: registry,
+    });
 
     await send([], { enabledTools: ['ping'] });
     expect(sentParams().tools).toEqual([override]);
+  });
+
+  it('inherits ResponsesClient attachment mapping for all five AttachmentKinds (including text as input_file)', async () => {
+    const history: SendMessages = [
+      {
+        id: 'u1',
+        role: 'user',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Analyze' },
+        attachments: [
+          { id: 'img1', type: 'image', mimeType: 'image/webp', data: 'WEBP_B64' },
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'report.pdf',
+          },
+          {
+            id: 'txt1',
+            type: 'text',
+            mimeType: 'text/plain',
+            data: 'aGVsbG8=',
+            filename: 'notes.txt',
+          },
+          {
+            id: 'aud1',
+            type: 'audio',
+            mimeType: 'audio/wav',
+            data: 'WAV_B64',
+            filename: 'clip.wav',
+          },
+          {
+            id: 'vid1',
+            type: 'video',
+            mimeType: 'video/mp4',
+            data: 'MP4_B64',
+          },
+        ],
+      },
+    ];
+
+    const built = await client.buildRequest(history, 'gpt-5.2', apiDef, {
+      maxTokens: 4096,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      enabledTools: [],
+      signal: new AbortController().signal,
+    });
+
+    const input = built.params.input as Array<{ role?: string; content?: unknown[] }>;
+    expect(input).toHaveLength(1);
+    expect(input[0].content).toEqual([
+      { type: 'input_image', image_url: 'data:image/webp;base64,WEBP_B64' },
+      {
+        type: 'input_file',
+        filename: 'report.pdf',
+        file_data: 'data:application/pdf;base64,PDF_B64',
+      },
+      {
+        type: 'input_file',
+        filename: 'notes.txt',
+        file_data: 'data:text/plain;base64,aGVsbG8=',
+      },
+      { type: 'input_audio', input_audio: { data: 'WAV_B64', format: 'wav' } },
+      {
+        type: 'input_file',
+        filename: 'vid1.mp4',
+        file_data: 'data:video/mp4;base64,MP4_B64',
+      },
+      { type: 'input_text', text: 'Analyze' },
+    ]);
+  });
+
+  it('preserves attachment-only user messages across context tidying', async () => {
+    const tidyDef = makeDef({ advancedSettings: { pruneThinking: true } });
+    const history: SendMessages = [
+      {
+        id: 'u1',
+        role: 'user',
+        timestamp: new Date(0),
+        content: { type: 'text', content: '' },
+        attachments: [
+          { id: 'doc1', type: 'document', mimeType: 'application/pdf', data: 'PDF_B64' },
+        ],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Done' },
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Next' },
+      },
+    ];
+
+    const built = await client.buildRequest(history, 'gpt-5.2', tidyDef, {
+      maxTokens: 4096,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      pruneThinkingKeepTurns: 1,
+      signal: new AbortController().signal,
+    });
+
+    const input = built.params.input as Array<{ role?: string; content?: unknown }>;
+    expect(input).toHaveLength(3);
+    expect(input[0]).toEqual({
+      role: 'user',
+      content: [
+        {
+          type: 'input_file',
+          filename: 'doc1.pdf',
+          file_data: 'data:application/pdf;base64,PDF_B64',
+        },
+      ],
+    });
+  });
+
+  it('never sends prompt_cache_options or prompt_cache_breakpoint to the ChatGPT Codex backend', async () => {
+    const diagDef = makeDef({ advancedSettings: { enableCacheDiagnostics: true } });
+    const history: SendMessages = [
+      {
+        id: 'u1',
+        role: 'user',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Hello' },
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Hi', modelFamily: 'chatgpt-subscription' },
+        metadata: { providerResponseId: 'resp_prior' },
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        timestamp: new Date(0),
+        content: { type: 'text', content: 'Follow up' },
+      },
+    ];
+
+    const built = await client.buildRequest(history, 'gpt-5.6', diagDef, {
+      maxTokens: 4096,
+      enableReasoning: false,
+      reasoningBudgetTokens: 0,
+      systemPrompt: 'System',
+      useGptPromptCacheBreakpoints: true,
+      gptCacheTtl: '12h',
+      signal: new AbortController().signal,
+    });
+
+    expect(built.params.prompt_cache_options).toBeUndefined();
+    expect(JSON.stringify(built.params.input)).not.toContain('prompt_cache_breakpoint');
   });
 });
 

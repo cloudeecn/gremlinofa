@@ -81,9 +81,13 @@ describe('shutdown', () => {
       })
     ).json()) as { requestId: string };
     const heldPoll = call(`/api/requests/${posted.requestId}/poll?waitMs=30000`);
-    await vi.waitFor(() => expect(polls.countWaiters(posted.requestId)).toBe(1));
+    await vi.waitFor(() => expect(polls.countWaiters(posted.requestId)).toBe(1), { interval: 5 });
 
-    const onClosed = vi.fn();
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>(resolve => {
+      resolveClosed = resolve;
+    });
+    const onClosed = vi.fn(() => resolveClosed());
     const shutdown = createShutdownHandler({ server, polls, onClosed, forceCloseAfterMs: 5000 });
     const startedAt = Date.now();
     shutdown('SIGTERM');
@@ -91,7 +95,8 @@ describe('shutdown', () => {
 
     const res = await heldPoll;
     expect(await res.json()).toEqual({ status: 'pending', expiresAt: null });
-    await vi.waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1), { timeout: 6000 });
+    await closed;
+    expect(onClosed).toHaveBeenCalledTimes(1);
     expect(Date.now() - startedAt).toBeLessThan(2000);
     expect(console.log).toHaveBeenCalledWith('SIGINT received, shutdown already in progress');
 
@@ -117,15 +122,25 @@ describe('shutdown', () => {
     const { port } = server.address() as AddressInfo;
 
     // A client that sent half a request keeps its connection active, so only the deadline ends it.
+    const partialRequestReceived = new Promise<void>(resolve => {
+      server.once('connection', serverSocket => {
+        serverSocket.once('data', () => resolve());
+      });
+    });
     const socket = net.connect(port, '127.0.0.1');
     await new Promise(resolve => socket.once('connect', resolve));
     socket.write('GET /health HTTP/1.1\r\nHost: localhost\r\n');
     socket.on('error', () => {});
-    await new Promise(resolve => setTimeout(resolve, 50));
+    await partialRequestReceived;
 
-    const onClosed = vi.fn();
-    createShutdownHandler({ server, polls, onClosed, forceCloseAfterMs: 200 })('SIGTERM');
-    await vi.waitFor(() => expect(onClosed).toHaveBeenCalledTimes(1), { timeout: 2000 });
+    let resolveClosed!: () => void;
+    const closed = new Promise<void>(resolve => {
+      resolveClosed = resolve;
+    });
+    const onClosed = vi.fn(() => resolveClosed());
+    createShutdownHandler({ server, polls, onClosed, forceCloseAfterMs: 40 })('SIGTERM');
+    await closed;
+    expect(onClosed).toHaveBeenCalledTimes(1);
     expect(console.warn).toHaveBeenCalled();
     socket.destroy();
   });

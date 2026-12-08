@@ -63,32 +63,98 @@ describe('modelMetadata', () => {
     });
 
     describe('fuzz matching', () => {
-      it('matches claude-sonnet-4-5-20250514 via prefix', () => {
-        const apiDef = createApiDef({ apiType: 'anthropic' });
-        const result = getModelMetadataFor(apiDef, 'claude-sonnet-4-5-20250514');
+      it.each([
+        [
+          'claude-sonnet-4-5-20250514',
+          'anthropic',
+          { matchedMode: 'fuzz', inputPrice: 3, outputPrice: 15, contextWindow: 200000 },
+        ],
+        ['gpt-5-mini', 'chatgpt', { matchedMode: 'exact', inputPrice: 0.25, outputPrice: 2.0 }],
+        ['gpt-5-mini-2025-01-15', 'chatgpt', { matchedMode: 'fuzz', reasoningMode: 'always' }],
+        [
+          'gemini-3.6-flash',
+          'google',
+          {
+            matchedMode: 'fuzz',
+            inputPrice: 0.75,
+            outputPrice: 3.75,
+            cacheReadPrice: 0.075,
+            priceSchedule: [
+              {
+                effectiveFrom: '2027-01-01',
+                inputPrice: 1.5,
+                outputPrice: 7.5,
+                cacheReadPrice: 0.15,
+              },
+            ],
+            contextWindow: 1048576,
+            maxOutputTokens: 65536,
+          },
+        ],
+        ['anthropic.claude-sonnet-4-20250514', 'anthropic', { matchedMode: 'fuzz', inputPrice: 3 }],
+        ['gpt-5.2-codex', 'chatgpt', { matchedMode: 'exact' }],
+        ['grok-4.8', 'chatgpt', { matchedMode: 'fuzz', inputPrice: 2.0, contextWindow: 500000 }],
+        [
+          'grok-3-mini',
+          'responses_api',
+          {
+            matchedMode: 'exact',
+            reasoningMode: 'always',
+            supportedReasoningEfforts: ['low', 'high'],
+          },
+        ],
+        [
+          'gpt-5.6',
+          'responses_api',
+          {
+            matchedMode: 'exact',
+            inputPrice: 4.0,
+            cacheReadPrice: 0.4,
+            cacheWritePrice: 5.0,
+            outputPrice: 20.0,
+          },
+        ],
+        [
+          'grok-4.5',
+          'chatgpt',
+          {
+            matchedMode: 'exact',
+            inputPrice: 2.0,
+            cacheReadPrice: 0.3,
+            outputPrice: 6.0,
+            contextWindow: 500000,
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+          },
+        ],
+        ['grok-4.5-0715', 'chatgpt', { matchedMode: 'fuzz', inputPrice: 2.0 }],
+      ] as Array<[string, APIDefinition['apiType'], Partial<Model>]>)(
+        'resolves %s on %s',
+        (modelId, apiType, expected) => {
+          const result = getModelMetadataFor(createApiDef({ apiType }), modelId);
+          expect(result).toMatchObject(expected);
+        }
+      );
 
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(3);
-        expect(result.outputPrice).toBe(15);
-        expect(result.contextWindow).toBe(200000);
+      it('includes max effort on gpt-5.6', () => {
+        const result = getModelMetadataFor(createApiDef({ apiType: 'responses_api' }), 'gpt-5.6');
+        expect(result.supportedReasoningEfforts).toContain('max');
       });
 
-      it('matches gpt-5-mini via prefix+postfix', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'gpt-5-mini');
-
-        expect(result.matchedMode).toBe('exact'); // Has exact match
-        expect(result.inputPrice).toBe(0.25);
-        expect(result.outputPrice).toBe(2.0);
-      });
-
-      it('matches gpt-5-mini-2025-01-15 via prefix+postfix fuzz', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'gpt-5-mini-2025-01-15');
-
-        // Should match gpt-5-mini entry via prefix "gpt-5" + postfix "-mini"
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.reasoningMode).toBe('always');
+      it('matches Gemini 4 Neon and Hydrogen at their flat price with xhigh', () => {
+        const apiDef = createApiDef({ apiType: 'google' });
+        const neon = getModelMetadataFor(apiDef, 'gemini-4-neon');
+        expect([neon.inputPrice, neon.outputPrice, neon.cacheReadPrice]).toEqual([3.0, 15.0, 0.15]);
+        const hydrogen = getModelMetadataFor(apiDef, 'gemini-4-hydrogen');
+        expect([hydrogen.inputPrice, hydrogen.outputPrice, hydrogen.cacheReadPrice]).toEqual([
+          1.5, 7.5, 0.075,
+        ]);
+        for (const model of [neon, hydrogen]) {
+          expect(model.priceSchedule).toBeUndefined();
+          expect(model.contextWindow).toBe(1048576);
+          expect(model.maxOutputTokens).toBe(65536);
+          expect(model.reasoningMode).toBe('always');
+          expect(model.supportedReasoningEfforts).toEqual(['low', 'medium', 'high', 'xhigh']);
+        }
       });
 
       it.each(['gemini-4-carbon', 'gemini-4-argon'])(
@@ -117,56 +183,24 @@ describe('modelMetadata', () => {
         }
       );
 
-      it('matches gemini-3.8-flash at its introductory pricing', () => {
-        const apiDef = createApiDef({ apiType: 'google' });
-        const result = getModelMetadataFor(apiDef, 'gemini-3.8-flash');
+      it.each(['gemini-3.8-flash', 'gemini-3.7-flash'])(
+        'matches %s at its introductory pricing',
+        modelId => {
+          const apiDef = createApiDef({ apiType: 'google' });
+          const result = getModelMetadataFor(apiDef, modelId);
 
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(0.75);
-        expect(result.outputPrice).toBe(3.75);
-        expect(result.cacheReadPrice).toBe(0.075);
-        expect(result.contextWindow).toBe(1048576);
-        expect(result.maxOutputTokens).toBe(65536);
-        // MINIMAL is a validation error on this model.
-        expect(result.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
-      });
-
-      it('matches gemini-3.7-flash at its introductory pricing', () => {
-        const apiDef = createApiDef({ apiType: 'google' });
-        const result = getModelMetadataFor(apiDef, 'gemini-3.7-flash');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(0.75);
-        expect(result.outputPrice).toBe(3.75);
-        expect(result.cacheReadPrice).toBe(0.075);
-        expect(result.contextWindow).toBe(1048576);
-        expect(result.maxOutputTokens).toBe(65536);
-        // MINIMAL is a validation error on this model.
-        expect(result.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
-      });
-
-      it('matches gemini-3.6-flash via prefix without hitting the 3.5 entry', () => {
-        const apiDef = createApiDef({ apiType: 'google' });
-        const result = getModelMetadataFor(apiDef, 'gemini-3.6-flash');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(0.75);
-        expect(result.outputPrice).toBe(3.75);
-        expect(result.cacheReadPrice).toBe(0.075);
-        expect(result.priceSchedule).toEqual([
-          { effectiveFrom: '2027-01-01', inputPrice: 1.5, outputPrice: 7.5, cacheReadPrice: 0.15 },
-        ]);
-        expect(result.contextWindow).toBe(1048576);
-        expect(result.maxOutputTokens).toBe(65536);
-      });
-
-      it('matches AWS Bedrock model via anthropic. prefix', () => {
-        const apiDef = createApiDef({ apiType: 'anthropic' });
-        const result = getModelMetadataFor(apiDef, 'anthropic.claude-sonnet-4-20250514');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(3);
-      });
+          expect(result).toMatchObject({
+            matchedMode: 'fuzz',
+            inputPrice: 0.75,
+            outputPrice: 3.75,
+            cacheReadPrice: 0.075,
+            contextWindow: 1048576,
+            maxOutputTokens: 65536,
+            // MINIMAL is a validation error on these models.
+            supportedReasoningEfforts: ['low', 'medium', 'high'],
+          });
+        }
+      );
 
       it('resolves claude-opus-4-8 to its own entry, not the claude-opus catch-all', () => {
         const apiDef = createApiDef({ apiType: 'anthropic' });
@@ -336,87 +370,74 @@ describe('modelMetadata', () => {
         }
       });
 
-      it('resolves claude-fable-5 / mythos-5 with their pricing + adaptive thinking on both api types', () => {
-        for (const apiType of ['anthropic', 'claude-agent'] as const) {
-          const apiDef = createApiDef({ apiType });
-          for (const id of [
+      it.each([
+        [
+          'Fable 5 / Mythos 5',
+          [
             'claude-fable-5',
             'claude-fable-5-20260601',
             'anthropic.claude-fable-5',
             'claude-mythos-5',
-          ]) {
-            const result = getModelMetadataFor(apiDef, id);
-            expect(['exact', 'fuzz'], id).toContain(result.matchedMode);
-            expect(result.inputPrice).toBe(10);
-            expect(result.outputPrice).toBe(50);
+          ],
+          ['exact', 'fuzz'],
+          {
+            inputPrice: 10,
+            outputPrice: 50,
             // Standard 0.1x cache read — not shadowed by the fable-5-1 entry.
-            expect(result.cacheReadPrice).toBe(1);
-            expect(result.supportsAdaptiveReasoning).toBe(true);
-            expect(result.onlyAdaptiveReasoning).toBe(true);
-            expect(result.contextWindow).toBe(1000000);
-            expect(result.maxOutputTokens).toBe(128000);
-          }
-        }
-      });
-
-      it('resolves claude-fable-5-1 with its reduced cache-read price on both api types', () => {
-        for (const apiType of ['anthropic', 'claude-agent'] as const) {
-          const apiDef = createApiDef({ apiType });
-          for (const id of [
+            cacheReadPrice: 1,
+            supportsAdaptiveReasoning: true,
+            onlyAdaptiveReasoning: true,
+            contextWindow: 1000000,
+            maxOutputTokens: 128000,
+          },
+        ],
+        [
+          'Fable 5.1 / Mythos 5.1',
+          [
             'claude-fable-5-1',
             'claude-fable-5-1-20260901',
             'anthropic.claude-fable-5-1',
             'claude-mythos-5-1',
-          ]) {
-            const result = getModelMetadataFor(apiDef, id);
-            expect(result.matchedMode).toBe('fuzz');
-            expect(result.inputPrice).toBe(10);
-            expect(result.outputPrice).toBe(50);
-            expect(result.cacheWritePrice).toBe(12.5);
+          ],
+          ['fuzz'],
+          {
+            inputPrice: 10,
+            outputPrice: 50,
+            cacheWritePrice: 12.5,
             // 0.025x input on Fable 5.1 vs the standard 0.1x ($1 on Fable 5).
-            expect(result.cacheReadPrice).toBe(0.25);
-            expect(result.supportsAdaptiveReasoning).toBe(true);
-            expect(result.onlyAdaptiveReasoning).toBe(true);
-            expect(result.contextWindow).toBe(1000000);
-            expect(result.maxOutputTokens).toBe(128000);
-          }
-        }
-      });
-
-      it('resolves Sonnet 5 to adaptive-only pricing', () => {
-        for (const apiType of ['anthropic', 'claude-agent'] as const) {
-          const apiDef = createApiDef({ apiType });
-          for (const id of [
-            'claude-sonnet-5',
-            'claude-sonnet-5-20260601',
-            'anthropic.claude-sonnet-5',
-          ]) {
-            const result = getModelMetadataFor(apiDef, id);
-            expect(['exact', 'fuzz'], id).toContain(result.matchedMode);
-            expect(result.inputPrice).toBe(2);
-            expect(result.outputPrice).toBe(10);
-            expect(result.cacheReadPrice).toBe(0.2);
-            expect(result.contextWindow).toBe(1000000);
-            expect(result.maxOutputTokens).toBe(128000);
-            expect(result.supportsAdaptiveReasoning).toBe(true);
-            expect(result.onlyAdaptiveReasoning).toBe(true);
+            cacheReadPrice: 0.25,
+            supportsAdaptiveReasoning: true,
+            onlyAdaptiveReasoning: true,
+            contextWindow: 1000000,
+            maxOutputTokens: 128000,
+          },
+        ],
+        [
+          'Sonnet 5',
+          ['claude-sonnet-5', 'claude-sonnet-5-20260601', 'anthropic.claude-sonnet-5'],
+          ['exact', 'fuzz'],
+          {
+            inputPrice: 2,
+            outputPrice: 10,
+            cacheReadPrice: 0.2,
+            contextWindow: 1000000,
+            maxOutputTokens: 128000,
+            supportsAdaptiveReasoning: true,
+            onlyAdaptiveReasoning: true,
             // Thinks by default; `disabled` is its off switch
-            expect(result.thinkingOffType).toBe('disabled');
-          }
-        }
-      });
-
-      it('resolves Haiku 5.5 with its >100K prompt tier on both api types', () => {
-        for (const apiType of ['anthropic', 'claude-agent'] as const) {
-          const apiDef = createApiDef({ apiType });
-          for (const id of ['claude-haiku-5-5', 'anthropic.claude-haiku-5-5']) {
-            const result = getModelMetadataFor(apiDef, id);
-            expect(result.matchedMode).toBe('fuzz');
-            expect(result.inputPrice).toBe(0.1);
-            expect(result.outputPrice).toBe(0.5);
-            expect(result.cacheReadPrice).toBe(0.01);
-            expect(result.cacheWritePrice).toBe(0.125);
-            expect(result.contextPricingTiers).toEqual([
+            thinkingOffType: 'disabled',
+          },
+        ],
+        [
+          'Haiku 5.5 (>100K prompt tier)',
+          ['claude-haiku-5-5', 'anthropic.claude-haiku-5-5'],
+          ['fuzz'],
+          {
+            inputPrice: 0.1,
+            outputPrice: 0.5,
+            cacheReadPrice: 0.01,
+            cacheWritePrice: 0.125,
+            contextPricingTiers: [
               {
                 thresholdTokens: 100000,
                 inputPrice: 0.5,
@@ -424,34 +445,39 @@ describe('modelMetadata', () => {
                 cacheWritePrice: 0.625,
                 cacheReadPrice: 0.05,
               },
-            ]);
-            expect(result.contextWindow).toBe(1000000);
-            expect(result.maxOutputTokens).toBe(128000);
-            expect(result.onlyAdaptiveReasoning).toBe(true);
+            ],
+            contextWindow: 1000000,
+            maxOutputTokens: 128000,
+            onlyAdaptiveReasoning: true,
             // `disabled` is accepted at effort high or below
-            expect(result.thinkingOffType).toBe('disabled');
+            thinkingOffType: 'disabled',
+          },
+        ],
+        [
+          'Fable 5.2 / Mythos 5.2',
+          ['claude-fable-5-2', 'claude-mythos-5-2', 'anthropic.claude-fable-5-2'],
+          ['fuzz'],
+          {
+            inputPrice: 8,
+            outputPrice: 40,
+            cacheReadPrice: 0.2,
+            cacheWritePrice: 10,
+            reasoningMode: 'always',
+          },
+        ],
+      ] as Array<[string, string[], string[], Partial<Model>]>)(
+        'resolves %s on both anthropic and claude-agent api types',
+        (_label, ids, allowedModes, expected) => {
+          for (const apiType of ['anthropic', 'claude-agent'] as const) {
+            const apiDef = createApiDef({ apiType });
+            for (const id of ids) {
+              const result = getModelMetadataFor(apiDef, id);
+              expect(allowedModes, id).toContain(result.matchedMode);
+              expect(result, id).toMatchObject(expected);
+            }
           }
         }
-      });
-
-      it('resolves Fable 5.2 and Mythos 5.2 to their own lower price', () => {
-        for (const apiType of ['anthropic', 'claude-agent'] as const) {
-          const apiDef = createApiDef({ apiType });
-          for (const id of [
-            'claude-fable-5-2',
-            'claude-mythos-5-2',
-            'anthropic.claude-fable-5-2',
-          ]) {
-            const result = getModelMetadataFor(apiDef, id);
-            expect(result.matchedMode, id).toBe('fuzz');
-            expect(result.inputPrice).toBe(8);
-            expect(result.outputPrice).toBe(40);
-            expect(result.cacheReadPrice).toBe(0.2);
-            expect(result.cacheWritePrice).toBe(10);
-            expect(result.reasoningMode).toBe('always');
-          }
-        }
-      });
+      );
 
       it('lets a future Claude 5.x id reach its family catch-all instead of an older 5.0 entry', () => {
         const apiDef = createApiDef({ apiType: 'anthropic' });
@@ -487,21 +513,12 @@ describe('modelMetadata', () => {
         expect(sonnet46.onlyAdaptiveReasoning).toBeUndefined();
 
         const sonnet4 = getModelMetadataFor(apiDef, 'claude-sonnet-4-20250514');
-        expect(sonnet4.maxOutputTokens).toBe(16384);
+        expect(sonnet4.maxOutputTokens).toBe(64000);
         expect(sonnet4.onlyAdaptiveReasoning).toBeUndefined();
 
         const haiku45 = getModelMetadataFor(apiDef, 'claude-haiku-4-5-20250101');
         expect(haiku45.onlyAdaptiveReasoning).toBeUndefined();
         expect(haiku45.supportsAdaptiveReasoning).toBeUndefined();
-      });
-
-      it('prioritizes more specific fuzz matches', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        // gpt-5.2-codex should match the codex-specific entry, not base gpt-5.2
-        const result = getModelMetadataFor(apiDef, 'gpt-5.2-codex');
-
-        expect(result.matchedMode).toBe('exact'); // Has exact match
       });
 
       it('bills retired grok-4 slugs at the grok-4.3 rate they redirect to', () => {
@@ -513,14 +530,6 @@ describe('modelMetadata', () => {
           expect(result.outputPrice, id).toBe(2.5);
           expect(result.contextWindow, id).toBe(1000000);
         }
-      });
-
-      it('sends an unknown grok-4.x to the grok-4.7 catch-all', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'grok-4.8');
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(2.0);
-        expect(result.contextWindow).toBe(500000);
       });
 
       it('prices grok-4.20 aliases and grok-build at their current rates', () => {
@@ -544,15 +553,6 @@ describe('modelMetadata', () => {
         }
         // ...but grok-build-latest aliases grok-4.5
         expect(getModelMetadataFor(apiDef, 'grok-build-latest').inputPrice).toBe(2.0);
-      });
-
-      it('matches grok-3-mini with reasoning efforts', () => {
-        const apiDef = createApiDef({ apiType: 'responses_api' });
-        const result = getModelMetadataFor(apiDef, 'grok-3-mini');
-
-        expect(result.matchedMode).toBe('exact');
-        expect(result.reasoningMode).toBe('always');
-        expect(result.supportedReasoningEfforts).toEqual(['low', 'high']);
       });
 
       it('matches gpt-6-astra with its >272K context tier', () => {
@@ -583,11 +583,85 @@ describe('modelMetadata', () => {
         expect(dated.matchedMode).toBe('fuzz');
         expect(dated.inputPrice).toBe(10.0);
 
-        // Unknown future gpt-6* ids inherit the Astra profile via the
+        expect(getModelMetadataFor(apiDef, 'gpt-6-astra-law').inputPrice).toBe(10.0);
+        expect(getModelMetadataFor(apiDef, 'gpt-6-rosalind').inputPrice).toBe(10.0);
+      });
+
+      it('matches the GPT-6.2 pair and hands the gpt-6 catch-all to 6.2 Astra', () => {
+        const apiDef = createApiDef({ apiType: 'responses_api' });
+
+        const astra = getModelMetadataFor(apiDef, 'gpt-6.2-astra');
+        expect(astra.matchedMode).toBe('exact');
+        expect([
+          astra.inputPrice,
+          astra.outputPrice,
+          astra.cacheReadPrice,
+          astra.cacheWritePrice,
+        ]).toEqual([8.0, 40.0, 0.4, 10.0]);
+        expect(astra.contextPricingTiers).toEqual([
+          {
+            thresholdTokens: 272000,
+            inputPrice: 16.0,
+            cacheReadPrice: 0.8,
+            cacheWritePrice: 20.0,
+            outputPrice: 60.0,
+          },
+        ]);
+        expect(astra.reasoningMode).toBe('always');
+        expect(getModelMetadataFor(apiDef, 'gpt-6.2-astra-law').inputPrice).toBe(8.0);
+
+        const sol = getModelMetadataFor(apiDef, 'gpt-6.2-sol');
+        expect(sol.matchedMode).toBe('exact');
+        expect([sol.inputPrice, sol.outputPrice, sol.cacheReadPrice]).toEqual([2.0, 10.0, 0.1]);
+        expect(sol.contextPricingTiers?.[0].cacheReadPrice).toBe(0.2);
+        // Unlike gpt-6-sol, 6.2 Sol rejects `none`.
+        expect(sol.reasoningMode).toBe('always');
+        expect(sol.supportedReasoningEfforts).not.toContain('none');
+        expect(getModelMetadataFor(apiDef, 'gpt-6.2-sol-2026-11-17').cacheReadPrice).toBe(0.1);
+
+        // Unknown future gpt-6* ids inherit the newest Astra profile via the
         // low-specificity catch-all (reported as a plain fuzz match).
         const future = getModelMetadataFor(apiDef, 'gpt-6-mini');
         expect(future.matchedMode).toBe('fuzz');
-        expect(future.inputPrice).toBe(10.0);
+        expect(future.inputPrice).toBe(8.0);
+      });
+
+      it('prices the trusted-access models on their own rows', () => {
+        const apiDef = createApiDef({ apiType: 'responses_api' });
+        const price = (id: string) => {
+          const m = getModelMetadataFor(apiDef, id);
+          return [m.inputPrice, m.outputPrice, m.cacheReadPrice];
+        };
+
+        expect(price('gpt-6-cyber')).toEqual([20.0, 100.0, 2.0]);
+        expect(
+          getModelMetadataFor(apiDef, 'gpt-6-cyber').contextPricingTiers?.[0].outputPrice
+        ).toBe(150.0);
+        expect(price('gpt-5.6-cyber')).toEqual([12.5, 75.0, 1.25]);
+        expect(getModelMetadataFor(apiDef, 'gpt-5.6-cyber').contextWindow).toBe(400000);
+        expect(price('gpt-5.5-cyber-preview')).toEqual([12.5, 75.0, 1.25]);
+        expect(price('gpt-rosalind-research')).toEqual([5.0, 25.0, 0.5]);
+        expect(price('gpt-rosalind-discovery')).toEqual([5.0, 25.0, 0.5]);
+      });
+
+      it('records the published limits of older OpenAI models', () => {
+        const apiDef = createApiDef({ apiType: 'chatgpt' });
+        const limits = (id: string) => {
+          const m = getModelMetadataFor(apiDef, id);
+          return [m.contextWindow, m.maxOutputTokens];
+        };
+
+        expect(limits('gpt-5')).toEqual([400000, 128000]);
+        expect(limits('gpt-5-mini')).toEqual([400000, 128000]);
+        expect(limits('gpt-5.2')).toEqual([400000, 128000]);
+        expect(limits('gpt-5-pro')).toEqual([400000, 272000]);
+        expect(limits('gpt-4.1')).toEqual([1047576, 32768]);
+        expect(limits('gpt-4.1-mini-2025-04-14')).toEqual([1047576, 32768]);
+        expect(limits('o3')).toEqual([200000, 100000]);
+        // The gpt-4 catch-all keeps GPT-4.1 prices without its 1M window.
+        const turbo = getModelMetadataFor(apiDef, 'gpt-4-turbo');
+        expect([turbo.inputPrice, turbo.contextWindow]).toEqual([2.0, 128000]);
+        expect(getModelMetadataFor(apiDef, 'gpt-4o-2024-11-20').inputPrice).toBe(2.5);
       });
 
       it('gives gpt-6 Sol and Luna their own entries instead of Astra pricing', () => {
@@ -618,7 +692,7 @@ describe('modelMetadata', () => {
         expect(luna.outputPrice).toBe(0.5);
         expect(luna.cacheReadPrice).toBe(0.01);
 
-        // Astra keeps the family catch-all, so it is unaffected
+        // Astra has its own entry, so it is unaffected
         expect(getModelMetadataFor(apiDef, 'gpt-6-astra').inputPrice).toBe(10.0);
       });
 
@@ -814,18 +888,6 @@ describe('modelMetadata', () => {
         }
       });
 
-      it('routes the gpt-5.6 alias to Sol pricing', () => {
-        const apiDef = createApiDef({ apiType: 'responses_api' });
-        const result = getModelMetadataFor(apiDef, 'gpt-5.6');
-
-        expect(result.matchedMode).toBe('exact');
-        expect(result.inputPrice).toBe(4.0);
-        expect(result.cacheReadPrice).toBe(0.4);
-        expect(result.cacheWritePrice).toBe(5.0);
-        expect(result.outputPrice).toBe(20.0);
-        expect(result.supportedReasoningEfforts).toContain('max');
-      });
-
       it('disambiguates gpt-5.6 Terra/Luna from the bare gpt-5.6 prefix', () => {
         const apiDef = createApiDef({ apiType: 'chatgpt' });
 
@@ -841,22 +903,6 @@ describe('modelMetadata', () => {
         // Dated bare snapshot still routes to Sol via prefix fuzz
         const datedSol = getModelMetadataFor(apiDef, 'gpt-5.6-2026-06-25');
         expect(datedSol.inputPrice).toBe(4.0);
-      });
-
-      it('matches grok-4.5 over the shorter grok-4 prefix', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const exact = getModelMetadataFor(apiDef, 'grok-4.5');
-        expect(exact.matchedMode).toBe('exact');
-        expect(exact.inputPrice).toBe(2.0);
-        expect(exact.cacheReadPrice).toBe(0.3);
-        expect(exact.outputPrice).toBe(6.0);
-        expect(exact.contextWindow).toBe(500000);
-        expect(exact.supportedReasoningEfforts).toEqual(['low', 'medium', 'high']);
-
-        const dated = getModelMetadataFor(apiDef, 'grok-4.5-0715');
-        expect(dated.matchedMode).toBe('fuzz');
-        expect(dated.inputPrice).toBe(2.0);
       });
 
       it('matches doubao-seed-2-1-pro with cache pricing', () => {
@@ -891,55 +937,238 @@ describe('modelMetadata', () => {
         expect(getModelMetadataFor(apiDef, 'doubao-seed-evolving').inputPrice).toBeCloseTo(6 / 7.3);
         expect(getModelMetadataFor(apiDef, 'ernie-5.1').inputPrice).toBeCloseTo(4 / 7.3);
       });
+
+      it('gives the first Seed 2.1 Pro snapshot its 256K window', () => {
+        const apiDef = createApiDef({ apiType: 'chatgpt' });
+        const first = getModelMetadataFor(apiDef, 'doubao-seed-2-1-pro-260628');
+        expect(first.contextWindow).toBe(256000);
+        expect(first.inputPrice).toBeCloseTo(6 / 7.3);
+        expect(getModelMetadataFor(apiDef, 'doubao-seed-2-1-pro-260915').contextWindow).toBe(
+          1024000
+        );
+      });
+
+      it('matches the ERNIE 5.5 Flash preview and ERNIE-Light-DT', () => {
+        const apiDef = createApiDef({ apiType: 'chatgpt' });
+        const flash = getModelMetadataFor(apiDef, 'ernie-5.5-flash-preview');
+        expect(flash.inputPrice).toBeCloseTo(1 / 7.3);
+        expect(flash.cacheReadPrice).toBeCloseTo(0.1 / 7.3);
+        expect(flash.outputPrice).toBeCloseTo(4 / 7.3);
+        expect(flash.reasoningMode).toBe('always');
+        expect(flash.supportedReasoningEfforts).toEqual([]);
+
+        const light = getModelMetadataFor(apiDef, 'ernie-light-dt-1.0');
+        expect(light.inputPrice).toBeCloseTo(8 / 7.3);
+        expect(light.outputPrice).toBeCloseTo(28 / 7.3);
+        expect(light.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
+        expect(getModelMetadataFor(apiDef, 'ernie-5.1').maxOutputTokens).toBe(64000);
+      });
     });
 
     describe('Chinese open models (Qwen / Kimi / GLM)', () => {
-      it('matches Qwen 3.8 Max with input/cache/output pricing', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'qwen3.8-max');
+      it.each([
+        [
+          'qwen3.8-max',
+          'chatgpt',
+          {
+            matchedMode: 'fuzz',
+            inputPrice: 2.0,
+            cacheReadPrice: 0.25,
+            outputPrice: 6.0,
+            reasoningDialect: 'enable-thinking',
+            supportedReasoningEfforts: ['low', 'medium', 'xhigh'],
+          },
+        ],
+        [
+          'qwen3.8-flash',
+          'chatgpt',
+          {
+            inputPrice: 0.15,
+            cacheReadPrice: 0.016,
+            outputPrice: 0.47,
+            reasoningDialect: 'enable-thinking',
+            supportedReasoningEfforts: ['low', 'medium', 'xhigh'],
+          },
+        ],
+        [
+          'qwen3.7-max',
+          'chatgpt',
+          {
+            matchedMode: 'fuzz',
+            inputPrice: 2.5,
+            cacheReadPrice: 0.5,
+            outputPrice: 7.5,
+            reasoningDialect: 'enable-thinking',
+          },
+        ],
+        [
+          'qwen3.6-plus',
+          'chatgpt',
+          {
+            inputPrice: 0.5,
+            outputPrice: 3.0,
+            cacheReadPrice: 0.05,
+            cacheWritePrice: 0.625,
+            maxOutputTokens: 65536,
+          },
+        ],
+        [
+          'qwen4-max',
+          'responses_api',
+          {
+            inputPrice: 1.5,
+            cacheReadPrice: 0.075,
+            cacheWritePrice: 1.875,
+            outputPrice: 4.5,
+            contextPricingTiers: undefined,
+            supportedReasoningEfforts: ['low', 'high', 'xhigh'],
+            reasoningDialect: 'enable-thinking',
+          },
+        ],
+        ['qwen3.8-27b', 'responses_api', { cacheReadPrice: 0.1 }],
+        ['qwen3.7-plus', 'chatgpt', { supportedReasoningEfforts: [] }],
+        ['kimi-k2.7-code', 'chatgpt', { inputPrice: 0.95, outputPrice: 4.0 }],
+        [
+          'kimi-k2.7-code-highspeed',
+          'chatgpt',
+          { inputPrice: 1.9, outputPrice: 8.0, contextWindow: 262144 },
+        ],
+        [
+          'kimi-k3',
+          'chatgpt',
+          {
+            inputPrice: 3.0,
+            cacheReadPrice: 0.3,
+            outputPrice: 15.0,
+            contextWindow: 1048576,
+            reasoningMode: 'always',
+            supportedReasoningEfforts: ['low', 'high', 'max'],
+          },
+        ],
+        ['k3', 'chatgpt', { matchedMode: 'exact', inputPrice: 3.0 }],
+        [
+          'kimi-k3-256k',
+          'chatgpt',
+          {
+            inputPrice: 3.0,
+            cacheReadPrice: 0.3,
+            outputPrice: 15.0,
+            contextWindow: 262144,
+            reasoningMode: 'always',
+            supportedReasoningEfforts: ['low', 'high', 'max'],
+          },
+        ],
+        ['k3-256k', 'chatgpt', { matchedMode: 'exact', contextWindow: 262144 }],
+        [
+          'kimi-k3.1-pro',
+          'chatgpt',
+          {
+            inputPrice: 2.0,
+            cacheReadPrice: 0.2,
+            outputPrice: 10.0,
+            contextWindow: 1048576,
+            reasoningMode: 'always',
+            supportedReasoningEfforts: ['low', 'high', 'max'],
+            reasoningDialect: undefined,
+          },
+        ],
+        [
+          'kimi-k3.1-pro-highspeed',
+          'chatgpt',
+          { inputPrice: 4.0, cacheReadPrice: 0.2, outputPrice: 20.0, contextWindow: 1048576 },
+        ],
+        [
+          'kimi-k2.5-20260101',
+          'chatgpt',
+          { matchedMode: 'fuzz', inputPrice: 0.6, cacheReadPrice: 0.1, outputPrice: 3.0 },
+        ],
+        [
+          'glm-5.3-flash',
+          'chatgpt',
+          {
+            matchedMode: 'fuzz',
+            inputPrice: 0.15,
+            cacheReadPrice: 0.03,
+            outputPrice: 0.5,
+            contextWindow: 1048576,
+            maxOutputTokens: 131072,
+            // thinking.type only supports `enabled` on this model.
+            reasoningMode: 'always',
+            reasoningDialect: 'thinking-object',
+          },
+        ],
+        [
+          'glm-5.3',
+          'chatgpt',
+          {
+            inputPrice: 1.4,
+            cacheReadPrice: 0.26,
+            outputPrice: 4.4,
+            contextWindow: 1048576,
+            reasoningMode: 'always',
+            supportedReasoningEfforts: ['low', 'high', 'max'],
+            reasoningHistoryParam: 'clear_thinking',
+          },
+        ],
+        [
+          'glm-5.3-flashx',
+          'chatgpt',
+          { inputPrice: 0.37, cacheReadPrice: 0.075, outputPrice: 1.25, reasoningMode: 'always' },
+        ],
+        [
+          'glm-5.2',
+          'chatgpt',
+          {
+            inputPrice: 1.4,
+            outputPrice: 4.4,
+            contextWindow: 1048576,
+            maxOutputTokens: 131072,
+            reasoningMode: 'optional',
+            supportedReasoningEfforts: ['high', 'max'],
+          },
+        ],
+        [
+          'glm-5.1',
+          'chatgpt',
+          { contextWindow: 200000, maxOutputTokens: 131072, supportedReasoningEfforts: [] },
+        ],
+        ['glm-5', 'chatgpt', { inputPrice: 1.0, outputPrice: 3.2 }],
+        ['glm-4.6', 'chatgpt', { contextWindow: 200000, maxOutputTokens: 131072 }],
+        ['glm-4.5', 'chatgpt', { inputPrice: 0.6 }],
+        ['glm-4.5-air', 'chatgpt', { inputPrice: 0.2 }],
+        ['glm-4.5-airx', 'chatgpt', { inputPrice: 1.1 }],
+        ['glm-4.5-x', 'chatgpt', { inputPrice: 2.2 }],
+        ['glm-4.5-flash', 'chatgpt', { inputPrice: 0, outputPrice: 0 }],
+        ['glm-4.7', 'chatgpt', { inputPrice: 0.6 }],
+        [
+          'glm-4.7-flash',
+          'chatgpt',
+          { inputPrice: 0, outputPrice: 0, contextWindow: undefined, maxOutputTokens: undefined },
+        ],
+        ['glm-4.7-flashx', 'chatgpt', { inputPrice: 0.07, outputPrice: 0.4 }],
+        [
+          'glm-4-32b-0414-128k',
+          'chatgpt',
+          {
+            inputPrice: 0.1,
+            outputPrice: 0.1,
+            cacheReadPrice: undefined,
+            contextWindow: 131072,
+            reasoningMode: 'none',
+            reasoningDialect: 'openai',
+          },
+        ],
+      ] as Array<[string, APIDefinition['apiType'], Partial<Model>]>)(
+        'matches %s metadata on %s',
+        (modelId, apiType, expected) => {
+          const apiDef = createApiDef({ apiType });
+          const result = getModelMetadataFor(apiDef, modelId);
 
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(2.0);
-        expect(result.cacheReadPrice).toBe(0.25);
-        expect(result.outputPrice).toBe(6.0);
-        expect(result.reasoningDialect).toBe('enable-thinking');
-        expect(result.supportedReasoningEfforts).toEqual(['low', 'medium', 'xhigh']);
-      });
-
-      it('matches Qwen 3.8 Flash with its Responses effort ladder', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'qwen3.8-flash');
-
-        expect([result.inputPrice, result.cacheReadPrice, result.outputPrice]).toEqual([
-          0.15, 0.016, 0.47,
-        ]);
-        expect(result.reasoningDialect).toBe('enable-thinking');
-        expect(result.supportedReasoningEfforts).toEqual(['low', 'medium', 'xhigh']);
-        // Earlier 3.x models have no ladder
-        expect(getModelMetadataFor(apiDef, 'qwen3.7-plus').supportedReasoningEfforts).toEqual([]);
-      });
-
-      it('matches Qwen 3.7 Max with input/cache/output pricing', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'qwen3.7-max');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(2.5);
-        expect(result.cacheReadPrice).toBe(0.5);
-        expect(result.outputPrice).toBe(7.5);
-        expect(result.reasoningDialect).toBe('enable-thinking');
-      });
-
-      it('prices Qwen 3.6 Plus caching at the explicit-cache rates', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'qwen3.6-plus');
-
-        expect(result.inputPrice).toBe(0.5);
-        expect(result.outputPrice).toBe(3.0);
-        expect(result.cacheReadPrice).toBe(0.05);
-        expect(result.cacheWritePrice).toBe(0.625);
-        expect(result.maxOutputTokens).toBe(65536);
-      });
+          for (const [key, value] of Object.entries(expected)) {
+            expect(result[key as keyof Model], `${modelId}.${key}`).toEqual(value);
+          }
+        }
+      );
 
       it('gives Qwen 3.7 Flash three prompt-length tiers', () => {
         const apiDef = createApiDef({ apiType: 'chatgpt' });
@@ -959,76 +1188,29 @@ describe('modelMetadata', () => {
         expect(result.cacheReadPrice).toBe(0.08);
         expect(result.outputPrice).toBe(1.6);
         expect(result.contextPricingTiers).toEqual([
-          { thresholdTokens: 262144, inputPrice: 1.2, cacheReadPrice: 0.24, outputPrice: 4.8 },
+          { thresholdTokens: 256000, inputPrice: 1.2, cacheReadPrice: 0.24, outputPrice: 4.8 },
         ]);
+        expect(result.contextWindow).toBe(1000000);
+        expect(result.maxOutputTokens).toBe(131072);
 
         expect(calculateCost(result, 100_000, 0)).toBeCloseTo(0.04);
         // Over 256K every token bills at the high tier
         expect(calculateCost(result, 1_000_000, 0)).toBeCloseTo(1.2);
       });
 
-      it('disambiguates kimi-k2.7-code from kimi-k2.7-code-highspeed by specificity', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const code = getModelMetadataFor(apiDef, 'kimi-k2.7-code');
-        expect(code.inputPrice).toBe(0.95);
-        expect(code.outputPrice).toBe(4.0);
-
-        const highspeed = getModelMetadataFor(apiDef, 'kimi-k2.7-code-highspeed');
-        expect(highspeed.inputPrice).toBe(1.9);
-        expect(highspeed.outputPrice).toBe(8.0);
-        expect(highspeed.contextWindow).toBe(262144);
-      });
-
-      it('matches kimi-k3 via prefix and the bare k3 alias exactly', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const k3 = getModelMetadataFor(apiDef, 'kimi-k3');
-        expect(k3.inputPrice).toBe(3.0);
-        expect(k3.cacheReadPrice).toBe(0.3);
-        expect(k3.outputPrice).toBe(15.0);
-        expect(k3.contextWindow).toBe(1048576);
-        expect(k3.reasoningMode).toBe('always');
-        expect(k3.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
-
-        const alias = getModelMetadataFor(apiDef, 'k3');
-        expect(alias.matchedMode).toBe('exact');
-        expect(alias.inputPrice).toBe(3.0);
-      });
-
-      it('disambiguates kimi-k3-256k from kimi-k3 by specificity', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const k3_256k = getModelMetadataFor(apiDef, 'kimi-k3-256k');
-        expect(k3_256k.inputPrice).toBe(3.0);
-        expect(k3_256k.cacheReadPrice).toBe(0.3);
-        expect(k3_256k.outputPrice).toBe(15.0);
-        expect(k3_256k.contextWindow).toBe(262144);
-        expect(k3_256k.reasoningMode).toBe('always');
-        expect(k3_256k.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
-
-        const alias = getModelMetadataFor(apiDef, 'k3-256k');
-        expect(alias.matchedMode).toBe('exact');
-        expect(alias.contextWindow).toBe(262144);
-      });
-
-      it('keeps kimi-k3.1-pro and its highspeed tier off the kimi-k3 prefix', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const pro = getModelMetadataFor(apiDef, 'kimi-k3.1-pro');
-        expect(pro.inputPrice).toBe(2.0);
-        expect(pro.cacheReadPrice).toBe(0.2);
-        expect(pro.outputPrice).toBe(10.0);
-        expect(pro.contextWindow).toBe(1048576);
-        expect(pro.reasoningMode).toBe('always');
-        expect(pro.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
-        expect(pro.reasoningDialect).toBeUndefined();
-
-        const highspeed = getModelMetadataFor(apiDef, 'kimi-k3.1-pro-highspeed');
-        expect(highspeed.inputPrice).toBe(4.0);
-        expect(highspeed.cacheReadPrice).toBe(0.2);
-        expect(highspeed.outputPrice).toBe(20.0);
-        expect(highspeed.contextWindow).toBe(1048576);
+      it('keeps grok-4.20 non-reasoning aliases off the always-reasoning entry', () => {
+        const apiDef = createApiDef({ apiType: 'responses_api' });
+        for (const id of [
+          'grok-4.20-0309-non-reasoning',
+          'grok-4.20-non-reasoning-latest',
+          'grok-4.20-non-reasoning-gv2',
+          'grok-4.20-experimental-beta-non-reasoning-latest',
+        ]) {
+          expect(getModelMetadataFor(apiDef, id).reasoningMode).toBe('none');
+        }
+        expect(getModelMetadataFor(apiDef, 'grok-4.20-0309-reasoning').reasoningMode).toBe(
+          'always'
+        );
       });
 
       it('gives Kimi K2.x the thinking object, keep only on K2.6', () => {
@@ -1095,105 +1277,6 @@ describe('modelMetadata', () => {
         const pro = getModelMetadataFor(apiDef, 'deepseek-v4-pro');
         expect([pro.inputPrice, pro.cacheReadPrice, pro.outputPrice]).toEqual([1.32, 0.044, 3.96]);
         expect(pro.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
-      });
-
-      it('matches kimi-k2.5 and a dated kimi snapshot via prefix', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'kimi-k2.5-20260101');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(0.6);
-        expect(result.cacheReadPrice).toBe(0.1);
-        expect(result.outputPrice).toBe(3.0);
-      });
-
-      it('matches glm-5.3-flash at list price without hitting the glm-5 base entry', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'glm-5.3-flash');
-
-        expect(result.matchedMode).toBe('fuzz');
-        expect(result.inputPrice).toBe(0.15);
-        expect(result.cacheReadPrice).toBe(0.03);
-        expect(result.outputPrice).toBe(0.5);
-        expect(result.contextWindow).toBe(1048576);
-        expect(result.maxOutputTokens).toBe(131072);
-        // thinking.type only supports `enabled` on this model.
-        expect(result.reasoningMode).toBe('always');
-        expect(result.reasoningDialect).toBe('thinking-object');
-      });
-
-      it('gives glm-5.3 and glm-5.3-flashx their own entries', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const glm53 = getModelMetadataFor(apiDef, 'glm-5.3');
-        expect([glm53.inputPrice, glm53.cacheReadPrice, glm53.outputPrice]).toEqual([
-          1.4, 0.26, 4.4,
-        ]);
-        expect(glm53.contextWindow).toBe(1048576);
-        expect(glm53.reasoningMode).toBe('always');
-        expect(glm53.supportedReasoningEfforts).toEqual(['low', 'high', 'max']);
-        expect(glm53.reasoningHistoryParam).toBe('clear_thinking');
-
-        const flashx = getModelMetadataFor(apiDef, 'glm-5.3-flashx');
-        expect([flashx.inputPrice, flashx.cacheReadPrice, flashx.outputPrice]).toEqual([
-          0.37, 0.075, 1.25,
-        ]);
-        expect(flashx.reasoningMode).toBe('always');
-      });
-
-      it('matches GLM-5.2 and disambiguates from glm-5 base', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const glm52 = getModelMetadataFor(apiDef, 'glm-5.2');
-        expect(glm52.inputPrice).toBe(1.4);
-        expect(glm52.outputPrice).toBe(4.4);
-        expect(glm52.reasoningMode).toBe('optional');
-        expect(glm52.supportedReasoningEfforts).toEqual(['high', 'max']);
-        // Effort arrived with 5.2
-        expect(getModelMetadataFor(apiDef, 'glm-5.1').supportedReasoningEfforts).toEqual([]);
-
-        const glm5 = getModelMetadataFor(apiDef, 'glm-5');
-        expect(glm5.inputPrice).toBe(1.0);
-        expect(glm5.outputPrice).toBe(3.2);
-      });
-
-      it('disambiguates GLM-4.5 air/airx/x/flash/base via specificity', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        expect(getModelMetadataFor(apiDef, 'glm-4.5').inputPrice).toBe(0.6);
-        expect(getModelMetadataFor(apiDef, 'glm-4.5-air').inputPrice).toBe(0.2);
-        expect(getModelMetadataFor(apiDef, 'glm-4.5-airx').inputPrice).toBe(1.1);
-        expect(getModelMetadataFor(apiDef, 'glm-4.5-x').inputPrice).toBe(2.2);
-
-        const flash = getModelMetadataFor(apiDef, 'glm-4.5-flash');
-        expect(flash.inputPrice).toBe(0);
-        expect(flash.outputPrice).toBe(0);
-      });
-
-      it('disambiguates GLM-4.7 flash/flashx/base (flash is free, flashx is not)', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-
-        const flash = getModelMetadataFor(apiDef, 'glm-4.7-flash');
-        expect(flash.inputPrice).toBe(0);
-        expect(flash.outputPrice).toBe(0);
-
-        const flashx = getModelMetadataFor(apiDef, 'glm-4.7-flashx');
-        expect(flashx.inputPrice).toBe(0.07);
-        expect(flashx.outputPrice).toBe(0.4);
-
-        expect(getModelMetadataFor(apiDef, 'glm-4.7').inputPrice).toBe(0.6);
-      });
-
-      it('matches GLM-4-32B-0414 as a non-thinking model with 128K context', () => {
-        const apiDef = createApiDef({ apiType: 'chatgpt' });
-        const result = getModelMetadataFor(apiDef, 'glm-4-32b-0414-128k');
-
-        expect(result.inputPrice).toBe(0.1);
-        expect(result.outputPrice).toBe(0.1);
-        expect(result.cacheReadPrice).toBeUndefined();
-        expect(result.contextWindow).toBe(131072);
-        expect(result.reasoningMode).toBe('none');
-        expect(result.reasoningDialect).toBe('openai');
       });
 
       it('does not match these models for the google api type', () => {

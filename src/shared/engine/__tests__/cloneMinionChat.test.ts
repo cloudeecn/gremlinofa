@@ -323,6 +323,31 @@ describe('cloneMinionChatToChat', () => {
     expect(notes.some(n => n.includes('written by a human operator'))).toBe(true);
   });
 
+  it('carries over the agy model and sets agyForkFromSessionId for lazy session fork', async () => {
+    await seed(
+      minionChat({
+        agySessionId: 'agy-sess',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash-low',
+      }),
+      [userMsg('hi'), assistantMsg('done', { at: '2024-01-01T00:05:00Z', toolCalls: [returnCall] })]
+    );
+    const { chat, notes } = await cloneMinionChatToChat(storage, 'minion-chat-1');
+    expect(chat).toMatchObject({
+      apiDefinitionId: 'api_agy',
+      modelId: 'gemini-3.8-flash-low',
+      agyForkFromSessionId: 'agy-sess',
+    });
+    expect(chat.agySessionId).toBeUndefined();
+    expect(chat.agyUnavailable).toBeUndefined();
+    // Like claude-agent, agy owns its tool loop so no synthetic closure user turn is appended.
+    const copied = await storage.getMessages(chat.id);
+    expect(copied).toHaveLength(2);
+    expect(notes.some(n => n.includes('agy session carried over') && n.includes('1.5.23'))).toBe(
+      true
+    );
+  });
+
   it('adds no remote note for an LLM minion', async () => {
     await seed(minionChat(), [userMsg('hi')]);
     const { notes } = await cloneMinionChatToChat(storage, 'minion-chat-1');

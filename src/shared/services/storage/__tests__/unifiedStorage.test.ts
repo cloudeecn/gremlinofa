@@ -359,6 +359,72 @@ describe('UnifiedStorage', () => {
       expect(result[1].id).toBe('chat-1');
     });
 
+    describe('getChatsPage', () => {
+      const saveChats = async (count: number) => {
+        for (let i = 1; i <= count; i++) {
+          await storage.saveChat(
+            createTestChat({ id: `chat-${i}`, lastModifiedAt: new Date(Date.UTC(2024, 0, i)) })
+          );
+        }
+      };
+      const readAllPages = async (limit: number) => {
+        const ids: string[] = [];
+        let before: { timestamp: string; id: string } | undefined;
+        do {
+          const page = await storage.getChatsPage('test-project-1', { limit, before });
+          ids.push(...page.chats.map(chat => chat.id));
+          before = page.nextCursor;
+        } while (before);
+        return ids;
+      };
+
+      it('returns the newest chats with Date fields and a cursor for the rest', async () => {
+        await saveChats(3);
+
+        const page = await storage.getChatsPage('test-project-1', { limit: 2 });
+
+        expect(page.chats.map(chat => chat.id)).toEqual(['chat-3', 'chat-2']);
+        expect(page.chats[0].lastModifiedAt).toEqual(new Date(Date.UTC(2024, 0, 3)));
+        expect(page.chats[0].createdAt).toBeInstanceOf(Date);
+        expect(page.nextCursor).toEqual({ timestamp: '2024-01-02T00:00:00.000Z', id: 'chat-2' });
+      });
+
+      it('walks every chat once and ends without a cursor', async () => {
+        await saveChats(5);
+
+        expect(await readAllPages(2)).toEqual(['chat-5', 'chat-4', 'chat-3', 'chat-2', 'chat-1']);
+        expect((await storage.getChatsPage('test-project-1', { limit: 10 })).nextCursor).toBe(
+          undefined
+        );
+      });
+
+      it('keeps paging past a chat that fails to decrypt', async () => {
+        await saveChats(4);
+        await adapter.save('chats', 'chat-3', 'not-a-ciphertext', {
+          parentId: 'test-project-1',
+          timestamp: '2024-01-03T00:00:00.000Z',
+        });
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+
+        expect(await readAllPages(2)).toEqual(['chat-4', 'chat-2', 'chat-1']);
+      });
+
+      it('treats rows without ids as the complete list', async () => {
+        await saveChats(3);
+        // A storage-backend older than paging ignores `limit` and sends no ids
+        vi.mocked(adapter.query).mockImplementationOnce(async () =>
+          (await adapter.query('chats', { parentId: 'test-project-1', limit: 50 })).map(
+            (row: { encryptedData: string }) => ({ encryptedData: row.encryptedData })
+          )
+        );
+
+        const page = await storage.getChatsPage('test-project-1', { limit: 2 });
+
+        expect(page.chats).toHaveLength(3);
+        expect(page.nextCursor).toBeUndefined();
+      });
+    });
+
     it('should delete chat and cascade to messages', async () => {
       const chat = createTestChat();
       await storage.saveChat(chat);
@@ -428,6 +494,90 @@ describe('UnifiedStorage', () => {
       expect(messages[0].content.content).toBe('First message');
       // The fork counts its own messages, not the source's
       expect(cloned!.messageCount).toBe(1);
+    });
+
+    it('tip-cloning an agy chat preserves the model and sets agyForkFromSessionId', async () => {
+      const chat = createTestChat({
+        agySessionId: 'agy-sess',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash-low',
+      });
+      await storage.saveChat(chat);
+      await storage.saveMessage(chat.id, createTestMessage());
+
+      const cloned = await storage.cloneChat(chat.id, chat.projectId);
+
+      expect(cloned).toMatchObject({
+        agyForkFromSessionId: 'agy-sess',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash-low',
+      });
+      expect(cloned!.agySessionId).toBeUndefined();
+      expect(cloned!.agyUnavailable).toBeUndefined();
+      const stored = await storage.getChat(cloned!.id);
+      expect(stored!.agySessionId).toBeUndefined();
+      expect(stored!.agyForkFromSessionId).toBe('agy-sess');
+      expect(stored!.agyUnavailable).toBeUndefined();
+      // The source keeps its session.
+      expect((await storage.getChat(chat.id))!.agySessionId).toBe('agy-sess');
+    });
+
+    it('tip-cloning an un-sent lazy-forked agy chat forwards agyForkFromSessionId', async () => {
+      const chat = createTestChat({
+        id: 'lazy-clone',
+        agyForkFromSessionId: 'agy-root',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash',
+      });
+      await storage.saveChat(chat);
+      await storage.saveMessage(chat.id, createTestMessage());
+
+      const again = await storage.cloneChat(chat.id, chat.projectId);
+
+      expect(again).toMatchObject({
+        agyForkFromSessionId: 'agy-root',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash',
+      });
+      expect(again!.agySessionId).toBeUndefined();
+      expect(again!.agyUnavailable).toBeUndefined();
+    });
+
+    it('mid-history forking an agy chat drops the session/model and sets agyUnavailable', async () => {
+      const chat = createTestChat({
+        id: 'agy-mid-fork',
+        agySessionId: 'agy-sess',
+        apiDefinitionId: 'api_agy',
+        modelId: 'gemini-3.8-flash-low',
+      });
+      await storage.saveChat(chat);
+      await storage.saveMessage(
+        chat.id,
+        createTestMessage({ id: 'msg-1', timestamp: new Date('2024-01-01') })
+      );
+      await storage.saveMessage(
+        chat.id,
+        createTestMessage({ id: 'msg-2', timestamp: new Date('2024-01-02') })
+      );
+
+      const forked = await storage.cloneChat(chat.id, chat.projectId, 'msg-2');
+
+      expect(forked).toMatchObject({ agyUnavailable: true, apiDefinitionId: null, modelId: null });
+      expect(forked!.agySessionId).toBeUndefined();
+      expect(forked!.agyForkFromSessionId).toBeUndefined();
+      const stored = await storage.getChat(forked!.id);
+      expect(stored!.agyUnavailable).toBe(true);
+      expect(stored!.agySessionId).toBeUndefined();
+      expect(stored!.agyForkFromSessionId).toBeUndefined();
+      // The source keeps its session.
+      expect((await storage.getChat(chat.id))!.agySessionId).toBe('agy-sess');
+    });
+
+    it('keeps the bar on a clone of a clone, and the model on a non-agy chat', async () => {
+      const barred = createTestChat({ id: 'barred', agyUnavailable: true, modelId: 'gpt-x' });
+      await storage.saveChat(barred);
+      const again = await storage.cloneChat(barred.id, barred.projectId);
+      expect(again).toMatchObject({ agyUnavailable: true, modelId: 'gpt-x' });
     });
   });
 

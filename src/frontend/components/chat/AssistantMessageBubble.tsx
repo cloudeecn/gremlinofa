@@ -8,9 +8,11 @@ import AssistantGroups from './AssistantGroups';
 import ClaudeAgentDebugModal from './ClaudeAgentDebugModal';
 import StopReasonBadge from './StopReasonBadge';
 import MessageInfoBar, { INFO_BAR_BUTTON } from './MessageInfoBar';
+import MessageInspectButtons from './MessageInspectButtons';
 
 export default function AssistantMessageBubble({
   message,
+  chatId,
   onAction,
   onDeleteMessage,
   disableMath,
@@ -72,12 +74,7 @@ export default function AssistantMessageBubble({
         }
         actions={
           <>
-            <CopyButton
-              getText={() => JSON.stringify(message, null, 2)}
-              label="🔍"
-              title="Copy message JSON"
-              className={`${INFO_BAR_BUTTON} hover:text-gray-700`}
-            />
+            <MessageInspectButtons message={message} chatId={chatId} />
             {claudeAgentUuid && (
               <button
                 onClick={() => setShowAgentDebug(true)}

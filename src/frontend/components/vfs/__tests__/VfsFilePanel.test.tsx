@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import VfsFilePanel from '../VfsFilePanel';
 import type { VfsAdapter } from '../../../../shared/protocol/types/vfs';
 
@@ -62,6 +62,7 @@ function renderPanel(props: Partial<Parameters<typeof VfsFilePanel>[0]> = {}) {
 
 const tab = (name: string) => screen.getByRole('button', { name: new RegExp(`^${name}`) });
 const editor = () => screen.getByRole('textbox', { name: 'File content' });
+const flush = () => act(async () => {});
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -159,17 +160,19 @@ describe('VfsFilePanel', () => {
       renderPanel();
       await screen.findByText('hello');
 
-      fireEvent.click(screen.getByRole('button', { name: /Drop old versions/ }));
-      await waitFor(() => expect(adapter.dropOldVersions).toHaveBeenCalledWith('file_1', 10));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Drop old versions/ }));
+      });
+      expect(adapter.dropOldVersions).toHaveBeenCalledWith('file_1', 10);
       expect(alerts.showDestructiveConfirm.mock.calls[0][1]).toMatch(/2 oldest stored versions/);
-      await waitFor(() => expect(adapter.readFileWithMeta).toHaveBeenCalledTimes(2));
+      expect(adapter.readFileWithMeta).toHaveBeenCalledTimes(2);
     });
   });
 
   describe('editing', () => {
     it('keeps the draft across tab switches and marks the Edit tab', async () => {
       renderPanel();
-      await screen.findByText('hello');
+      await flush();
 
       fireEvent.click(tab('Edit'));
       fireEvent.change(editor(), { target: { value: 'hello world' } });
@@ -183,7 +186,8 @@ describe('VfsFilePanel', () => {
 
     it('saves, reloads and returns to the rendered view', async () => {
       renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
 
       fireEvent.change(editor(), { target: { value: 'saved text' } });
       adapter.readFileWithMeta.mockResolvedValue({
@@ -191,31 +195,33 @@ describe('VfsFilePanel', () => {
         isBinary: false,
         mime: 'text/plain',
       });
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      });
 
-      await waitFor(() =>
-        expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'saved text')
-      );
+      expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'saved text');
       expect(alerts.showConfirm).not.toHaveBeenCalled();
-      expect(await screen.findByText('saved text')).toBeInTheDocument();
+      expect(screen.getByText('saved text')).toBeInTheDocument();
       expect(tab('Render')).toHaveAttribute('aria-pressed', 'true');
       expect(handlers.onChanged).toHaveBeenCalled();
     });
 
     it('saves with Ctrl/Cmd+S', async () => {
       renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
       fireEvent.change(editor(), { target: { value: 'quick' } });
 
-      fireEvent.keyDown(editor(), { key: 's', metaKey: true });
-      await waitFor(() =>
-        expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'quick')
-      );
+      await act(async () => {
+        fireEvent.keyDown(editor(), { key: 's', metaKey: true });
+      });
+      expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'quick');
     });
 
     it('asks before overwriting a version saved after the one being edited', async () => {
       renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
       fireEvent.change(editor(), { target: { value: 'mine' } });
 
       adapter.getFileMeta.mockResolvedValue({
@@ -226,53 +232,66 @@ describe('VfsFilePanel', () => {
         updatedAt: 0,
       });
       alerts.showConfirm.mockResolvedValueOnce(false);
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      });
 
-      await waitFor(() => expect(alerts.showConfirm).toHaveBeenCalled());
+      expect(alerts.showConfirm).toHaveBeenCalled();
       expect(alerts.showConfirm.mock.calls[0][1]).toMatch(/v4 was saved after the v3/);
       expect(adapter.writeFile).not.toHaveBeenCalled();
       expect(editor()).toHaveValue('mine');
 
       alerts.showConfirm.mockResolvedValueOnce(true);
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-      await waitFor(() => expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'mine'));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      });
+      expect(adapter.writeFile).toHaveBeenCalledWith('/notes/todo.md', 'mine');
     });
 
     it('shows a failed save inline and keeps the text', async () => {
       adapter.writeFile.mockRejectedValue(new Error('READONLY'));
       renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
       fireEvent.change(editor(), { target: { value: 'mine' } });
-      fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+      });
 
-      expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t save: READONLY');
+      expect(screen.getByRole('alert')).toHaveTextContent('Couldn’t save: READONLY');
       expect(editor()).toHaveValue('mine');
     });
 
     it('discards only after confirming', async () => {
       renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
       fireEvent.change(editor(), { target: { value: 'scratch' } });
 
       alerts.showDestructiveConfirm.mockResolvedValueOnce(false);
-      fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
-      await waitFor(() => expect(alerts.showDestructiveConfirm).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+      });
+      expect(alerts.showDestructiveConfirm).toHaveBeenCalledTimes(1);
       expect(editor()).toHaveValue('scratch');
 
       alerts.showDestructiveConfirm.mockResolvedValueOnce(true);
-      fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Discard' }));
+      });
+      expect(editor()).toHaveValue('hello');
     });
 
     it('restores a draft left from an earlier visit', async () => {
       const first = renderPanel({ initialTab: 'edit' });
-      await waitFor(() => expect(editor()).toHaveValue('hello'));
+      await flush();
+      expect(editor()).toHaveValue('hello');
       fireEvent.change(editor(), { target: { value: 'unsaved' } });
       first.unmount();
 
       renderPanel();
-      await screen.findByText('hello');
-      expect(await screen.findByTitle('Unsaved draft')).toBeInTheDocument();
+      await flush();
+      expect(screen.getByTitle('Unsaved draft')).toBeInTheDocument();
       fireEvent.click(tab('Edit'));
       expect(editor()).toHaveValue('unsaved');
     });

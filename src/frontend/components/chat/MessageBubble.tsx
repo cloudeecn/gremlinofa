@@ -9,6 +9,7 @@ import ToolResultBubble from './ToolResultBubble';
 
 function MessageBubble({
   message,
+  chatId,
   onAction,
   actions,
   onDeleteMessage,
@@ -114,6 +115,8 @@ function MessageBubble({
   }
 
   const isToolResult = isToolResultMessage(message);
+  // Assistant and tool bubbles only offer rollback, so a list without it gets no handler.
+  const rollbackAction = actions && !actions.has('rollback') ? undefined : onAction;
 
   return (
     <div
@@ -123,6 +126,7 @@ function MessageBubble({
       {isUser && !isToolResult && (
         <UserMessageBubble
           message={message}
+          chatId={chatId}
           attachments={attachments}
           loadingAttachmentCount={
             attachmentKey && loadedAttachmentKey !== attachmentKey ? attachmentIds!.length : 0
@@ -138,7 +142,7 @@ function MessageBubble({
       {isToolResult && (
         <ToolResultBubble
           message={message}
-          onAction={onAction}
+          onAction={rollbackAction}
           onDeleteMessage={onDeleteMessage}
           disableMath={disableMath}
           isLastMessage={isLastMessage}
@@ -148,7 +152,8 @@ function MessageBubble({
       {!isUser && (
         <AssistantMessageBubble
           message={message}
-          onAction={onAction}
+          chatId={chatId}
+          onAction={rollbackAction}
           onDeleteMessage={onDeleteMessage}
           disableMath={disableMath}
           isLastMessage={isLastMessage}

@@ -1,5 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 
 const pwa = vi.hoisted(() => ({
   needRefresh: false,
@@ -31,6 +31,8 @@ vi.mock('../../lib/alerts', () => ({ showConfirm: alerts.confirm }));
 import { UpdateBanner } from '../UpdateBanner';
 import { setStorageConfig } from '../../lib/localStorageBoot';
 
+const originalVisibilityState = Object.getOwnPropertyDescriptor(document, 'visibilityState');
+
 describe('UpdateBanner', () => {
   beforeEach(() => {
     localStorage.clear();
@@ -41,6 +43,16 @@ describe('UpdateBanner', () => {
     alerts.confirm.mockResolvedValue(true);
   });
 
+  afterEach(() => {
+    vi.useRealTimers();
+    localStorage.clear();
+    if (originalVisibilityState) {
+      Object.defineProperty(document, 'visibilityState', originalVisibilityState);
+    } else {
+      delete (document as { visibilityState?: unknown }).visibilityState;
+    }
+  });
+
   it('stays hidden until a new build is waiting', () => {
     render(<UpdateBanner />);
     expect(screen.queryByText('A new version is ready')).toBeNull();
@@ -49,8 +61,10 @@ describe('UpdateBanner', () => {
   it('reloads into the waiting build', async () => {
     pwa.needRefresh = true;
     render(<UpdateBanner />);
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
-    await waitFor(() => expect(pwa.updateServiceWorker).toHaveBeenCalledWith(true));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    });
+    expect(pwa.updateServiceWorker).toHaveBeenCalledWith(true);
     expect(alerts.confirm).not.toHaveBeenCalled();
   });
 
@@ -60,13 +74,13 @@ describe('UpdateBanner', () => {
     alerts.confirm.mockResolvedValueOnce(false);
     render(<UpdateBanner />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
-    await waitFor(() =>
-      expect(alerts.confirm).toHaveBeenCalledWith(
-        'Reload now?',
-        '2 loops are running in this tab. Reloading stops them.',
-        'Reload'
-      )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    });
+    expect(alerts.confirm).toHaveBeenCalledWith(
+      'Reload now?',
+      '2 loops are running in this tab. Reloading stops them.',
+      'Reload'
     );
     expect(pwa.updateServiceWorker).not.toHaveBeenCalled();
   });
@@ -76,8 +90,10 @@ describe('UpdateBanner', () => {
     pwa.needRefresh = true;
     loops.snapshot = [{ loopId: 'l1' }];
     render(<UpdateBanner />);
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
-    await waitFor(() => expect(pwa.updateServiceWorker).toHaveBeenCalled());
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }));
+    });
+    expect(pwa.updateServiceWorker).toHaveBeenCalled();
     expect(alerts.confirm).not.toHaveBeenCalled();
   });
 
@@ -90,17 +106,20 @@ describe('UpdateBanner', () => {
 
   it('checks for a new build when the app comes back after a while', () => {
     vi.useFakeTimers();
-    render(<UpdateBanner />);
-    const update = vi.fn(async () => {});
-    pwa.options!.onRegisteredSW!('/sw.js', { update } as unknown as ServiceWorkerRegistration);
-    Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
+    try {
+      render(<UpdateBanner />);
+      const update = vi.fn(async () => {});
+      pwa.options!.onRegisteredSW!('/sw.js', { update } as unknown as ServiceWorkerRegistration);
+      Object.defineProperty(document, 'visibilityState', { value: 'visible', configurable: true });
 
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(update).not.toHaveBeenCalled();
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(update).not.toHaveBeenCalled();
 
-    vi.advanceTimersByTime(10 * 60 * 1000);
-    document.dispatchEvent(new Event('visibilitychange'));
-    expect(update).toHaveBeenCalledTimes(1);
-    vi.useRealTimers();
+      vi.advanceTimersByTime(10 * 60 * 1000);
+      document.dispatchEvent(new Event('visibilitychange'));
+      expect(update).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

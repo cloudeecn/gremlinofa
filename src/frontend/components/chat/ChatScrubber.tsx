@@ -422,7 +422,7 @@ function ChatScrubber({
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     const current = topIndexRef.current;
     const pageStep = Math.max(1, Math.round(messageCount * PAGE_STEP));
-    let target: number | 'latest' | null = null;
+    let target: number | 'latest' | null;
     switch (event.key) {
       case 'ArrowUp':
         target = previousTick(current);

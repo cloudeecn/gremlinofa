@@ -1,18 +1,24 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import Anthropic from '@anthropic-ai/sdk';
 import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
-import type { APIDefinition } from '../../../protocol/types';
+import type { APIDefinition, Message, MessageAttachment } from '../../../protocol/types';
 import {
+  AnthropicClient,
   applyCacheBreakpoints,
+  buildAnthropicAttachmentBlock,
   buildAnthropicBetas,
   buildAnthropicClientOptions,
   buildBedrockClientOptions,
+  describeAnthropicFallback,
   findLastAssistantMessageIdx,
   findPreviousUserMessageIdx,
+  joinTextBlocks,
+  mapAnthropicCacheDiagnostics,
   parseBedrockEndpoint,
   placeCacheControlOnMessage,
   validateAnthropicResponse,
 } from '../anthropicClient';
+import { stubApiDeps } from './testStubs';
 
 describe('applyCacheBreakpoints', () => {
   it('should skip empty text blocks when placing breakpoints', () => {
@@ -634,5 +640,670 @@ describe('AnthropicBedrock wire shape', () => {
     expect(headers.get('authorization')).toBe('Bearer bedrock-key');
     expect(headers.get('anthropic-version')).toBeNull();
     expect(JSON.parse(body ?? '{}').anthropic_version).toBe('bedrock-2023-05-31');
+  });
+});
+
+describe('joinTextBlocks', () => {
+  const text = (value: string) => ({ type: 'text', text: value });
+  const serverToolUse = { type: 'server_tool_use' };
+
+  it('joins citation-split text blocks without a break', () => {
+    expect(joinTextBlocks([text('Rain, '), text('high 11'), text('.')])).toBe('Rain, high 11.');
+  });
+
+  it('puts a paragraph break where a non-text block sits between text', () => {
+    expect(
+      joinTextBlocks([text("I'll search."), serverToolUse, text('Rain, '), text('high 11.')])
+    ).toBe("I'll search.\n\nRain, high 11.");
+  });
+
+  it('adds no leading break when the response starts with a non-text block', () => {
+    expect(joinTextBlocks([serverToolUse, text('Rain.')])).toBe('Rain.');
+  });
+});
+
+describe('buildAnthropicAttachmentBlock', () => {
+  const encodeUtf8Base64 = (plainText: string) => Buffer.from(plainText, 'utf8').toString('base64');
+
+  it('maps image attachments (including legacy rows without filename) to base64 image blocks', () => {
+    const legacyImage: MessageAttachment = {
+      id: 'att_img',
+      type: 'image',
+      mimeType: 'image/png',
+      data: 'iVBORw0KGgo=',
+    };
+    expect(buildAnthropicAttachmentBlock(legacyImage)).toEqual({
+      type: 'image',
+      source: {
+        type: 'base64',
+        media_type: 'image/png',
+        data: 'iVBORw0KGgo=',
+      },
+    });
+  });
+
+  it('maps text attachments to UTF-8 plain-text document blocks with optional title', () => {
+    const codeText = 'const greeting = "héllo 🌍";\n';
+    const textAttachment: MessageAttachment = {
+      id: 'att_txt',
+      type: 'text',
+      mimeType: 'text/typescript',
+      data: encodeUtf8Base64(codeText),
+      filename: 'greet.ts',
+    };
+    expect(buildAnthropicAttachmentBlock(textAttachment)).toEqual({
+      type: 'document',
+      source: {
+        type: 'text',
+        media_type: 'text/plain',
+        data: codeText,
+      },
+      title: 'greet.ts',
+    });
+
+    const unnamedText: MessageAttachment = {
+      id: 'att_txt_legacy',
+      type: 'text',
+      mimeType: 'text/plain',
+      data: encodeUtf8Base64('plain'),
+    };
+    const unnamedBlock = buildAnthropicAttachmentBlock(unnamedText);
+    expect(unnamedBlock).toEqual({
+      type: 'document',
+      source: { type: 'text', media_type: 'text/plain', data: 'plain' },
+    });
+    expect(unnamedBlock).not.toHaveProperty('title');
+  });
+
+  it('maps document, audio, and video attachments to base64 document blocks', () => {
+    const pdfAttachment: MessageAttachment = {
+      id: 'att_pdf',
+      type: 'document',
+      mimeType: 'application/pdf',
+      data: 'JVBERi0=',
+      filename: 'report.pdf',
+    };
+    const audioAttachment: MessageAttachment = {
+      id: 'att_aud',
+      type: 'audio',
+      mimeType: 'audio/mpeg',
+      data: 'SUQz',
+      filename: 'clip.mp3',
+    };
+    const videoAttachment: MessageAttachment = {
+      id: 'att_vid',
+      type: 'video',
+      mimeType: 'video/mp4',
+      data: 'AAAA',
+    };
+
+    expect(buildAnthropicAttachmentBlock(pdfAttachment)).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'application/pdf', data: 'JVBERi0=' },
+      title: 'report.pdf',
+    });
+    expect(buildAnthropicAttachmentBlock(audioAttachment)).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'audio/mpeg', data: 'SUQz' },
+      title: 'clip.mp3',
+    });
+    const videoBlock = buildAnthropicAttachmentBlock(videoAttachment);
+    expect(videoBlock).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'video/mp4', data: 'AAAA' },
+    });
+    expect(videoBlock).not.toHaveProperty('title');
+  });
+});
+
+describe('AnthropicClient attachments and context tidy', () => {
+  const client = new AnthropicClient(stubApiDeps);
+  const apiDef: APIDefinition = {
+    id: 'def_anth',
+    apiType: 'anthropic',
+    name: 'Anthropic',
+    baseUrl: '',
+    apiKey: 'sk-test',
+    advancedSettings: { pruneThinking: true, pruneEmptyText: true },
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+
+  const baseOptions = {
+    temperature: 0.5,
+    maxTokens: 1024,
+    enableReasoning: false,
+    reasoningBudgetTokens: 0,
+    signal: new AbortController().signal,
+  };
+
+  it('builds content blocks for all five AttachmentKinds in buildRequest', async () => {
+    const messages: Message<Anthropic.Beta.BetaContentBlock[]>[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: 'Review these files' },
+        attachments: [
+          { id: 'img1', type: 'image', mimeType: 'image/jpeg', data: 'IMG_B64' },
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'spec.pdf',
+          },
+          {
+            id: 'txt1',
+            type: 'text',
+            mimeType: 'text/markdown',
+            data: Buffer.from('# Notes', 'utf8').toString('base64'),
+            filename: 'notes.md',
+          },
+          {
+            id: 'aud1',
+            type: 'audio',
+            mimeType: 'audio/wav',
+            data: 'WAV_B64',
+            filename: 'voice.wav',
+          },
+          {
+            id: 'vid1',
+            type: 'video',
+            mimeType: 'video/webm',
+            data: 'VID_B64',
+            filename: 'demo.webm',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'claude-sonnet-4-5', apiDef, baseOptions);
+    const userContent = built.params.messages[0].content as Anthropic.Beta.BetaContentBlockParam[];
+
+    expect(userContent).toHaveLength(6);
+    expect(userContent[0]).toEqual({
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/jpeg', data: 'IMG_B64' },
+    });
+    expect(userContent[1]).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'application/pdf', data: 'PDF_B64' },
+      title: 'spec.pdf',
+    });
+    expect(userContent[2]).toEqual({
+      type: 'document',
+      source: { type: 'text', media_type: 'text/plain', data: '# Notes' },
+      title: 'notes.md',
+    });
+    expect(userContent[3]).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'audio/wav', data: 'WAV_B64' },
+      title: 'voice.wav',
+    });
+    expect(userContent[4]).toEqual({
+      type: 'document',
+      source: { type: 'base64', media_type: 'video/webm', data: 'VID_B64' },
+      title: 'demo.webm',
+    });
+    expect(userContent[5]).toMatchObject({ type: 'text', text: 'Review these files' });
+  });
+
+  it('preserves attachment-only user messages across thinking pruning and checkpoint tidying', async () => {
+    const messages: Message<Anthropic.Beta.BetaContentBlock[]>[] = [
+      {
+        id: 'u1',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [
+          {
+            id: 'doc1',
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'PDF_B64',
+            filename: 'early.pdf',
+          },
+        ],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Read it.',
+          modelFamily: 'anthropic',
+          fullContent: [{ type: 'text', text: 'Read it.' } as Anthropic.Beta.BetaContentBlock],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u2',
+        role: 'user',
+        content: { type: 'text', content: '' },
+        attachments: [{ id: 'img2', type: 'image', mimeType: 'image/png', data: 'IMG_B64' }],
+        timestamp: new Date(0),
+      },
+      {
+        id: 'a2',
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Saw the image.',
+          modelFamily: 'anthropic',
+          fullContent: [
+            { type: 'text', text: 'Saw the image.' } as Anthropic.Beta.BetaContentBlock,
+          ],
+        },
+        timestamp: new Date(0),
+      },
+      {
+        id: 'u3',
+        role: 'user',
+        content: { type: 'text', content: 'Summarize both' },
+        timestamp: new Date(0),
+      },
+    ];
+
+    const built = await client.buildRequest(messages, 'claude-sonnet-4-5', apiDef, {
+      ...baseOptions,
+      checkpointMessageId: 'a1',
+      tidyToolNames: new Set(['filesystem']),
+      pruneThinkingKeepTurns: 1,
+    });
+
+    // u1 (inside checkpoint range, also the checkpoint anchor) and u2 (inside thinking pruning
+    // range, also the previous real user turn) must both survive and accept cache_control
+    expect(built.params.messages).toHaveLength(5);
+    expect(built.params.messages[0].content).toEqual([
+      {
+        type: 'document',
+        source: { type: 'base64', media_type: 'application/pdf', data: 'PDF_B64' },
+        title: 'early.pdf',
+        cache_control: { type: 'ephemeral' },
+      },
+    ]);
+    expect(built.params.messages[2].content).toEqual([
+      {
+        type: 'image',
+        source: { type: 'base64', media_type: 'image/png', data: 'IMG_B64' },
+        cache_control: { type: 'ephemeral' },
+      },
+    ]);
+  });
+});
+
+describe('Anthropic thinking display, server-side fallbacks, and cache diagnostics', () => {
+  const client = new AnthropicClient(stubApiDeps);
+  const directDef: APIDefinition = {
+    id: 'def_anth_direct',
+    apiType: 'anthropic',
+    name: 'Anthropic Direct',
+    baseUrl: '',
+    apiKey: 'sk-test',
+    createdAt: new Date(0),
+    updatedAt: new Date(0),
+  };
+  const bedrockDef: APIDefinition = {
+    ...directDef,
+    id: 'def_anth_bedrock',
+    baseUrl: 'bedrock:us-east-2',
+  };
+  const baseOptions = {
+    temperature: 0.5,
+    maxTokens: 2048,
+    enableReasoning: true,
+    reasoningBudgetTokens: 0,
+    signal: new AbortController().signal,
+  };
+  const userMessage: Message<Anthropic.Beta.BetaContentBlock[]> = {
+    id: 'u1',
+    role: 'user',
+    content: { type: 'text', content: 'Hello' },
+    timestamp: new Date(0),
+  };
+
+  it('placeCacheControlOnMessage skips fallback blocks', () => {
+    const msg: Anthropic.Beta.BetaMessageParam = {
+      role: 'assistant',
+      content: [
+        { type: 'text', text: 'Answer' },
+        {
+          type: 'fallback',
+          from: { model: 'claude-fable-5' },
+          to: { model: 'claude-opus-4-8' },
+        },
+      ],
+    };
+    expect(placeCacheControlOnMessage(msg)).toBe(true);
+    const content = msg.content as Anthropic.Beta.BetaContentBlockParam[];
+    expect(content[0]).toHaveProperty('cache_control');
+    expect(content[1]).not.toHaveProperty('cache_control');
+  });
+
+  it('buildAnthropicBetas adds updates, cache-diagnosis, and server-side-fallback betas only when active', () => {
+    expect(buildAnthropicBetas({})).toEqual(['interleaved-thinking-2025-05-14']);
+    expect(
+      buildAnthropicBetas({
+        thinkingDisplay: 'updates',
+        enableCacheDiagnostics: true,
+        useServerSideFallbacks: true,
+      })
+    ).toEqual([
+      'interleaved-thinking-2025-05-14',
+      'thinking-display-updates-2026-08-18',
+      'cache-diagnosis-2026-04-07',
+      'server-side-fallback-2026-07-01',
+    ]);
+    expect(buildAnthropicBetas({ thinkingDisplay: 'summarized' })).not.toContain(
+      'thinking-display-updates-2026-08-18'
+    );
+  });
+
+  it('maps reasoningSummary onto thinking.display and updates beta in buildRequest', async () => {
+    const detailed = await client.buildRequest([userMessage], 'claude-opus-4-7', directDef, {
+      ...baseOptions,
+      reasoningSummary: 'detailed',
+    });
+    expect(detailed.params.thinking).toEqual({ type: 'adaptive', display: 'summarized' });
+    expect(detailed.params.betas).not.toContain('thinking-display-updates-2026-08-18');
+
+    const concise = await client.buildRequest([userMessage], 'claude-opus-4-7', directDef, {
+      ...baseOptions,
+      reasoningSummary: 'concise',
+    });
+    expect(concise.params.thinking).toEqual({ type: 'adaptive', display: 'updates' });
+    expect(concise.params.betas).toContain('thinking-display-updates-2026-08-18');
+
+    const omit = await client.buildRequest([userMessage], 'claude-opus-4-7', directDef, {
+      ...baseOptions,
+      reasoningSummary: 'omit',
+    });
+    expect(omit.params.thinking).toEqual({ type: 'adaptive', display: 'omitted' });
+    expect(omit.params.betas).not.toContain('thinking-display-updates-2026-08-18');
+
+    const auto = await client.buildRequest([userMessage], 'claude-opus-4-7', directDef, {
+      ...baseOptions,
+      reasoningSummary: 'auto',
+    });
+    expect(auto.params.thinking).toEqual({ type: 'adaptive' });
+
+    // Reasoning off: concise must not leak the updates beta
+    const disabled = await client.buildRequest([userMessage], 'claude-sonnet-4-5', directDef, {
+      ...baseOptions,
+      enableReasoning: false,
+      reasoningSummary: 'concise',
+    });
+    expect(disabled.params.betas).not.toContain('thinking-display-updates-2026-08-18');
+  });
+
+  it('sends fallbacks:default and beta on direct Anthropic, skipped on Bedrock', async () => {
+    const withFallbacks = { ...directDef, advancedSettings: { useServerSideFallbacks: true } };
+    const built = await client.buildRequest([userMessage], 'claude-opus-4-7', withFallbacks, {
+      ...baseOptions,
+      enableReasoning: false,
+    });
+    expect(built.params.fallbacks).toBe('default');
+    expect(built.params.betas).toContain('server-side-fallback-2026-07-01');
+
+    const bedrockBuilt = await client.buildRequest(
+      [userMessage],
+      'us.anthropic.claude-opus-4-7',
+      { ...bedrockDef, advancedSettings: { useServerSideFallbacks: true } },
+      { ...baseOptions, enableReasoning: false }
+    );
+    expect(bedrockBuilt.params.fallbacks).toBeUndefined();
+    expect(bedrockBuilt.params.betas).not.toContain('server-side-fallback-2026-07-01');
+  });
+
+  it('sends diagnostics.previous_message_id (null on turn 1, prior id on turn 2) and skips Bedrock', async () => {
+    const withDiag = { ...directDef, advancedSettings: { enableCacheDiagnostics: true } };
+    const turn1 = await client.buildRequest([userMessage], 'claude-opus-4-7', withDiag, {
+      ...baseOptions,
+      enableReasoning: false,
+    });
+    expect(turn1.params.diagnostics).toEqual({ previous_message_id: null });
+    expect(turn1.params.betas).toContain('cache-diagnosis-2026-04-07');
+
+    const prevAsst: Message<Anthropic.Beta.BetaContentBlock[]> = {
+      id: 'a1',
+      role: 'assistant',
+      content: {
+        type: 'text',
+        content: 'Hi',
+        modelFamily: 'anthropic',
+        fullContent: [{ type: 'text', text: 'Hi' } as Anthropic.Beta.BetaContentBlock],
+      },
+      metadata: { providerResponseId: 'msg_prev_01' },
+      timestamp: new Date(0),
+    };
+    const turn2 = await client.buildRequest(
+      [userMessage, prevAsst, { ...userMessage, id: 'u2' }],
+      'claude-opus-4-7',
+      withDiag,
+      { ...baseOptions, enableReasoning: false }
+    );
+    expect(turn2.params.diagnostics).toEqual({ previous_message_id: 'msg_prev_01' });
+
+    const bedrockTurn = await client.buildRequest(
+      [userMessage, prevAsst, { ...userMessage, id: 'u2' }],
+      'us.anthropic.claude-opus-4-7',
+      { ...bedrockDef, advancedSettings: { enableCacheDiagnostics: true } },
+      { ...baseOptions, enableReasoning: false }
+    );
+    expect(bedrockTurn.params.diagnostics).toBeUndefined();
+    expect(bedrockTurn.params.betas).not.toContain('cache-diagnosis-2026-04-07');
+  });
+
+  it('mapAnthropicCacheDiagnostics covers hit, turn-1 null, pending, miss reasons, not_found, and unavailable', () => {
+    expect(mapAnthropicCacheDiagnostics(null, undefined)).toBeUndefined();
+    expect(mapAnthropicCacheDiagnostics(null, 'msg_1')).toEqual({
+      status: 'hit',
+      comparedToId: 'msg_1',
+    });
+    expect(mapAnthropicCacheDiagnostics({ cache_miss_reason: null }, 'msg_1')).toEqual({
+      status: 'unavailable',
+      reason: 'pending',
+      comparedToId: 'msg_1',
+    });
+    expect(
+      mapAnthropicCacheDiagnostics(
+        { cache_miss_reason: { type: 'system_changed', cache_missed_input_tokens: 4200 } },
+        'msg_1'
+      )
+    ).toEqual({
+      status: 'miss',
+      reason: 'system_changed',
+      missedTokens: 4200,
+      comparedToId: 'msg_1',
+    });
+    expect(
+      mapAnthropicCacheDiagnostics(
+        { cache_miss_reason: { type: 'previous_message_not_found' } },
+        'msg_1'
+      )
+    ).toEqual({
+      status: 'not_found',
+      reason: 'previous_message_not_found',
+      comparedToId: 'msg_1',
+    });
+    expect(
+      mapAnthropicCacheDiagnostics({ cache_miss_reason: { type: 'unavailable' } }, 'msg_1')
+    ).toEqual({
+      status: 'unavailable',
+      reason: 'unavailable',
+      comparedToId: 'msg_1',
+    });
+  });
+
+  it('describeAnthropicFallback formats model handoff neutrally', () => {
+    expect(describeAnthropicFallback('claude-fable-5', 'claude-opus-4-8')).toBe(
+      'anthropic: request handled by claude-opus-4-8 instead of claude-fable-5'
+    );
+    expect(describeAnthropicFallback(undefined, 'claude-opus-4-8')).toBe(
+      'anthropic: request handled by claude-opus-4-8'
+    );
+    expect(describeAnthropicFallback()).toBe('anthropic: request handled by a different model');
+  });
+
+  it('sendMessageStream surfaces providerResponseId, cacheDiagnostics, and fallback blocks / iterations', async () => {
+    const prevAsst: Message<Anthropic.Beta.BetaContentBlock[]> = {
+      id: 'a1',
+      role: 'assistant',
+      content: {
+        type: 'text',
+        content: 'Earlier',
+        modelFamily: 'anthropic',
+        fullContent: [{ type: 'text', text: 'Earlier' } as Anthropic.Beta.BetaContentBlock],
+      },
+      metadata: { providerResponseId: 'msg_prev' },
+      timestamp: new Date(0),
+    };
+
+    const runStream = async (
+      apiDef: APIDefinition,
+      events: unknown[],
+      finalMessage: Record<string, unknown>
+    ) => {
+      const spy = vi.spyOn(Anthropic.Beta.Messages.prototype, 'stream').mockReturnValue({
+        [Symbol.asyncIterator]: async function* () {
+          for (const e of events) yield e;
+        },
+        finalMessage: async () => finalMessage,
+      } as never);
+      try {
+        const chunks: unknown[] = [];
+        const gen = client.sendMessageStream(
+          [userMessage, prevAsst, userMessage],
+          'claude-fable-5',
+          apiDef,
+          {
+            ...baseOptions,
+            enableReasoning: false,
+          }
+        );
+        while (true) {
+          const next = await gen.next();
+          if (next.done) return { chunks, result: next.value };
+          chunks.push(next.value);
+        }
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // 1. Mid-stream fallback block + cache miss diagnostics (treatFallbackAsError off)
+    const fallbackDef: APIDefinition = {
+      ...directDef,
+      advancedSettings: { enableCacheDiagnostics: true, useServerSideFallbacks: true },
+    };
+    const r1 = await runStream(
+      fallbackDef,
+      [
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'fallback',
+            from: { model: 'claude-fable-5' },
+            to: { model: 'claude-opus-4-8' },
+            trigger: { type: 'refusal' },
+          },
+        },
+        { type: 'content_block_stop', index: 0 },
+      ],
+      {
+        id: 'msg_resp_1',
+        model: 'claude-opus-4-8',
+        stop_reason: 'end_turn',
+        content: [
+          {
+            type: 'fallback',
+            from: { model: 'claude-fable-5' },
+            to: { model: 'claude-opus-4-8' },
+            trigger: { type: 'refusal' },
+          },
+          { type: 'text', text: 'Handled' },
+        ],
+        diagnostics: {
+          cache_miss_reason: { type: 'tools_changed', cache_missed_input_tokens: 900 },
+        },
+        usage: { input_tokens: 1000, output_tokens: 20 },
+      }
+    );
+    expect(r1.chunks).toContainEqual({
+      type: 'fallback',
+      fromModel: 'claude-fable-5',
+      toModel: 'claude-opus-4-8',
+    });
+    expect(r1.result.error).toBeUndefined();
+    expect(r1.result.providerResponseId).toBe('msg_resp_1');
+    expect(r1.result.cacheDiagnostics).toEqual({
+      status: 'miss',
+      reason: 'tools_changed',
+      missedTokens: 900,
+      comparedToId: 'msg_prev',
+    });
+
+    // 2. Fallback via usage.iterations (no fallback block) + treatFallbackAsError on + cache hit
+    const errFallbackDef: APIDefinition = {
+      ...directDef,
+      advancedSettings: {
+        enableCacheDiagnostics: true,
+        useServerSideFallbacks: true,
+        treatFallbackAsError: true,
+      },
+    };
+    const r2 = await runStream(errFallbackDef, [], {
+      id: 'msg_resp_2',
+      model: 'claude-opus-4-8',
+      stop_reason: 'end_turn',
+      content: [{ type: 'text', text: 'Fallback text' }],
+      diagnostics: null,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 20,
+        iterations: [
+          {
+            type: 'fallback_message',
+            model: 'claude-opus-4-8',
+            input_tokens: 100,
+            output_tokens: 20,
+          },
+        ],
+      },
+    });
+    expect(r2.chunks.some(c => (c as { type: string }).type === 'fallback')).toBe(false);
+    expect(r2.result.error?.message).toBe(
+      'anthropic: request handled by claude-opus-4-8 instead of claude-fable-5'
+    );
+    expect(r2.result.cacheDiagnostics).toEqual({ status: 'hit', comparedToId: 'msg_prev' });
+
+    // 3. Fallback via usage.iterations with treatFallbackAsError off emits synthetic fallback chunk
+    const r3 = await runStream(fallbackDef, [], {
+      id: 'msg_resp_3',
+      model: 'claude-opus-4-8',
+      stop_reason: 'end_turn',
+      content: [{ type: 'text', text: 'Fallback text' }],
+      diagnostics: null,
+      usage: {
+        input_tokens: 100,
+        output_tokens: 20,
+        iterations: [
+          {
+            type: 'fallback_message',
+            model: 'claude-opus-4-8',
+            input_tokens: 100,
+            output_tokens: 20,
+          },
+        ],
+      },
+    });
+    expect(r3.chunks).toContainEqual({
+      type: 'fallback',
+      fromModel: 'claude-fable-5',
+      toModel: 'claude-opus-4-8',
+    });
+    expect(r3.result.error).toBeUndefined();
   });
 });

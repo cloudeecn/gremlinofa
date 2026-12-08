@@ -146,27 +146,23 @@ describe('EncryptionCore — pure crypto', () => {
   });
 
   describe('deriveUserId', () => {
-    it('produces a 64-char lowercase hex string', async () => {
-      const core = new EncryptionCore();
-      await core.initializeWithCEK(BASE32_KEY);
-      const userId = await core.deriveUserId();
-      expect(userId).toMatch(/^[a-f0-9]{64}$/);
-    });
-
-    it('is deterministic for the same CEK', async () => {
+    it('produces a deterministic 64-char lowercase hex string that varies by CEK', async () => {
       const a = new EncryptionCore();
       await a.initializeWithCEK(BASE32_KEY);
       const b = new EncryptionCore();
       await b.initializeWithCEK(BASE32_KEY);
-      expect(await a.deriveUserId()).toBe(await b.deriveUserId());
-    });
+      const alt = new EncryptionCore();
+      await alt.initializeWithCEK(ALT_BASE32_KEY);
 
-    it('produces different userIds for different CEKs', async () => {
-      const a = new EncryptionCore();
-      await a.initializeWithCEK(BASE32_KEY);
-      const b = new EncryptionCore();
-      await b.initializeWithCEK(ALT_BASE32_KEY);
-      expect(await a.deriveUserId()).not.toBe(await b.deriveUserId());
+      const [userIdA, userIdB, userIdAlt] = await Promise.all([
+        a.deriveUserId(),
+        b.deriveUserId(),
+        alt.deriveUserId(),
+      ]);
+
+      expect(userIdA).toMatch(/^[a-f0-9]{64}$/);
+      expect(userIdA).toBe(userIdB);
+      expect(userIdA).not.toBe(userIdAlt);
     });
 
     it('throws when not initialized', async () => {
@@ -197,8 +193,9 @@ describe('EncryptionCore — pure crypto', () => {
     it('round-trips payloads larger than one base64 chunk', async () => {
       const core = new EncryptionCore();
       await core.initializeWithCEK(BASE32_KEY);
-      const bytes = Uint8Array.from({ length: 200_000 }, (_, i) => (i * 7919) & 0xff);
-      const text = 'é漢🙂'.repeat(40_000);
+      // Strictly exceeds the 32 KiB (0x8000) base64 chunk boundary on every path.
+      const bytes = Uint8Array.from({ length: 40_000 }, (_, i) => (i * 7919) & 0xff);
+      const text = 'é漢🙂'.repeat(5_000);
 
       expect(await core.decryptToBytes(await core.encryptBytes(bytes))).toEqual(bytes);
       expect(await core.decrypt(await core.encrypt(text))).toBe(text);

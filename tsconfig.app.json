@@ -1,5 +1,10 @@
 {
   "compilerOptions": {
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "declarationMap": true,
+    "rootDir": "./src",
+    "outDir": "./node_modules/.tmp/dts/app",
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
     "target": "ES2022",
     "useDefineForClassFields": true,
@@ -13,14 +18,11 @@
     "allowImportingTsExtensions": true,
     "verbatimModuleSyntax": true,
     "moduleDetection": "force",
-    "noEmit": true,
     "jsx": "react-jsx",
-    "baseUrl": ".",
     "paths": {
-      "@shared/*": ["src/shared/*"],
-      "@frontend/*": ["src/frontend/*"],
-      "@worker/*": ["src/worker/*"],
-      "@server/*": ["src/server/*"]
+      "@shared/*": ["./src/shared/*"],
+      "@frontend/*": ["./src/frontend/*"],
+      "@worker/*": ["./src/worker/*"]
     },
 
     /* Linting */
@@ -31,6 +33,7 @@
     "noFallthroughCasesInSwitch": true,
     "noUncheckedSideEffectImports": true
   },
-  "include": ["src"],
-  "exclude": ["src/**/__tests__", "src/**/*.test.ts", "src/**/*.test.tsx"]
+  "include": ["src/frontend", "src/worker", "src/vite-env.d.ts"],
+  "exclude": ["src/**/__tests__", "src/**/*.test.ts", "src/**/*.test.tsx"],
+  "references": [{ "path": "./tsconfig.shared.json" }]
 }

@@ -12,6 +12,7 @@ import {
   ServiceTier,
   ThinkingLevel,
   type Content,
+  type GoogleGenAIOptions,
   type Part,
   type GenerateContentConfig,
   type ThinkingConfig,
@@ -21,10 +22,12 @@ import type {
   Message,
   Model,
   ReasoningEffort,
+  ReasoningSummary,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
-import type { APIClient, StreamChunk, StreamResult } from './baseClient';
+import { normalizeGeminiMimeType } from '../../protocol/attachments';
+import type { APIClient, BuiltRequest, StreamChunk, StreamResult } from './baseClient';
 import {
   effectiveInjectionMode,
   buildInlinePrefix,
@@ -32,7 +35,12 @@ import {
   buildSeparateBlockText,
   type InjectedFile,
 } from './fileInjectionHelper';
-import { findCheckpointIndex, findThinkingBoundaryN, tidyAgnosticMessage } from './contextTidy';
+import {
+  findCheckpointIndex,
+  findThinkingBoundaryN,
+  hasNonTextContent,
+  tidyAgnosticMessage,
+} from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
 import { effortWhenOff, mapReasoningEffort } from '../../engine/lib/reasoningEffort';
 import type { APIServiceDeps } from './apiService';
@@ -96,7 +104,7 @@ function tidyMessages(
         const hasText = msg.content.content.trim().length > 0;
         const hasTools =
           (msg.content.toolCalls?.length ?? 0) + (msg.content.toolResults?.length ?? 0) > 0;
-        if (hasText || hasTools) result.push(msg);
+        if (hasText || hasTools || hasNonTextContent(msg)) result.push(msg);
       } else {
         result.push(msg);
       }
@@ -218,6 +226,10 @@ export function resolveThinkingLevel(
       ? mapReasoningEffort(effort, supportedEfforts)
       : effort;
 
+  // Only for a model that advertises it: everything before Gemini 4 Neon and
+  // Hydrogen rejects XHIGH, and an unknown model gets HIGH from the table.
+  if (clamped === 'xhigh' && supportedEfforts?.includes('xhigh')) return ThinkingLevel.XHIGH;
+
   return (clamped && THINKING_LEVELS[clamped]) ?? ThinkingLevel.MEDIUM;
 }
 
@@ -246,6 +258,51 @@ export function resolveThinkingOff(
   };
 }
 
+interface GoogleSendOptions {
+  temperature?: number;
+  maxTokens: number;
+  enableReasoning: boolean;
+  reasoningBudgetTokens: number;
+  thinkingKeepTurns?: number;
+  pruneThinkingKeepTurns?: number;
+  reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  reasoningSummary?: ReasoningSummary;
+  systemPrompt?: string;
+  preFillResponse?: string;
+  webSearchEnabled?: boolean;
+  enabledTools?: string[];
+  toolOptions?: Record<string, ToolOptions>;
+  disableStream?: boolean;
+  signal: AbortSignal;
+  checkpointMessageId?: string;
+  tidyToolNames?: Set<string>;
+  flexTierEnabled?: boolean;
+}
+
+interface GoogleBuiltRequest extends BuiltRequest {
+  params: { model: string; contents: Content[]; config: GenerateContentConfig };
+}
+
+// SDK 3.x defaults to `v1`, which drops preview models (e.g.
+// `gemini-3.1-pro-preview`) from `models.list` and 404s them on
+// `generateContent`. Pinned to `v1beta` (the 2.x default), which serves both
+// GA and preview models.
+export const GOOGLE_API_VERSION = 'v1beta';
+
+/** Build GoogleGenAI constructor options with pinned `v1beta` and proxy config. */
+export function buildGoogleClientOptions(apiDefinition: APIDefinition): GoogleGenAIOptions {
+  const proxy = getProxyConfig(apiDefinition);
+  return {
+    apiKey: apiDefinition.apiKey,
+    apiVersion: GOOGLE_API_VERSION,
+    httpOptions: proxy
+      ? { baseUrl: proxy.baseURL, headers: proxy.headers }
+      : apiDefinition.baseUrl
+        ? { baseUrl: apiDefinition.baseUrl }
+        : undefined,
+  };
+}
+
 export class GoogleClient implements APIClient {
   protected readonly deps: APIServiceDeps;
 
@@ -254,15 +311,7 @@ export class GoogleClient implements APIClient {
   }
 
   async discoverModels(apiDefinition: APIDefinition): Promise<Model[]> {
-    const proxy = getProxyConfig(apiDefinition);
-    const ai = new GoogleGenAI({
-      apiKey: apiDefinition.apiKey,
-      httpOptions: proxy
-        ? { baseUrl: proxy.baseURL, headers: proxy.headers }
-        : apiDefinition.baseUrl
-          ? { baseUrl: apiDefinition.baseUrl }
-          : undefined,
-    });
+    const ai = new GoogleGenAI(buildGoogleClientOptions(apiDefinition));
 
     const models: Model[] = [];
     const pager = await ai.models.list();
@@ -313,140 +362,132 @@ export class GoogleClient implements APIClient {
     return false;
   }
 
+  /** The `generateContentStream` argument, minus the abort signal. */
+  async buildRequest(
+    messages: Message<GoogleFullContent>[],
+    modelId: string,
+    apiDefinition: APIDefinition,
+    options: GoogleSendOptions
+  ): Promise<GoogleBuiltRequest> {
+    // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
+    const tidiedMessages = tidyMessages(
+      messages,
+      options.checkpointMessageId,
+      options.tidyToolNames,
+      apiDefinition.advancedSettings?.pruneThinking ?? false,
+      apiDefinition.advancedSettings?.pruneEmptyText ?? false,
+      options.pruneThinkingKeepTurns
+    ) as typeof messages;
+
+    // Convert messages to Google Content[] format
+    const contents = this.convertMessages(tidiedMessages);
+
+    // Build config
+    const config: GenerateContentConfig = {
+      maxOutputTokens: options.maxTokens,
+      ...(options.flexTierEnabled ? { serviceTier: ServiceTier.FLEX } : null),
+    };
+
+    // Temperature (omit for reasoning models when reasoning is enabled)
+    if (options.temperature !== undefined && !options.enableReasoning) {
+      config.temperature = options.temperature;
+    }
+
+    // System instruction
+    if (options.systemPrompt) {
+      config.systemInstruction = options.systemPrompt;
+    }
+
+    // Thinking configuration
+    if (options.enableReasoning) {
+      if (usesThinkingLevel(modelId)) {
+        const level = resolveThinkingLevel(
+          options.reasoningEffort,
+          getModelMetadataFor(apiDefinition, modelId).supportedReasoningEfforts
+        );
+        config.thinkingConfig = {
+          ...(level ? { thinkingLevel: level } : null),
+          includeThoughts: true,
+        };
+      } else {
+        config.thinkingConfig = {
+          thinkingBudget: options.reasoningBudgetTokens,
+          includeThoughts: true,
+        };
+      }
+    } else {
+      const offConfig = resolveThinkingOff(modelId, getModelMetadataFor(apiDefinition, modelId));
+      if (offConfig) config.thinkingConfig = offConfig;
+    }
+
+    // Tools — function declarations and Google Search
+    const tools: GenerateContentConfig['tools'] = [];
+
+    // Client-side tool definitions
+    const enabledTools = options.enabledTools ?? [];
+    const toolOpts = options.toolOptions ?? {};
+    const standardDefs = this.deps.toolRegistry.getToolDefinitions(enabledTools, toolOpts);
+
+    if (standardDefs.length > 0) {
+      const functionDeclarations = standardDefs.map(def => {
+        // Check for provider-specific override
+        const override = this.deps.toolRegistry.getToolOverride(
+          def.name,
+          'google',
+          toolOpts[def.name] ?? {}
+        );
+        if (override) {
+          return override as {
+            name: string;
+            description: string;
+            parametersJsonSchema?: unknown;
+          };
+        }
+        return {
+          name: def.name,
+          description: def.description,
+          parametersJsonSchema: def.input_schema,
+        };
+      });
+      tools.push({ functionDeclarations });
+    }
+
+    // Google Search grounding
+    if (options.webSearchEnabled) {
+      tools.push({ googleSearch: {} });
+    }
+
+    if (tools.length > 0) {
+      config.tools = tools;
+    }
+
+    // Gemini 400s on a built-in tool next to function declarations unless the
+    // server-side calls come back as `toolCall` / `toolResponse` parts. They
+    // land in fullContent and are echoed on the next request like any part.
+    if (options.webSearchEnabled && standardDefs.length > 0) {
+      config.toolConfig = { includeServerSideToolInvocations: true };
+    }
+
+    return {
+      call: 'ai.models.generateContentStream',
+      params: { model: modelId, contents, config },
+    };
+  }
+
   async *sendMessageStream(
     messages: Message<GoogleFullContent>[],
     modelId: string,
     apiDefinition: APIDefinition,
-    options: {
-      temperature?: number;
-      maxTokens: number;
-      enableReasoning: boolean;
-      reasoningBudgetTokens: number;
-      thinkingKeepTurns?: number;
-      pruneThinkingKeepTurns?: number;
-      reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-      reasoningSummary?: 'auto' | 'concise' | 'detailed';
-      systemPrompt?: string;
-      preFillResponse?: string;
-      webSearchEnabled?: boolean;
-      enabledTools?: string[];
-      toolOptions?: Record<string, ToolOptions>;
-      disableStream?: boolean;
-      signal: AbortSignal;
-      checkpointMessageId?: string;
-      tidyToolNames?: Set<string>;
-      flexTierEnabled?: boolean;
-    }
+    options: GoogleSendOptions
   ): AsyncGenerator<StreamChunk, StreamResult<GoogleFullContent>, unknown> {
     try {
-      const proxy = getProxyConfig(apiDefinition);
-      const ai = new GoogleGenAI({
-        apiKey: apiDefinition.apiKey,
-        httpOptions: proxy
-          ? { baseUrl: proxy.baseURL, headers: proxy.headers }
-          : apiDefinition.baseUrl
-            ? { baseUrl: apiDefinition.baseUrl }
-            : undefined,
-      });
+      const ai = new GoogleGenAI(buildGoogleClientOptions(apiDefinition));
 
-      // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
-      const tidiedMessages = tidyMessages(
-        messages,
-        options.checkpointMessageId,
-        options.tidyToolNames,
-        apiDefinition.advancedSettings?.pruneThinking ?? false,
-        apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-        options.pruneThinkingKeepTurns
-      ) as typeof messages;
+      const { params } = await this.buildRequest(messages, modelId, apiDefinition, options);
 
-      // Convert messages to Google Content[] format
-      const contents = this.convertMessages(tidiedMessages);
-
-      // Build config
-      const config: GenerateContentConfig = {
-        maxOutputTokens: options.maxTokens,
-        abortSignal: options.signal,
-        ...(options.flexTierEnabled ? { serviceTier: ServiceTier.FLEX } : null),
-      };
-
-      // Temperature (omit for reasoning models when reasoning is enabled)
-      if (options.temperature !== undefined && !options.enableReasoning) {
-        config.temperature = options.temperature;
-      }
-
-      // System instruction
-      if (options.systemPrompt) {
-        config.systemInstruction = options.systemPrompt;
-      }
-
-      // Thinking configuration
-      if (options.enableReasoning) {
-        if (usesThinkingLevel(modelId)) {
-          const level = resolveThinkingLevel(
-            options.reasoningEffort,
-            getModelMetadataFor(apiDefinition, modelId).supportedReasoningEfforts
-          );
-          config.thinkingConfig = {
-            ...(level ? { thinkingLevel: level } : null),
-            includeThoughts: true,
-          };
-        } else {
-          config.thinkingConfig = {
-            thinkingBudget: options.reasoningBudgetTokens,
-            includeThoughts: true,
-          };
-        }
-      } else {
-        const offConfig = resolveThinkingOff(modelId, getModelMetadataFor(apiDefinition, modelId));
-        if (offConfig) config.thinkingConfig = offConfig;
-      }
-
-      // Tools — function declarations and Google Search
-      const tools: GenerateContentConfig['tools'] = [];
-
-      // Client-side tool definitions
-      const enabledTools = options.enabledTools ?? [];
-      const toolOpts = options.toolOptions ?? {};
-      const standardDefs = this.deps.toolRegistry.getToolDefinitions(enabledTools, toolOpts);
-
-      if (standardDefs.length > 0) {
-        const functionDeclarations = standardDefs.map(def => {
-          // Check for provider-specific override
-          const override = this.deps.toolRegistry.getToolOverride(
-            def.name,
-            'google',
-            toolOpts[def.name] ?? {}
-          );
-          if (override) {
-            return override as {
-              name: string;
-              description: string;
-              parametersJsonSchema?: unknown;
-            };
-          }
-          return {
-            name: def.name,
-            description: def.description,
-            parametersJsonSchema: def.input_schema,
-          };
-        });
-        tools.push({ functionDeclarations });
-      }
-
-      // Google Search grounding
-      if (options.webSearchEnabled) {
-        tools.push({ googleSearch: {} });
-      }
-
-      if (tools.length > 0) {
-        config.tools = tools;
-      }
-
-      // Call the API
       const streamResponse = await ai.models.generateContentStream({
-        model: modelId,
-        contents,
-        config,
+        ...params,
+        config: { ...params.config, abortSignal: options.signal },
       });
 
       // Process stream
@@ -629,12 +670,12 @@ export class GoogleClient implements APIClient {
       // Fall back to text + attachments
       const parts: Part[] = [];
 
-      // Add image attachments for user messages
+      // Omit displayName on inlineData — Gemini Developer API rejects it with 400.
       if (msg.role === 'user' && msg.attachments?.length) {
         for (const attachment of msg.attachments) {
           parts.push({
             inlineData: {
-              mimeType: attachment.mimeType,
+              mimeType: normalizeGeminiMimeType(attachment),
               data: attachment.data,
             },
           });

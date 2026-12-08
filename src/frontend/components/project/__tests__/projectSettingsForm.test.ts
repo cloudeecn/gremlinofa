@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect } from 'vitest';
 import type { Project, ToolOptionDefinition } from '../../../../shared/protocol/types';
 import {
@@ -42,6 +43,8 @@ const fullProject: Project = {
   toolOptions: { memory: { useSystemPrompt: true }, javascript: { loadLib: false } },
   disableStream: true,
   useAnthropicOneHourCache: true,
+  useGptPromptCacheBreakpoints: true,
+  gptCacheTtl: '12h',
   noLineNumbers: true,
   cacheRoutingScope: 'chat',
   flexTierEnabled: true,
@@ -97,11 +100,19 @@ describe('projectToForm -> formToProjectPatch', () => {
       'enabledTools',
       'toolOptions',
       'disableStream',
+      'useGptPromptCacheBreakpoints',
+      'gptCacheTtl',
       'cacheRoutingScope',
       'remoteVfsUrl',
     ] as const) {
       expect(patch[key]).toBeUndefined();
     }
+  });
+
+  it('round-trips reasoningSummary: omit unchanged', () => {
+    const project: Project = { ...fullProject, reasoningSummary: 'omit' };
+    const patch = formToProjectPatch(projectToForm(project));
+    expect(patch.reasoningSummary).toBe('omit');
   });
 
   it('covers every form field', () => {

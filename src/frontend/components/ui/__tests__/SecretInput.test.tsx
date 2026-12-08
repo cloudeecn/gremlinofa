@@ -23,6 +23,7 @@ function Harness({ onCommit = () => {} }: { onCommit?: (value: string) => void }
 }
 
 const input = () => screen.getByLabelText('API password') as HTMLInputElement;
+const user = userEvent.setup({ delay: null });
 
 describe('SecretInput', () => {
   it('starts masked and opts out of saved-login autofill', () => {
@@ -34,7 +35,6 @@ describe('SecretInput', () => {
   });
 
   it('reveals and hides the value with an accessible toggle', async () => {
-    const user = userEvent.setup();
     render(<Harness />);
 
     await user.click(screen.getByRole('button', { name: 'Show API password' }));
@@ -46,7 +46,6 @@ describe('SecretInput', () => {
 
   it('reports typed text through onChange', async () => {
     const onCommit = vi.fn();
-    const user = userEvent.setup();
     render(<Harness onCommit={onCommit} />);
 
     await user.clear(input());
@@ -58,7 +57,6 @@ describe('SecretInput', () => {
 
   it('does not submit an enclosing form', async () => {
     const onSubmit = vi.fn((e: FormEvent) => e.preventDefault());
-    const user = userEvent.setup();
     render(
       <form onSubmit={onSubmit}>
         <SecretInput aria-label="Token" label="Token" value="" onChange={() => {}} />

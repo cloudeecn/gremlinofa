@@ -1,3 +1,4 @@
+// @vitest-environment node
 /**
  * Admin record editor RPCs (`adminGetRecord` / `adminSaveRecord`) against a
  * real EncryptionCore + fake-IndexedDB adapter:
@@ -12,6 +13,7 @@
  */
 
 import { describe, it, expect, beforeEach } from 'vitest';
+import { IDBFactory, IDBKeyRange } from 'fake-indexeddb';
 import { GremlinServer } from '../GremlinServer';
 import { LoopRegistry } from '../LoopRegistry';
 import type { BackendDeps } from '../backendDeps';
@@ -93,10 +95,9 @@ function makeMessage(id: string): Message<unknown> {
 }
 
 describe('admin record editor', () => {
-  beforeEach(async () => {
-    const adapter = new IndexedDBAdapter();
-    await adapter.initialize();
-    await adapter.clearAll();
+  beforeEach(() => {
+    globalThis.indexedDB = new IDBFactory();
+    globalThis.IDBKeyRange = IDBKeyRange;
   });
 
   it('round-trips a plain chat row edit and backs up the previous blob', async () => {

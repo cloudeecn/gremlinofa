@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { act, render, waitFor } from '@testing-library/react';
+import { act, render } from '@testing-library/react';
 import { AppProvider } from '../AppContext';
 import {
   useApiDefinitions,
@@ -117,10 +117,13 @@ function renderProvider(boot: BootHandle = fakeBoot()) {
   return probes;
 }
 
+const flush = () => act(async () => {});
+
 async function renderInitialized() {
   const probes = renderProvider();
-  await waitFor(() => expect(probes.status?.isInitializing).toBe(false));
-  await waitFor(() => expect(probes.models.at(-1)?.size).toBe(2));
+  await flush();
+  expect(probes.status?.isInitializing).toBe(false);
+  expect(probes.models.at(-1)?.size).toBe(2);
   return probes;
 }
 
@@ -217,7 +220,8 @@ describe('AppProvider', () => {
     );
 
     const probes = renderProvider(boot);
-    await waitFor(() => expect(probes.status?.isInitializing).toBe(false));
+    await flush();
+    expect(probes.status?.isInitializing).toBe(false);
 
     expect(probes.status).toMatchObject({ initError: 'CEK_MISMATCH', bootStep: 'unlock' });
     expect(gremlinClient.getProjects).not.toHaveBeenCalled();
@@ -230,7 +234,8 @@ describe('AppProvider', () => {
     vi.mocked(gremlinClient.getProjects).mockRejectedValueOnce(new Error('storage offline'));
 
     const probes = renderProvider();
-    await waitFor(() => expect(probes.status?.isInitializing).toBe(false));
+    await flush();
+    expect(probes.status?.isInitializing).toBe(false);
 
     expect(probes.status).toMatchObject({ initError: 'storage offline', bootStep: 'data' });
     consoleError.mockRestore();
@@ -239,7 +244,8 @@ describe('AppProvider', () => {
   it('opens the app without waiting for the storage quota', async () => {
     vi.mocked(gremlinClient.getStorageQuota).mockReturnValueOnce(new Promise(() => {}));
     const probes = renderProvider();
-    await waitFor(() => expect(probes.status?.isInitializing).toBe(false));
+    await flush();
+    expect(probes.status?.isInitializing).toBe(false);
     expect(probes.status?.initError).toBeNull();
   });
 
@@ -247,6 +253,7 @@ describe('AppProvider', () => {
     vi.mocked(gremlinClient.getAPIDefinitions).mockReturnValueOnce(new Promise(() => {}));
     vi.mocked(gremlinClient.getProjects).mockClear();
     renderProvider();
-    await waitFor(() => expect(gremlinClient.getProjects).toHaveBeenCalled());
+    await flush();
+    expect(gremlinClient.getProjects).toHaveBeenCalled();
   });
 });

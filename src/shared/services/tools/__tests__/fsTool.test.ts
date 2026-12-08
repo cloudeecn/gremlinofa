@@ -1,49 +1,11 @@
-import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+import { describe, it, expect, beforeEach, type Mock } from 'vitest';
 import { fsTool } from '../fsTool';
 import { VfsError } from '../../vfs';
 import type { DirEntry } from '../../vfs';
 import type { ToolContext, ToolOptions, ToolResult } from '../../../protocol/types';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
+import { createMockVfsAdapter } from '../../vfs/__tests__/_vfsTestHelpers';
 import { stubBackendDeps } from './testStubs';
-
-// Mock VfsAdapter with vi.fn() stubs for each method used in fsTool
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
 
 let mockAdapter: VfsAdapter;
 
@@ -65,7 +27,7 @@ async function executeFs(
   const context: ToolContext = {
     projectId,
     vfsAdapter: mockAdapter,
-    createVfsAdapter: () => createMockAdapter(),
+    createVfsAdapter: () => createMockVfsAdapter(),
     signal: new AbortController().signal,
     ...stubBackendDeps,
     ...contextOverrides,
@@ -75,7 +37,7 @@ async function executeFs(
 
 describe('fsTool view-all command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('returns concatenated content for multiple valid files', async () => {
@@ -157,7 +119,7 @@ describe('fsTool view directory listing', () => {
   }
 
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('lists only immediate children by default (depth 1)', async () => {
@@ -224,7 +186,7 @@ describe('fsTool view directory listing', () => {
     expect(zero.content).toContain('directly in /proj');
     expect(zero.content).not.toContain('/proj/sub/child.txt');
 
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
     mountTree(tree);
     const negative = await executeFs({ command: 'view', path: '/proj', depth: -3 });
     expect(negative.content).toContain('directly in /proj');
@@ -289,7 +251,7 @@ describe('fsTool view directory listing', () => {
 
 describe('fsTool copy command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('copies a file via adapter.copyFile', async () => {
@@ -350,7 +312,7 @@ describe('fsTool copy command', () => {
 
 describe('fsTool create command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('creates a text file using createFileGuarded', async () => {
@@ -452,7 +414,7 @@ describe('fsTool create command', () => {
 
 describe('fsTool str_replace command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('omitting new_str deletes matched text instead of inserting "undefined"', async () => {
@@ -540,7 +502,7 @@ describe('fsTool str_replace command', () => {
 
 describe('fsTool insert command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('inserts text at a line via adapter.insert', async () => {
@@ -592,7 +554,7 @@ describe('fsTool insert command', () => {
 
 describe('fsTool append command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('appends to existing file with trailing newline', async () => {
@@ -665,7 +627,7 @@ describe('fsTool append command', () => {
 
 describe('fsTool append_raw command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('appends verbatim without trailing newline', async () => {
@@ -696,7 +658,7 @@ describe('fsTool append_raw command', () => {
 
 describe('fsTool delete command', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('deletes via adapter.deletePath', async () => {
@@ -741,7 +703,7 @@ describe('fsTool delete command', () => {
 
 describe('fsTool copy overwrite behavior', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('errors when destination exists without overwrite', async () => {
@@ -777,7 +739,7 @@ describe('fsTool copy overwrite behavior', () => {
 
 describe('fsTool rename overwrite behavior', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('passes overwrite to adapter.rename', async () => {
@@ -812,7 +774,7 @@ describe('fsTool rename overwrite behavior', () => {
 
 describe('fsTool input validation', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
   });
 
   it('returns error when command is missing', async () => {
@@ -912,7 +874,7 @@ describe('fsTool input validation', () => {
 
 describe('fsTool view line-number precedence', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
     (mockAdapter.isDirectory as Mock).mockResolvedValue(false);
     (mockAdapter.readFileWithMeta as Mock).mockResolvedValue({
       content: 'alpha\nbeta',
@@ -969,7 +931,7 @@ describe('fsTool view line-number precedence', () => {
 
 describe('fsTool /memories write access', () => {
   beforeEach(() => {
-    mockAdapter = createMockAdapter();
+    mockAdapter = createMockVfsAdapter();
     (mockAdapter.createFileGuarded as Mock).mockResolvedValue(undefined);
     (mockAdapter.strReplace as Mock).mockResolvedValue({ snippet: '' });
     (mockAdapter.insert as Mock).mockResolvedValue(undefined);

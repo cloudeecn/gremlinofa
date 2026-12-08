@@ -50,16 +50,16 @@ Full API documentation available in [storage-api.yaml](./storage-api.yaml) (OAS 
 
 All endpoints require Basic Auth and are prefixed with `/api`.
 
-| Method   | Endpoint                   | Description                                                    |
-| -------- | -------------------------- | -------------------------------------------------------------- |
-| `PUT`    | `/api/:table/:id`          | Upsert a record                                                |
-| `GET`    | `/api/:table/:id`          | Get a record by ID                                             |
-| `GET`    | `/api/:table`              | Query records (supports `?parentId=&orderBy=&orderDirection=`) |
-| `DELETE` | `/api/:table/:id`          | Delete a record                                                |
-| `DELETE` | `/api/:table?parentId=xxx` | Delete records matching parentId                               |
-| `GET`    | `/api/:table/_count`       | Count records (supports `?parentId=`)                          |
-| `POST`   | `/api/_clear-all`          | Nuclear option - clear all user data                           |
-| `GET`    | `/health`                  | Health check (no auth required)                                |
+| Method   | Endpoint                   | Description                                                                                                         |
+| -------- | -------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `PUT`    | `/api/:table/:id`          | Upsert a record                                                                                                     |
+| `GET`    | `/api/:table/:id`          | Get a record by ID                                                                                                  |
+| `GET`    | `/api/:table`              | Query records (supports `?parentId=&orderBy=&orderDirection=`, plus `limit=&beforeTimestamp=&beforeId=` for paging) |
+| `DELETE` | `/api/:table/:id`          | Delete a record                                                                                                     |
+| `DELETE` | `/api/:table?parentId=xxx` | Delete records matching parentId                                                                                    |
+| `GET`    | `/api/:table/_count`       | Count records (supports `?parentId=`)                                                                               |
+| `POST`   | `/api/_clear-all`          | Nuclear option - clear all user data                                                                                |
+| `GET`    | `/health`                  | Health check (no auth required)                                                                                     |
 
 ### Valid Tables
 

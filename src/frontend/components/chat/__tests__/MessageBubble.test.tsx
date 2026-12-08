@@ -1,6 +1,5 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import MessageBubble from '../MessageBubble';
 import type { Message } from '../../../../shared/protocol/types';
 import type { MessageBubbleProps } from '../types';
@@ -16,14 +15,6 @@ vi.mock('../../../hooks/useIsMobile', () => ({
 // Mock utilities
 vi.mock('../../../lib/markdownRenderer', () => ({
   renderMarkdownSafe: (text: string) => `<div>${text}</div>`,
-}));
-
-vi.mock('../../../lib/messageFormatters', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../lib/messageFormatters')>()),
-  stripMetadata: (content: string) => content.replace(/<metadata>.*?<\/metadata>/gs, ''),
-  formatTimestamp: (date: Date) => date.toISOString().split('T')[0],
-  formatTokens: (label: string, count?: number) => (count ? `${label}${count}` : ''),
-  formatTokenCount: (count: number) => `${(count / 1000).toFixed(1)}k`,
 }));
 
 vi.mock('../../../lib/alerts', () => ({
@@ -55,9 +46,10 @@ class MockResizeObserver {
     mockResizeObserverInstance = this;
   }
 }
-global.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
 
-// Helper function to create test messages
+const originalResizeObserver = global.ResizeObserver;
+const originalGetBoundingClientRect = HTMLDivElement.prototype.getBoundingClientRect;
+
 function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unknown> {
   return {
     id: 'msg_test_123',
@@ -71,7 +63,6 @@ function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unkno
   };
 }
 
-// Helper function to create test props
 function createProps(overrides: Partial<MessageBubbleProps> = {}): MessageBubbleProps {
   return {
     message: createMessage(),
@@ -89,6 +80,12 @@ describe('MessageBubble', () => {
     vi.clearAllMocks();
     mockUseIsMobile.mockReturnValue(false);
     mockResizeObserverInstance = null;
+    global.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+  });
+
+  afterEach(() => {
+    global.ResizeObserver = originalResizeObserver;
+    HTMLDivElement.prototype.getBoundingClientRect = originalGetBoundingClientRect;
   });
 
   describe('Component Delegation', () => {
@@ -98,7 +95,6 @@ describe('MessageBubble', () => {
       });
       const { container } = render(<MessageBubble {...props} />);
 
-      // User messages have blue bubble and right alignment
       const bubble = container.querySelector('.bg-blue-600');
       expect(bubble).toBeInTheDocument();
       const wrapper = container.querySelector('.items-end');
@@ -120,12 +116,11 @@ describe('MessageBubble', () => {
       });
       const { container } = render(<MessageBubble {...props} />);
 
-      // Assistant with renderingContent should not have items-end
       const wrapper = container.querySelector('.items-end');
       expect(wrapper).not.toBeInTheDocument();
     });
 
-    it('passes onAction to UserMessageBubble', async () => {
+    it('passes onAction to UserMessageBubble and invokes it on action click', () => {
       const onAction = vi.fn();
       const props = createProps({
         message: createMessage({ role: 'user' }),
@@ -133,57 +128,73 @@ describe('MessageBubble', () => {
       });
       render(<MessageBubble {...props} />);
 
-      // Edit and Fork buttons live on the info bar's expanded row
-      await userEvent.click(screen.getByRole('button', { name: 'Message details' }));
-      expect(screen.getByTitle('Edit message')).toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
       expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
+      fireEvent.click(screen.getByTitle('Edit message'));
+
+      expect(onAction).toHaveBeenCalledWith('edit', 'msg_test_123');
+    });
+
+    // agy chats pass a fork-only action set: agy can't rewind its conversation.
+    const FORK_ONLY: MessageBubbleProps['actions'] = new Set(['fork']);
+    const assistant = () =>
+      createMessage({
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: 'Test response',
+          renderingContent: [
+            { category: 'text', blocks: [{ type: 'text', text: 'Test response' }] },
+          ],
+        },
+      });
+
+    it('offers rollback on an assistant message by default', () => {
+      render(<MessageBubble {...createProps({ message: assistant(), onAction: vi.fn() })} />);
+      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
+      expect(screen.getByTitle('Roll back to here')).toBeInTheDocument();
+    });
+
+    it('drops rollback from an assistant message when the list does not support it', () => {
+      render(
+        <MessageBubble
+          {...createProps({ message: assistant(), onAction: vi.fn(), actions: FORK_ONLY })}
+        />
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
+      expect(screen.queryByTitle('Roll back to here')).not.toBeInTheDocument();
+    });
+
+    it('keeps fork but not edit on a user message with a fork-only action set', () => {
+      render(
+        <MessageBubble
+          {...createProps({
+            message: createMessage({ role: 'user' }),
+            onAction: vi.fn(),
+            actions: FORK_ONLY,
+          })}
+        />
+      );
+      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
+      expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
+      expect(screen.queryByTitle('Edit message')).not.toBeInTheDocument();
     });
   });
 
   describe('Virtual Scrolling', () => {
-    it('renders placeholder div when hidden and a height was measured', () => {
-      const props = createProps({
-        isHidden: true,
-        getHeight: () => 150,
-      });
-      const { container } = render(<MessageBubble {...props} />);
+    it('renders hidden placeholder with aria-hidden, spacing, and height from getHeight', () => {
+      const { container, rerender } = render(
+        <MessageBubble {...createProps({ isHidden: true, getHeight: () => 150 })} />
+      );
 
       const placeholder = container.querySelector('[aria-hidden="true"]');
       expect(placeholder).toBeInTheDocument();
-      expect(placeholder).toHaveStyle({ height: '150px' });
-    });
-
-    it('placeholder takes its height from getHeight', () => {
-      const props = createProps({
-        isHidden: true,
-        getHeight: () => 250,
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      const placeholder = container.querySelector('[aria-hidden="true"]');
-      expect(placeholder).toHaveStyle({ height: '250px' });
-    });
-
-    it('placeholder has aria-hidden attribute', () => {
-      const props = createProps({
-        isHidden: true,
-        getHeight: () => 150,
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      const placeholder = container.querySelector('[aria-hidden="true"]');
       expect(placeholder).toHaveAttribute('aria-hidden', 'true');
-    });
-
-    it('placeholder maintains proper spacing', () => {
-      const props = createProps({
-        isHidden: true,
-        getHeight: () => 150,
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      const placeholder = container.querySelector('[aria-hidden="true"]');
       expect(placeholder).toHaveClass('mb-4', 'px-4');
+      expect(placeholder).toHaveStyle({ height: '150px' });
+
+      rerender(<MessageBubble {...createProps({ isHidden: true, getHeight: () => 250 })} />);
+      expect(container.querySelector('[aria-hidden="true"]')).toHaveStyle({ height: '250px' });
     });
 
     it('renders full content when not hidden', () => {
@@ -218,20 +229,23 @@ describe('MessageBubble', () => {
       expect(screen.getByText('Content without cached height')).toBeInTheDocument();
     });
 
-    it('measureRef callback calls onRegister on mount', () => {
+    it('measureRef callback calls onRegister on mount and null on unmount', () => {
       const onRegister = vi.fn();
       const props = createProps({ onRegister });
 
-      render(<MessageBubble {...props} />);
-
+      const { unmount } = render(<MessageBubble {...props} />);
       expect(onRegister).toHaveBeenCalledWith('msg_test_123', expect.any(HTMLDivElement));
+
+      onRegister.mockClear();
+      unmount();
+      expect(onRegister).toHaveBeenCalledWith('msg_test_123', null);
     });
 
     it('measureRef callback calls onMeasureHeight with measured height', () => {
       const onMeasureHeight = vi.fn();
       const props = createProps({ onMeasureHeight });
 
-      const mockGetBoundingClientRect = vi.fn().mockReturnValue({
+      HTMLDivElement.prototype.getBoundingClientRect = vi.fn().mockReturnValue({
         height: 120,
         width: 800,
         top: 0,
@@ -243,32 +257,20 @@ describe('MessageBubble', () => {
         toJSON: () => {},
       });
 
-      HTMLDivElement.prototype.getBoundingClientRect = mockGetBoundingClientRect;
-
       render(<MessageBubble {...props} />);
 
       expect(onMeasureHeight).toHaveBeenCalledWith('msg_test_123', 120);
     });
 
-    it('measureRef callback calls onRegister with null on unmount', () => {
-      const onRegister = vi.fn();
-      const props = createProps({ onRegister });
+    it('ResizeObserver observes while visible and disconnects on unmount', () => {
+      const { unmount } = render(<MessageBubble {...createProps({ isHidden: false })} />);
 
-      const { unmount } = render(<MessageBubble {...props} />);
+      const observerInstance = mockResizeObserverInstance;
+      expect(observerInstance).not.toBeNull();
+      expect(observerInstance!.observe).toHaveBeenCalled();
 
-      onRegister.mockClear();
       unmount();
-
-      expect(onRegister).toHaveBeenCalledWith('msg_test_123', null);
-    });
-
-    it('ResizeObserver created when not hidden', () => {
-      const props = createProps({ isHidden: false });
-
-      render(<MessageBubble {...props} />);
-
-      expect(mockResizeObserverInstance).not.toBeNull();
-      expect(mockResizeObserverInstance!.observe).toHaveBeenCalled();
+      expect(observerInstance!.disconnect).toHaveBeenCalled();
     });
 
     it('ResizeObserver calls onMeasureHeight on height changes', () => {
@@ -288,7 +290,6 @@ describe('MessageBubble', () => {
         disconnect = vi.fn();
       }
 
-      const originalObserver = global.ResizeObserver;
       global.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
 
       render(<MessageBubble {...props} />);
@@ -302,21 +303,6 @@ describe('MessageBubble', () => {
       resizeCallback!([mockEntry], {} as ResizeObserver);
 
       expect(onMeasureHeight).toHaveBeenCalledWith('msg_test_123', 180);
-
-      global.ResizeObserver = originalObserver;
-    });
-
-    it('ResizeObserver disconnects when component unmounts', () => {
-      const props = createProps({ isHidden: false });
-
-      const { unmount } = render(<MessageBubble {...props} />);
-
-      const observerInstance = mockResizeObserverInstance;
-      expect(observerInstance).not.toBeNull();
-
-      unmount();
-
-      expect(observerInstance!.disconnect).toHaveBeenCalled();
     });
 
     it('ResizeObserver disconnects when it becomes hidden', () => {
@@ -334,7 +320,7 @@ describe('MessageBubble', () => {
   });
 
   describe('Injected File Routing', () => {
-    it('routes user message with injected_file blocks to UserMessageBubble (blue bubble)', () => {
+    it('routes user message with injected_file blocks to UserMessageBubble (not ToolResultBubble)', () => {
       const props = createProps({
         message: createMessage({
           role: 'user',
@@ -354,6 +340,11 @@ describe('MessageBubble', () => {
                     path: 'src/foo.ts',
                     content: 'const foo = 1;',
                   },
+                  {
+                    type: 'injected_file',
+                    path: 'src/bar.ts',
+                    content: 'const bar = 2;',
+                  },
                 ],
               },
             ],
@@ -362,42 +353,9 @@ describe('MessageBubble', () => {
       });
       const { container } = render(<MessageBubble {...props} />);
 
-      // Should render as blue user bubble, not ToolResultBubble
       expect(container.querySelector('.bg-blue-600')).toBeInTheDocument();
       expect(container.querySelector('.items-end')).toBeInTheDocument();
-      // Message text should be visible
       expect(screen.getByText('Analyze this file')).toBeInTheDocument();
-    });
-
-    it('does NOT treat injected_file blocks as tool_result (no ToolResultBubble)', () => {
-      const props = createProps({
-        message: createMessage({
-          role: 'user',
-          content: {
-            type: 'text',
-            content: 'Check these',
-            renderingContent: [
-              {
-                category: 'text',
-                blocks: [{ type: 'text', text: 'Check these' }],
-              },
-              {
-                category: 'backstage',
-                blocks: [
-                  { type: 'injected_file', path: 'a.ts', content: 'a' },
-                  { type: 'injected_file', path: 'b.ts', content: 'b' },
-                ],
-              },
-            ],
-          },
-        }),
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      // Blue bubble present = UserMessageBubble
-      expect(container.querySelector('.bg-blue-600')).toBeInTheDocument();
-      // Text visible
-      expect(screen.getByText('Check these')).toBeInTheDocument();
     });
   });
 
@@ -412,7 +370,8 @@ describe('MessageBubble', () => {
       });
 
       const { rerender } = render(<MessageBubble {...props} />);
-      await waitFor(() => expect(screen.getByAltText('Attachment')).toBeInTheDocument());
+      await act(async () => {});
+      expect(screen.getByAltText('Attachment')).toBeInTheDocument();
 
       rerender(<MessageBubble {...props} isHidden getHeight={() => 150} />);
       rerender(<MessageBubble {...props} isHidden={false} getHeight={() => 150} />);

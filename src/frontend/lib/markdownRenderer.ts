@@ -416,7 +416,7 @@ function renderUncached(content: string, disableMath: boolean): string {
   const slots: SlotState = { token: newSlotToken(), html: [] };
   activeSlots = slots;
   try {
-    const parsed = (disableMath ? markedNoMath : marked).parse(content) as string;
+    const parsed = (disableMath ? markedNoMath.parse(content) : marked.parse(content)) as string;
     const clean = DOMPurify.sanitize(parsed, SANITIZE_CONFIG);
     if (slots.html.length === 0) return clean;
     const placeholder = new RegExp(`<(div|span) data-md-slot="${slots.token}-(\\d+)"></\\1>`, 'g');

@@ -1,6 +1,17 @@
 import { describe, it, expect } from 'vitest';
-import { findCheckpointIndex, findThinkingBoundary, tidyAgnosticMessage } from '../contextTidy';
-import type { Message, ToolUseBlock, ToolResultBlock } from '../../../protocol/types';
+import {
+  findCheckpointIndex,
+  findThinkingBoundary,
+  hasNonTextContent,
+  tidyAgnosticMessage,
+} from '../contextTidy';
+import type {
+  Message,
+  MessageAttachment,
+  StoredInjectedFile,
+  ToolUseBlock,
+  ToolResultBlock,
+} from '../../../protocol/types';
 
 function msg(
   id: string,
@@ -9,6 +20,10 @@ function msg(
     toolCalls?: ToolUseBlock[];
     toolResults?: ToolResultBlock[];
     text?: string;
+    attachments?: MessageAttachment[];
+    attachmentIds?: string[];
+    injectedFiles?: StoredInjectedFile[];
+    injectedFilesAfter?: StoredInjectedFile[];
   }
 ): Message<unknown> {
   return {
@@ -19,7 +34,11 @@ function msg(
       content: opts?.text ?? `text-${id}`,
       toolCalls: opts?.toolCalls,
       toolResults: opts?.toolResults,
+      attachmentIds: opts?.attachmentIds,
+      injectedFiles: opts?.injectedFiles,
+      injectedFilesAfter: opts?.injectedFilesAfter,
     },
+    attachments: opts?.attachments,
     timestamp: new Date(),
   };
 }
@@ -144,5 +163,86 @@ describe('tidyAgnosticMessage', () => {
     const m = msg('a1', 'assistant', { toolCalls: originalCalls });
     tidyAgnosticMessage(m, new Set(['filesystem']), new Set(), false);
     expect(originalCalls).toHaveLength(2);
+  });
+
+  it('keeps attachment-only user message when text is empty', () => {
+    const attachmentOnly = msg('u1', 'user', {
+      text: '',
+      attachments: [
+        { id: 'att_1', type: 'document', mimeType: 'application/pdf', data: 'JVBERi0=' },
+      ],
+    });
+    const { message } = tidyAgnosticMessage(attachmentOnly, new Set(), new Set(), false);
+    expect(message).toBe(attachmentOnly);
+  });
+
+  it('keeps empty-text message carrying attachmentIds or injected files', () => {
+    const withAttachmentId = msg('u1', 'user', { text: '', attachmentIds: ['att_1'] });
+    const withInjectedBefore = msg('u2', 'user', {
+      text: '',
+      injectedFiles: [{ path: '/a.ts', content: 'x' }],
+    });
+    const withInjectedAfter = msg('u3', 'user', {
+      text: '',
+      injectedFilesAfter: [{ path: '/b.ts', content: 'y' }],
+    });
+
+    expect(tidyAgnosticMessage(withAttachmentId, new Set(), new Set(), false).message).toBe(
+      withAttachmentId
+    );
+    expect(tidyAgnosticMessage(withInjectedBefore, new Set(), new Set(), false).message).toBe(
+      withInjectedBefore
+    );
+    expect(tidyAgnosticMessage(withInjectedAfter, new Set(), new Set(), false).message).toBe(
+      withInjectedAfter
+    );
+  });
+
+  it('keeps message with attachments even when all tool blocks are removed', () => {
+    const removedIds = new Set(['t1']);
+    const attachmentWithRemovedTool = msg('u1', 'user', {
+      text: '',
+      toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'removed' }],
+      attachments: [{ id: 'att_1', type: 'image', mimeType: 'image/png', data: 'iVBORw==' }],
+    });
+
+    const { message } = tidyAgnosticMessage(
+      attachmentWithRemovedTool,
+      new Set(),
+      removedIds,
+      false
+    );
+    expect(message).not.toBeNull();
+    expect(message!.content.toolResults).toBeUndefined();
+    expect(message!.attachments).toHaveLength(1);
+  });
+});
+
+describe('hasNonTextContent', () => {
+  it('returns false when message has no attachments or injected files', () => {
+    expect(hasNonTextContent(msg('u1', 'user', { text: '' }))).toBe(false);
+    expect(hasNonTextContent(msg('u2', 'user', { text: 'hello' }))).toBe(false);
+  });
+
+  it('returns true for loaded attachments, attachmentIds, or injected files', () => {
+    expect(
+      hasNonTextContent(
+        msg('u1', 'user', {
+          text: '',
+          attachments: [{ id: 'a', type: 'image', mimeType: 'image/png', data: 'AA==' }],
+        })
+      )
+    ).toBe(true);
+    expect(hasNonTextContent(msg('u2', 'user', { text: '', attachmentIds: ['a'] }))).toBe(true);
+    expect(
+      hasNonTextContent(
+        msg('u3', 'user', { text: '', injectedFiles: [{ path: '/f.txt', content: 'hi' }] })
+      )
+    ).toBe(true);
+    expect(
+      hasNonTextContent(
+        msg('u4', 'user', { text: '', injectedFilesAfter: [{ path: '/f.txt', content: 'hi' }] })
+      )
+    ).toBe(true);
   });
 });

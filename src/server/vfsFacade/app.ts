@@ -11,7 +11,12 @@ import { basicAuth, cors, createAuthFailureLimiter } from './middleware.js';
 import { createRouter } from './routes.js';
 import { config } from './config.js';
 
-export function createVfsApp() {
+export interface VfsAppOptions {
+  /** Override the per-window 401 cap (defaults to `AUTH_FAILURE_LIMIT`). */
+  authFailureLimit?: number;
+}
+
+export function createVfsApp(options: VfsAppOptions = {}) {
   const app = express();
   app.set('trust proxy', config.trustProxy);
 
@@ -24,7 +29,7 @@ export function createVfsApp() {
   });
 
   // Auth for all API routes, behind the wrong-password cap
-  app.use('/api', createAuthFailureLimiter(), basicAuth);
+  app.use('/api', createAuthFailureLimiter(options.authFailureLimit), basicAuth);
 
   // Mount API routes
   app.use('/api', createRouter(config.dataDir, config.accessConfig));

@@ -17,6 +17,14 @@ This is a general-purpose AI chatbot built with React (Vite).
   - Check if `development.md` or `README.md` contains obsolete information, update if necessery.
 - DON'T TOUCH THE CONTENT BEFORE `## Overview` when updating `README.md`. Make sure any new document follows `documentation-tone`
 
+## Live provider probes
+
+`/.api-keys.env` (gitignored) holds `ANTHROPIC_API_KEY`, `OPENAI_API_KEY` and `GEMINI_API_KEY`. To check a provider's real data format (request shape, stream events, usage fields) instead of guessing from docs, load it with `set -a; source .api-keys.env; set +a` and call the API with `curl`.
+
+- A key may be empty. Check with `[ -n "$ANTHROPIC_API_KEY" ]` and ask the user to fill it in if the probe needs it.
+- Never print the keys, and never copy them into code, tests, docs or commits.
+- Keep probes small (cheap model, low `max_tokens`); they cost real money.
+
 ## Dual-mode parity (worker + server)
 
 The app runs in two modes sharing the same `GremlinServer` engine: **worker mode** (Web Worker + IndexedDB / Remote Storage, `src/worker/`) and **server mode** (Node + WebSocket + SQLite, `src/server/`). Any change to one side must be checked against the other:
@@ -33,6 +41,7 @@ There are some standalone packages in this project's root.
 - storage-backend
 - cors-proxy
 - touch-grass-backend
+- tools
 
 They are npm workspaces of the root package: one root `package-lock.json` and `node_modules`. Install, `npm audit` and `npm outdated` at the root; don't create a `package-lock.json` inside a package.
 
@@ -53,6 +62,12 @@ They have their own package.json and config files (eslint, prettier, tsconfig, v
 - Build with `npm run build:vfs-server` → output in `dist/vfs-server/`.
 - Tests run as part of the main test suite: `src/server/vfsFacade/__tests__/api.test.ts`.
 - The `vfsEngine` module is also used by `FilesystemVfsAdapter` for the main server's filesystem VFS mode.
+
+### tools
+
+- Offline CLI tools that read a database file directly (storage-backend's `data.db` or server mode's `gremlin.db`), read-only, via `node:sqlite`.
+- Imports code from the main app's `src/` by relative path (`../../src/shared/...`, `../../src/server/vfsEngine`); esbuild bundles and tree-shakes it into one file, `tools/dist/gremlin-tools.js`, with no runtime dependencies. Keep it that way: no npm runtime deps, and don't import modules that drag in `GremlinServer`.
+- A change to the storage record shapes, the CSV backup format, or the vfsEngine on-disk layout must be checked against `tools/`.
 
 ### touch-grass-backend
 

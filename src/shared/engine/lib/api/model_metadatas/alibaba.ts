@@ -2,12 +2,13 @@ import type { ModelKnowledge } from '../../../../protocol/types';
 
 // Alibaba Qwen (DashScope / OpenAI- & Anthropic-compatible endpoints).
 // International (Singapore) prices, USD per 1M tokens. Every model here has a
-// 1M context window. Context tiers are in binary K (32K = 32768, 256K =
-// 262144), applied when the prompt is above the threshold.
+// 1M context window. Alibaba's K and M are decimal (32K = 32000, 1M =
+// 1000000); a tier applies when the prompt is above its threshold.
 //
-// Effort levels are Responses-only (`reasoning.effort`, which outranks
-// `enable_thinking` there). Chat Completions has no effort for these models,
-// only `thinking_budget`, so the `enable-thinking` dialect never sends one.
+// Effort levels go out on Responses only (`reasoning.effort`, which outranks
+// `enable_thinking` there): the `enable-thinking` dialect never sends one on
+// Chat Completions. Alibaba has since documented `reasoning_effort` there for
+// Qwen 4 Max and the 3.8 family; not wired yet.
 
 /** Qwen 3.8's distinct levels on Responses; server default `xhigh`. */
 const QWEN_3_8_EFFORTS: ModelKnowledge['supportedReasoningEfforts'] = ['low', 'medium', 'xhigh'];
@@ -19,7 +20,7 @@ const QWEN_API_TYPES: ModelKnowledge['matches'][number]['apiType'] = [
 ];
 
 const QWEN_COMMON = {
-  contextWindow: 1048576,
+  contextWindow: 1000000,
   reasoningMode: 'optional',
   reasoningDialect: 'enable-thinking',
   reasoningHistoryParam: 'preserve_thinking',
@@ -27,6 +28,21 @@ const QWEN_COMMON = {
 } satisfies Partial<ModelKnowledge>;
 
 export const ALIBABA_MODELS: ModelKnowledge[] = [
+  // Qwen 4 Max (Singapore 2026-11-16), flat across the full 1M context.
+  // Implicit and explicit cache reads both bill 0.075; the write is the
+  // 5-minute explicit rate. Effort is low / high (default) / xhigh. Thinking
+  // mode can stretch reasoning plus answer to 262144 tokens; the answer alone
+  // caps at 131072.
+  {
+    matches: [{ apiType: QWEN_API_TYPES, modelIdFuzz: [{ modelIdPrefix: 'qwen4-max' }] }],
+    inputPrice: 1.5,
+    cacheReadPrice: 0.075,
+    cacheWritePrice: 1.875,
+    outputPrice: 4.5,
+    maxOutputTokens: 131072,
+    supportedReasoningEfforts: ['low', 'high', 'xhigh'],
+    ...QWEN_COMMON,
+  },
   // Qwen 3.8 Max (alias moved to the 0902 snapshot on 2026-09-05) and the
   // hosted open-weights qwen3.8-2.4t-a95b, same price. Flat across the full 1M
   // context. Cache read is the implicit-cache rate; explicit caching ($0.17
@@ -55,11 +71,14 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: QWEN_3_8_EFFORTS,
     ...QWEN_COMMON,
   },
-  // Qwen 3.8 27B (2026-08-17), flat up to 1M. No published cache price.
+  // Qwen 3.8 27B (2026-08-17), flat up to 1M. Cache read is the implicit-cache
+  // rate; explicit caching ($0.05 read / $0.625 write) not billed.
   {
     matches: [{ apiType: QWEN_API_TYPES, modelIdFuzz: [{ modelIdPrefix: 'qwen3.8-27b' }] }],
     inputPrice: 0.5,
+    cacheReadPrice: 0.1,
     outputPrice: 3.0,
+    maxOutputTokens: 131072,
     supportedReasoningEfforts: [],
     ...QWEN_COMMON,
   },
@@ -69,6 +88,7 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     inputPrice: 2.5,
     cacheReadPrice: 0.5,
     outputPrice: 7.5,
+    maxOutputTokens: 131072,
     supportedReasoningEfforts: [],
     ...QWEN_COMMON,
   },
@@ -80,8 +100,9 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.08,
     outputPrice: 1.6,
     contextPricingTiers: [
-      { thresholdTokens: 262144, inputPrice: 1.2, cacheReadPrice: 0.24, outputPrice: 4.8 },
+      { thresholdTokens: 256000, inputPrice: 1.2, cacheReadPrice: 0.24, outputPrice: 4.8 },
     ],
+    maxOutputTokens: 131072,
     supportedReasoningEfforts: [],
     ...QWEN_COMMON,
   },
@@ -92,8 +113,8 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.006,
     outputPrice: 0.13,
     contextPricingTiers: [
-      { thresholdTokens: 32768, inputPrice: 0.1, cacheReadPrice: 0.02, outputPrice: 0.4 },
-      { thresholdTokens: 262144, inputPrice: 0.2, cacheReadPrice: 0.04, outputPrice: 0.8 },
+      { thresholdTokens: 32000, inputPrice: 0.1, cacheReadPrice: 0.02, outputPrice: 0.4 },
+      { thresholdTokens: 256000, inputPrice: 0.2, cacheReadPrice: 0.04, outputPrice: 0.8 },
     ],
     maxOutputTokens: 131072,
     supportedReasoningEfforts: [],
@@ -109,7 +130,7 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     outputPrice: 3.0,
     contextPricingTiers: [
       {
-        thresholdTokens: 262144,
+        thresholdTokens: 256000,
         inputPrice: 2.0,
         cacheReadPrice: 0.2,
         cacheWritePrice: 2.5,
@@ -129,7 +150,7 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     outputPrice: 1.5,
     contextPricingTiers: [
       {
-        thresholdTokens: 262144,
+        thresholdTokens: 256000,
         inputPrice: 1.0,
         cacheReadPrice: 0.1,
         cacheWritePrice: 1.25,

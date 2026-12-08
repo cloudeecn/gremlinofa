@@ -888,7 +888,7 @@ export const fsTool: ClientSideTool = {
   name: 'filesystem',
   displayName: 'Filesystem Access',
   displaySubtitle: 'Read/write VFS files (/memories readonly by default)',
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
   optionDefinitions: [
     {
       type: 'boolean',

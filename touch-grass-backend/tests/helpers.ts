@@ -1,10 +1,14 @@
 import crypto from 'crypto';
-import type { Server } from 'http';
+import http from 'http';
 import type { AddressInfo } from 'net';
-import { createApp } from '../src/app.js';
+import { createApp, type CreateAppOptions } from '../src/app.js';
 import { config, type Config } from '../src/config.js';
 import * as db from '../src/db.js';
+import type { ScryptParams } from '../src/passwords.js';
 import { createPollRegistry, type PollRegistry } from '../src/pollManager.js';
+
+/** Low-cost scrypt params for tests that do not check the production cost itself. */
+export const FAST_SCRYPT_PARAMS: ScryptParams = { N: 16, r: 1, p: 1 };
 
 export function basicAuth(callerId: string, password: string): string {
   return 'Basic ' + Buffer.from(`${callerId}:${password}`, 'utf8').toString('base64');
@@ -13,31 +17,62 @@ export function basicAuth(callerId: string, password: string): string {
 /** vitest.config.ts sets API_PASSWORD, so this is the password the default test app expects. */
 export const VALID_AUTH = basicAuth('test-caller', config.apiPassword);
 
-export interface TestServer {
+export interface TestServerHost {
   baseUrl: string;
-  server: Server;
-  /** This app's long-poll waiters; nothing is shared with other test servers. */
-  polls: PollRegistry;
+  /** This app's long-poll waiters; replaced on every `reset()`. */
+  readonly polls: PollRegistry;
+  /** Swaps in a fresh Express app and PollRegistry on the same listening socket. */
+  reset: (overrides?: Partial<Config>, appOptions?: CreateAppOptions) => void;
   close: () => Promise<void>;
 }
 
-export async function startTestServer(overrides: Partial<Config> = {}): Promise<TestServer> {
-  const polls = createPollRegistry();
-  const app = createApp({ ...config, ...overrides }, polls);
-  const server = await new Promise<Server>((resolve, reject) => {
-    const listening = app.listen(0, '127.0.0.1', err => (err ? reject(err) : resolve(listening)));
+/**
+ * Starts one listening HTTP server whose Express app and PollRegistry can be swapped between
+ * tests via `reset()`. Avoids per-test socket bind/teardown and keeps HTTP keep-alive warm while
+ * giving every test fresh app state (rate limiters, login backoff, config, polls).
+ */
+export async function startTestServerHost(
+  defaultOverrides: Partial<Config> = {},
+  defaultAppOptions: CreateAppOptions = {}
+): Promise<TestServerHost> {
+  let polls = createPollRegistry();
+  let app = createApp({ ...config, ...defaultOverrides }, polls, defaultAppOptions);
+  const server = http.createServer((req, res) => app(req, res));
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
   });
   const { port } = server.address() as AddressInfo;
   return {
     baseUrl: `http://127.0.0.1:${port}`,
-    server,
-    polls,
+    get polls() {
+      return polls;
+    },
+    reset(overrides: Partial<Config> = {}, appOptions: CreateAppOptions = {}) {
+      polls.cancelAll();
+      polls = createPollRegistry();
+      app = createApp({ ...config, ...defaultOverrides, ...overrides }, polls, {
+        ...defaultAppOptions,
+        ...appOptions,
+      });
+    },
     close: () =>
       new Promise<void>(resolve => {
+        polls.cancelAll();
         server.closeAllConnections();
         server.close(() => resolve());
       }),
   };
+}
+
+/** Clears every row from the active database without rebuilding its schema. */
+export function clearDatabase(): void {
+  db.getDatabase().exec(
+    'DELETE FROM requests; DELETE FROM messages; DELETE FROM sessions; DELETE FROM users;'
+  );
 }
 
 export interface CallOptions {

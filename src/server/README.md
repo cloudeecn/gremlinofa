@@ -46,19 +46,24 @@ Options:
 
 By default the server reads a `.env` file from the working directory if present. Pass `--instance-env <path>` to load a specific file instead — the working-directory `.env` is then ignored, and a missing or unreadable file is a hard startup error (the implicit `.env` stays optional). Either way, explicit environment variables take precedence over env-file values, so systemd `EnvironmentFile` or shell exports always win.
 
-With `--instance-env`, relative `STORAGE_PATH`, `VFS_BASE_PATH`, and `CLAUDE_AGENT_SESSION_DIR` values resolve against the env file's directory instead of the working directory. The env file _is_ the instance: drop a copy of `.env.example` into a directory, point the server at it from anywhere, and the data lands next to it.
+With `--instance-env`, relative `STORAGE_PATH`, `VFS_BASE_PATH`, `CLAUDE_AGENT_SESSION_DIR` and `AGY_SESSION_DIR` values resolve against the env file's directory instead of the working directory. The env file _is_ the instance: drop a copy of `.env.example` into a directory, point the server at it from anywhere, and the data lands next to it.
 
 Why not `--env-file`? Node claims that flag for itself — current Node even grabs it when it comes _after_ the script path, with its own parsing dialect and its own missing-file error. We picked a name Node won't fight over.
 
 Configuration variables:
 
-| Variable        | Default             | Description                                      |
-| --------------- | ------------------- | ------------------------------------------------ |
-| `PORT`          | `3100`              | WebSocket listen port                            |
-| `HOST`          | `127.0.0.1`         | Bind address                                     |
-| `STORAGE_PATH`  | `./data/gremlin.db` | SQLite database file                             |
-| `VFS_MODE`      | `filesystem`        | `filesystem` (real files) or `encrypted` (blobs) |
-| `VFS_BASE_PATH` | `./data/vfs`        | Base directory for filesystem VFS                |
+| Variable              | Default                                | Description                                                 |
+| --------------------- | -------------------------------------- | ----------------------------------------------------------- |
+| `PORT`                | `3100`                                 | WebSocket listen port                                       |
+| `HOST`                | `127.0.0.1`                            | Bind address                                                |
+| `STORAGE_PATH`        | `./data/gremlin.db`                    | SQLite database file                                        |
+| `VFS_MODE`            | `filesystem`                           | `filesystem` (real files) or `encrypted` (blobs)            |
+| `VFS_BASE_PATH`       | `./data/vfs`                           | Base directory for filesystem VFS                           |
+| `AGY_SESSION_DIR`     | `<dirname(STORAGE_PATH)>/agy-sessions` | Workspace parent for the `agy` provider                     |
+| `AGY_IDLE_TIMEOUT_MS` | `3600000`                              | Idle timeout before closing a pooled `agy acp` process (ms) |
+| `AGY_MAX_PROCESSES`   | `8`                                    | Maximum live pooled `agy acp` processes before LRU eviction |
+
+See `deploy/.env.example` for the rest (`VFS_FOLLOW_SYMLINKS`, `VFS_EXTRA_ROOTS`, `CLAUDE_AGENT_SESSION_DIR`). Set `AGY_DEBUG=1` to log raw `agy acp` JSON-RPC traffic (off by default — carries conversation content).
 
 > **Deploy this for yourself.** Server mode is single-tenant — there's no per-user authz here. With the default `VFS_MODE=filesystem`, your AI's files (and their paths) live **unencrypted** on disk: great for `ls`/`grep`/vim, but readable by anyone with disk access. Run it on hardware you trust, and put TLS + auth in front via a reverse proxy. (`VFS_MODE=encrypted` stores blobs instead if you want the files opaque at rest.)
 
@@ -163,6 +168,7 @@ Honest warnings:
 - Two instances sharing a `STORAGE_PATH` is on you — there's no lock detection, and SQLite corruption is a lousy way to find out.
 - A duplicate `PORT` dies loudly with `EADDRINUSE` at startup and systemd restart-loops it. That's the alarm working, not a bug.
 - The claude-agent provider needs each instance's user to have a writable `$HOME` with `claude setup-token` done — and the unit's `ProtectHome=true` blocks home access, same caveat as the single-instance unit.
+- Same story for the agy provider: the instance's user needs a writable `$HOME` where `agy` is already signed in, since agy keeps both its login and its conversations under `~/.gemini`.
 
 ## Reverse Proxy
 

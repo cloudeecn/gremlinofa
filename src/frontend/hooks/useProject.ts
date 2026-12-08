@@ -1,14 +1,19 @@
 import { useAppActions } from './useApp';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useStableCallback } from './useStableCallback';
 import { activeLoopsStore, gremlinClient } from '../client';
-import type { Chat, MessageAttachment, Project } from '../../shared/protocol/types';
+import type {
+  Chat,
+  ChatListCursor,
+  ChatSummary,
+  MessageAttachment,
+  Project,
+} from '../../shared/protocol/types';
 import { generateUniqueId } from '../../shared/protocol/idGenerator';
 import { showAlert } from '../lib/alerts';
 
 export interface UseProjectCallbacks {
   onProjectLoaded?: (projectId: string, project: Project) => void;
-  onChatsLoaded?: (projectId: string, chats: Chat[]) => void;
   onChatCreated?: (projectId: string, chat: Chat) => void;
 }
 
@@ -21,9 +26,15 @@ export interface UseProjectProps {
 
 export interface UseProjectReturn {
   project: Project | null;
-  chats: Chat[];
+  /** The pages loaded so far, newest first. */
+  chats: ChatSummary[];
   isLoading: boolean;
   isCreatingChat: boolean;
+  /** Older chats exist beyond the loaded pages. */
+  hasMoreChats: boolean;
+  isLoadingMoreChats: boolean;
+  /** Append the next page. No-op while one is in flight or when none is left. */
+  loadMoreChats: () => Promise<void>;
 
   // Operations. Their identities are stable across renders, so they can be
   // handed to memoized children; each reads the project from the last commit.
@@ -50,8 +61,14 @@ export function useProject({
 }: UseProjectProps): UseProjectReturn {
   const app = useAppActions();
   const [project, setProject] = useState<Project | null>(null);
-  const [chats, setChats] = useState<Chat[]>([]);
+  const [chats, setChats] = useState<ChatSummary[]>([]);
+  const [nextCursor, setNextCursor] = useState<ChatListCursor | undefined>();
   const [isLoading, setIsLoading] = useState(false);
+  const [isLoadingMoreChats, setIsLoadingMoreChats] = useState(false);
+  // Identifies the current load effect run; a page answered for an earlier
+  // run is dropped. Holds that run's live rows too, for later pages.
+  const currentLoad = useRef<{ liveRows: Map<string, Chat> } | null>(null);
+  const isFetchingMore = useRef(false);
   const [isCreatingChat, setIsCreatingChat] = useState(false);
 
   // Callers pass `callbacks` inline, so its identity changes every render.
@@ -59,11 +76,7 @@ export function useProject({
   const notifyProjectLoaded = useStableCallback((id: string, loaded: Project) =>
     callbacks?.onProjectLoaded?.(id, loaded)
   );
-  const notifyChatsLoaded = useStableCallback((id: string, loaded: Chat[]) =>
-    callbacks?.onChatsLoaded?.(id, loaded)
-  );
 
-  // Single sequential loading effect to avoid race conditions
   useEffect(() => {
     let isCancelled = false;
 
@@ -71,6 +84,8 @@ export function useProject({
     // that arrive while getChats is in flight win over its answer, which may
     // have been read before them. Rows are never inserted or re-sorted.
     const liveRows = new Map<string, Chat>();
+    currentLoad.current = { liveRows };
+    isFetchingMore.current = false;
     const unsubscribeLiveRows = withChats
       ? activeLoopsStore.onChatUpdated(chat => {
           if (chat.projectId !== projectId) return;
@@ -88,9 +103,17 @@ export function useProject({
     const loadProjectData = async () => {
       console.debug('[useProject] Starting load sequence for:', projectId);
       setIsLoading(true);
+      // The previous project's cursor must not page this one
+      setIsLoadingMoreChats(false);
+      setNextCursor(undefined);
 
       try {
-        // 1. Load project
+        // The first chat page only needs the id, so it doesn't wait for the
+        // project. The no-op catch keeps a getProject failure from leaving
+        // this request's rejection unhandled; the await below still throws.
+        const firstPageRequest = withChats ? gremlinClient.getChats(projectId) : undefined;
+        firstPageRequest?.catch(() => {});
+
         const loadedProject = await gremlinClient.getProject(projectId);
         if (!loadedProject) {
           throw new Error(`Project not found: ${projectId}`);
@@ -101,19 +124,14 @@ export function useProject({
         setProject(loadedProject);
         notifyProjectLoaded(projectId, loadedProject);
 
-        if (!withChats) return;
+        if (!firstPageRequest) return;
 
-        // 2. Load chats
-        const loadedChats = (await gremlinClient.getChats(projectId)).map(
-          chat => liveRows.get(chat.id) ?? chat
-        );
+        const firstPage = await firstPageRequest;
         if (isCancelled) return;
 
-        console.debug('[useProject] Chats loaded, count:', loadedChats.length);
-        // messageCount backfill happens server-side now (see GremlinServer's
-        // listChatsWithMessageCounts). The frontend just displays.
-        setChats(loadedChats);
-        notifyChatsLoaded(projectId, loadedChats);
+        console.debug('[useProject] Chats loaded, count:', firstPage.chats.length);
+        setChats(firstPage.chats.map(chat => liveRows.get(chat.id) ?? chat));
+        setNextCursor(firstPage.nextCursor);
       } catch (error) {
         console.error('[useProject] Error loading project data:', error);
         if (!isCancelled) {
@@ -132,7 +150,40 @@ export function useProject({
       isCancelled = true;
       unsubscribeLiveRows?.();
     };
-  }, [projectId, withChats, notifyProjectLoaded, notifyChatsLoaded]);
+  }, [projectId, withChats, notifyProjectLoaded]);
+
+  const loadMoreChats = useStableCallback(async () => {
+    const load = currentLoad.current;
+    if (!load || !nextCursor || isFetchingMore.current) return;
+
+    isFetchingMore.current = true;
+    setIsLoadingMoreChats(true);
+    try {
+      const page = await gremlinClient.getChats(projectId, { before: nextCursor });
+      if (currentLoad.current !== load) return;
+
+      // A chat modified since the earlier pages were read sorts into them
+      // again; the row already listed stays where it is.
+      setChats(prev => {
+        const listedIds = new Set(prev.map(chat => chat.id));
+        const older = page.chats
+          .filter(chat => !listedIds.has(chat.id))
+          .map(chat => load.liveRows.get(chat.id) ?? chat);
+        return [...prev, ...older];
+      });
+      setNextCursor(page.nextCursor);
+    } catch (error) {
+      console.error('[useProject] Error loading more chats:', error);
+      if (currentLoad.current === load) {
+        showAlert('Error', 'Failed to load more chats');
+      }
+    } finally {
+      if (currentLoad.current === load) {
+        isFetchingMore.current = false;
+        setIsLoadingMoreChats(false);
+      }
+    }
+  });
 
   const createNewChat = useStableCallback(
     async (
@@ -258,6 +309,9 @@ export function useProject({
     chats,
     isLoading,
     isCreatingChat,
+    hasMoreChats: nextCursor !== undefined,
+    isLoadingMoreChats,
+    loadMoreChats,
     createNewChat,
     deleteChat,
     updateProject,

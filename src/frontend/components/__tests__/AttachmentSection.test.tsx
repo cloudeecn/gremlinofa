@@ -96,6 +96,7 @@ describe('AttachmentSection', () => {
             id: 'chat_1_att_1',
             messageId: 'chat_1_msg_1',
             timestamp: new Date('2024-01-10'),
+            type: 'image',
             mimeType: 'image/png',
             data: 'x',
           },
@@ -127,6 +128,37 @@ describe('AttachmentSection', () => {
 
     fireEvent.click(screen.getByRole('checkbox'));
     expect(onSelectAll).toHaveBeenCalledWith('chat_1');
+  });
+
+  it('renders non-image attachments with extension badge, filename, and filename tooltip', () => {
+    render(
+      <AttachmentSection
+        section={makeSection('chat_1')}
+        loadedData={[
+          {
+            id: 'chat_1_att_1',
+            messageId: 'chat_1_msg_1',
+            timestamp: new Date('2024-01-10'),
+            type: 'document',
+            mimeType: 'application/pdf',
+            data: 'JVBERi0=',
+            filename: 'invoice.pdf',
+            size: 1024,
+          },
+        ]}
+        selectedIds={new Set()}
+        onToggleSelection={vi.fn()}
+        onSelectAll={vi.fn()}
+        onDeselectAll={vi.fn()}
+        onVisibilityChange={vi.fn()}
+        scrollRoot={null}
+      />
+    );
+
+    expect(screen.getByText('PDF')).toBeInTheDocument();
+    expect(screen.getByText('invoice.pdf')).toBeInTheDocument();
+    const tileButton = screen.getByRole('button');
+    expect(tileButton.getAttribute('title')).toContain('invoice.pdf');
   });
 
   describe('inside AttachmentManagerView', () => {

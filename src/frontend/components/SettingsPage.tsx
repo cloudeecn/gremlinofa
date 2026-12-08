@@ -4,8 +4,9 @@ import { useApiDefinitions, useAppActions } from '../hooks/useApp';
 import { useAlert } from '../hooks/useAlert';
 import { useIsMobile } from '../hooks/useIsMobile';
 import type { APIDefinition } from '../../shared/protocol/types';
-import { isChatgptSignedIn } from '../../shared/protocol/apiDefinition';
+import { isChatgptSignedIn, usesHostCli } from '../../shared/protocol/apiDefinition';
 import { getApiTypeDisplayName, getApiDefinitionIcon } from '../lib/apiTypeUtils';
+import AgyQuotaSection from './settings/AgyQuotaSection';
 import ApiDefinitionForm from './settings/ApiDefinitionForm';
 
 interface SettingsPageProps {
@@ -25,10 +26,24 @@ function statusBadge(def: APIDefinition): { className: string; text: string } {
   if (def.apiKey && def.apiKey.trim() !== '') {
     return { className: 'bg-green-100 text-green-800', text: 'Configured' };
   }
-  // Empty key = host `claude` CLI credentials — configured, not missing.
-  if (def.apiType === 'claude-agent')
-    return { className: 'bg-blue-100 text-blue-800', text: 'Host CLI' };
+  // Empty key = the host CLI's own credentials — configured, not missing.
+  if (usesHostCli(def.apiType)) return { className: 'bg-blue-100 text-blue-800', text: 'Host CLI' };
   return { className: 'bg-red-100 text-red-800', text: 'Not Set' };
+}
+
+function subscriptionPricingNotice(def: APIDefinition): string | null {
+  const billingTarget =
+    def.apiType === 'chatgpt-subscription'
+      ? 'bills your ChatGPT plan'
+      : def.apiType === 'agy'
+        ? 'uses your Antigravity account quota'
+        : def.apiType === 'claude-agent'
+          ? 'bills your Claude subscription'
+          : null;
+  if (!billingTarget) return null;
+  return def.advancedSettings?.isSubscription
+    ? `Usage ${billingTarget} and is tracked as $0. Turn off "Subscription service" under Advanced to see what it would have cost at API-list prices.`
+    : `Usage ${billingTarget}, but costs are shown at API-list prices so you can see what you would have spent. Turn on "Subscription service" under Advanced to track $0 instead.`;
 }
 
 export default function SettingsPage({ onMenuPress }: SettingsPageProps) {
@@ -104,6 +119,7 @@ export default function SettingsPage({ onMenuPress }: SettingsPageProps) {
                     ? openForm
                     : null;
                 const badge = statusBadge(def);
+                const pricingNotice = subscriptionPricingNotice(def);
 
                 return (
                   <div key={def.id} className="rounded-lg border border-gray-200 bg-white p-4">
@@ -149,13 +165,12 @@ export default function SettingsPage({ onMenuPress }: SettingsPageProps) {
                             {badge.text}
                           </span>
                         </div>
-                        {def.apiType === 'chatgpt-subscription' && (
+                        {pricingNotice && (
                           <div className="mb-3 rounded-lg border border-yellow-300 bg-yellow-50 px-3 py-2 text-xs text-yellow-900">
-                            {def.advancedSettings?.isSubscription
-                              ? 'Usage bills your ChatGPT plan and is tracked as $0. Turn off "Subscription service" under Advanced to see what it would have cost at API-list prices.'
-                              : 'Usage bills your ChatGPT plan, but costs are shown at API-list prices so you can see what you would have spent. Turn on "Subscription service" under Advanced to track $0 instead.'}
+                            {pricingNotice}
                           </div>
                         )}
+                        {def.apiType === 'agy' && <AgyQuotaSection apiDefId={def.id} />}
                         <div className="flex gap-2">
                           <button
                             onClick={() => setOpenForm({ kind: 'edit', definitionId: def.id })}

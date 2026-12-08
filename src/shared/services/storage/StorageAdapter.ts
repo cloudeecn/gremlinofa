@@ -7,6 +7,43 @@ export interface QueryFilters {
   parentId?: string;
   orderBy?: 'timestamp' | 'createdAt';
   orderDirection?: 'asc' | 'desc';
+  /**
+   * Page size. A paged query is always newest first, ordered by
+   * `(timestamp DESC, id DESC)`, and its rows carry `id` and `timestamp` so
+   * the caller can build the next `before` cursor. `orderDirection: 'asc'`
+   * with `limit` is rejected.
+   */
+  limit?: number;
+  /** Keyset cursor: return only rows strictly after this one in page order. */
+  before?: QueryCursor;
+}
+
+/** Position of a row in `(timestamp DESC, id DESC)` order. */
+export interface QueryCursor {
+  timestamp: string;
+  id: string;
+}
+
+export interface QueryRow {
+  encryptedData: string;
+  unencryptedData?: string;
+  /** Set on paged queries (`filters.limit`). */
+  id?: string;
+  /** Set on paged queries (`filters.limit`). */
+  timestamp?: string;
+}
+
+export function assertPageableFilters(filters: QueryFilters | undefined): void {
+  if (filters?.limit === undefined) {
+    if (filters?.before) throw new Error('Query cursor `before` requires `limit`');
+    return;
+  }
+  if (!Number.isInteger(filters.limit) || filters.limit < 1) {
+    throw new Error('Query `limit` must be a positive integer');
+  }
+  if (filters.orderDirection === 'asc') {
+    throw new Error('Paged queries are newest first; `asc` with `limit` is not supported');
+  }
 }
 
 /**
@@ -101,13 +138,10 @@ export interface StorageAdapter {
   /**
    * Query records with filters
    * @param table - Table name
-   * @param filters - Query filters (parentId, ordering, pagination)
-   * @returns Array of objects with encryptedData and unencryptedData
+   * @param filters - Query filters (parentId, ordering, keyset paging)
+   * @returns Matching rows; paged queries also carry `id` and `timestamp`
    */
-  query(
-    table: string,
-    filters?: QueryFilters
-  ): Promise<Array<{ encryptedData: string; unencryptedData?: string }>>;
+  query(table: string, filters?: QueryFilters): Promise<QueryRow[]>;
 
   /**
    * Delete a record

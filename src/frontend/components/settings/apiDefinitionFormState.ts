@@ -7,6 +7,7 @@
  */
 
 import type { APIDefinition, APIType, ReasoningDialect } from '../../../shared/protocol/types';
+import { usesHostCli } from '../../../shared/protocol/apiDefinition';
 
 export type AdvancedSettings = NonNullable<APIDefinition['advancedSettings']>;
 
@@ -35,7 +36,9 @@ export interface ApiDefinitionFormState {
   nudgeThinking: boolean;
   mandateCoT: boolean;
   treatEmptyOutputAsError: boolean;
+  useServerSideFallbacks: boolean;
   treatFallbackAsError: boolean;
+  enableCacheDiagnostics: boolean;
   useStreamAccumulator: boolean;
   flexTierSupported: boolean;
 }
@@ -63,7 +66,9 @@ export const EMPTY_API_DEFINITION_FORM: ApiDefinitionFormState = {
   nudgeThinking: false,
   mandateCoT: false,
   treatEmptyOutputAsError: false,
+  useServerSideFallbacks: false,
   treatFallbackAsError: false,
+  enableCacheDiagnostics: false,
   useStreamAccumulator: false,
   flexTierSupported: false,
 };
@@ -72,18 +77,18 @@ export const EMPTY_API_DEFINITION_FORM: ApiDefinitionFormState = {
  * The subscription providers bring their own endpoint and model discovery, so
  * base URL, Local, models endpoint and the generic extra-model list don't apply.
  * claude-agent's SDK never reads them; chatgpt-subscription has a fixed base URL
- * and lists models from the ChatGPT backend.
+ * and lists models from the ChatGPT backend; agy lists models from the host CLI.
  */
 export function hidesProviderFields(apiType: APIType): boolean {
-  return apiType === 'claude-agent' || apiType === 'chatgpt-subscription';
+  return apiType === 'claude-agent' || apiType === 'chatgpt-subscription' || apiType === 'agy';
 }
 
 /**
- * Bedrock signs its requests (the proxy config skips it) and claude-agent runs
- * the host CLI, so neither shows the CORS proxy fields.
+ * Bedrock signs its requests (the proxy config skips it), and claude-agent and
+ * agy run a host CLI, so none of them shows the CORS proxy fields.
  */
 export function showsProxyFields(apiType: APIType): boolean {
-  return apiType !== 'bedrock' && apiType !== 'claude-agent';
+  return apiType !== 'bedrock' && !usesHostCli(apiType);
 }
 
 const ALL_REASONING_DIALECTS: readonly ReasoningDialect[] = [
@@ -97,8 +102,12 @@ const ALL_REASONING_DIALECTS: readonly ReasoningDialect[] = [
 export interface TypeSpecificAdvancedFields {
   /** Dialects the type's client can send; empty hides the dialect picker and its override. */
   reasoningDialects: readonly ReasoningDialect[];
+  pruneThinking: boolean;
+  pruneEmptyText: boolean;
   enforceGenuineAnthropic: boolean;
+  useServerSideFallbacks: boolean;
   treatFallbackAsError: boolean;
+  enableCacheDiagnostics: boolean;
   useStreamAccumulator: boolean;
   flexTierSupported: boolean;
 }
@@ -107,15 +116,16 @@ export interface TypeSpecificAdvancedFields {
  * AdvancedFields renders exactly these and buildAdvancedSettings saves only
  * these. Otherwise a flag ticked under one type and carried over by a type
  * switch in the add form would be stored where no form shows it, and nobody
- * could untick it (a stray flex tier on chatgpt-subscription halves its
+ * could untick it (a stray flex tier on chatgpt-subscription or agy halves its
  * reported cost in any project with flex on; a stray dialect can change its
  * request shape).
  */
 export function typeSpecificAdvancedFields(apiType: APIType): TypeSpecificAdvancedFields {
   const isChatgptSubscription = apiType === 'chatgpt-subscription';
+  const isAgy = apiType === 'agy';
   return {
     // Only the two OpenAI-compatible clients take a dialect; Anthropic, Google,
-    // Bedrock and claude-agent have their own reasoning parameters, and the
+    // Bedrock, claude-agent and agy have their own reasoning parameters, and the
     // ChatGPT backend speaks stock OpenAI. OpenRouter's object is Chat
     // Completions only: the Responses API has its own native reasoning field.
     reasoningDialects:
@@ -124,10 +134,16 @@ export function typeSpecificAdvancedFields(apiType: APIType): TypeSpecificAdvanc
         : apiType === 'responses_api'
           ? ALL_REASONING_DIALECTS.filter(d => d !== 'openrouter')
           : [],
-    enforceGenuineAnthropic: !isChatgptSubscription,
-    treatFallbackAsError: apiType === 'claude-agent',
+    // agy owns conversation history on its side and only receives the latest
+    // user message, so client-side history pruning never runs on it.
+    pruneThinking: !isAgy,
+    pruneEmptyText: !isAgy,
+    enforceGenuineAnthropic: !isChatgptSubscription && !isAgy,
+    useServerSideFallbacks: apiType === 'anthropic',
+    treatFallbackAsError: apiType === 'claude-agent' || apiType === 'anthropic',
+    enableCacheDiagnostics: apiType === 'anthropic' || apiType === 'responses_api',
     useStreamAccumulator: apiType === 'responses_api',
-    flexTierSupported: !isChatgptSubscription,
+    flexTierSupported: !isChatgptSubscription && !isAgy,
   };
 }
 
@@ -170,7 +186,9 @@ export function apiDefinitionToForm(def: APIDefinition): ApiDefinitionFormState 
     nudgeThinking: advanced?.nudgeThinking || false,
     mandateCoT: advanced?.mandateCoT || false,
     treatEmptyOutputAsError: advanced?.treatEmptyOutputAsError || false,
+    useServerSideFallbacks: advanced?.useServerSideFallbacks || false,
     treatFallbackAsError: advanced?.treatFallbackAsError || false,
+    enableCacheDiagnostics: advanced?.enableCacheDiagnostics || false,
     useStreamAccumulator: advanced?.useStreamAccumulator || false,
     flexTierSupported: advanced?.flexTierSupported || false,
   };
@@ -186,8 +204,8 @@ export function buildAdvancedSettings(form: ApiDefinitionFormState): AdvancedSet
   const shown = typeSpecificAdvancedFields(form.apiType);
   const reasoningDialect = effectiveReasoningDialect(form);
   const settings: AdvancedSettings = {
-    ...(form.pruneThinking && { pruneThinking: true }),
-    ...(form.pruneEmptyText && { pruneEmptyText: true }),
+    ...(shown.pruneThinking && form.pruneThinking && { pruneThinking: true }),
+    ...(shown.pruneEmptyText && form.pruneEmptyText && { pruneEmptyText: true }),
     ...(form.isSubscription && { isSubscription: true }),
     ...(shown.enforceGenuineAnthropic &&
       form.enforceGenuineAnthropic && { enforceGenuineAnthropic: true }),
@@ -199,7 +217,11 @@ export function buildAdvancedSettings(form: ApiDefinitionFormState): AdvancedSet
     ...(form.nudgeThinking && { nudgeThinking: true }),
     ...(form.mandateCoT && { mandateCoT: true }),
     ...(form.treatEmptyOutputAsError && { treatEmptyOutputAsError: true }),
+    ...(shown.useServerSideFallbacks &&
+      form.useServerSideFallbacks && { useServerSideFallbacks: true }),
     ...(shown.treatFallbackAsError && form.treatFallbackAsError && { treatFallbackAsError: true }),
+    ...(shown.enableCacheDiagnostics &&
+      form.enableCacheDiagnostics && { enableCacheDiagnostics: true }),
     ...(shown.useStreamAccumulator && form.useStreamAccumulator && { useStreamAccumulator: true }),
     ...(shown.flexTierSupported && form.flexTierSupported && { flexTierSupported: true }),
   };
@@ -222,7 +244,9 @@ export function formToApiDefinition(
   // chatgpt-subscription's credentials live in the backend-owned `oauth`
   // block, so it has no API key field.
   const isChatgptSubscription = form.apiType === 'chatgpt-subscription';
-  const isClaudeAgent = form.apiType === 'claude-agent';
+  // agy has no key field either: the host CLI holds the sign-in.
+  const hasApiKeyField = !isChatgptSubscription && form.apiType !== 'agy';
+  const hostCli = usesHostCli(form.apiType);
   const providerFieldsShown = !hidesProviderFields(form.apiType);
   const proxyFieldsShown = showsProxyFields(form.apiType);
   const extraModelIds = form.extraModelIds
@@ -235,7 +259,7 @@ export function formToApiDefinition(
     name: form.name.trim(),
     icon: form.icon.trim() || undefined,
     baseUrl: providerFieldsShown ? form.baseUrl.trim() : '',
-    apiKey: isChatgptSubscription ? '' : form.apiKey.trim(),
+    apiKey: hasApiKeyField ? form.apiKey.trim() : '',
     isDefault: existing ? existing.isDefault : false,
     // The subscription providers have no Local checkbox; scrub stale values so
     // their own badges (not Local) win for keyless definitions.
@@ -245,8 +269,8 @@ export function formToApiDefinition(
     proxyUrl: (proxyFieldsShown && form.proxyUrl.trim()) || undefined,
     proxyAuthToken: (proxyFieldsShown && form.proxyAuthToken.trim()) || undefined,
     extraModelIds: extraModelIds.length > 0 ? extraModelIds : undefined,
-    binaryPath: (isClaudeAgent && form.binaryPath.trim()) || undefined,
-    extraArgs: (isClaudeAgent && form.extraArgs.trim()) || undefined,
+    binaryPath: (hostCli && form.binaryPath.trim()) || undefined,
+    extraArgs: (hostCli && form.extraArgs.trim()) || undefined,
     advancedSettings: buildAdvancedSettings(form),
     createdAt: existing?.createdAt || now,
     updatedAt: now,

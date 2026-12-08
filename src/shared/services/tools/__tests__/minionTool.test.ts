@@ -94,6 +94,18 @@ async function collectToolResult(gen: ToolExecuteReturn): Promise<ToolResult> {
 
 describe('minionTool', () => {
   describe('tool definition', () => {
+    const getSchema = (opts: ToolOptions = {}) =>
+      typeof minionTool.inputSchema === 'function'
+        ? minionTool.inputSchema(opts)
+        : minionTool.inputSchema;
+
+    const getDescription = (opts: ToolOptions = {}) => {
+      if (typeof minionTool.description !== 'function') {
+        throw new Error('Expected description to be a function');
+      }
+      return minionTool.description(opts);
+    };
+
     it('has correct name and display properties', () => {
       expect(minionTool.name).toBe('minion');
       expect(minionTool.displayName).toBe('Minion');
@@ -106,10 +118,7 @@ describe('minionTool', () => {
     });
 
     it('has required input schema properties', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
+      const schema = getSchema();
       expect(schema.type).toBe('object');
       expect(schema.required).toEqual([]);
       expect(schema.properties).toHaveProperty('action');
@@ -122,74 +131,58 @@ describe('minionTool', () => {
     });
 
     it('exposes allowNesting only when the project allows nesting', () => {
-      const off = minionTool.inputSchema as (o: ToolOptions) => { properties: object };
-      expect(off({}).properties).not.toHaveProperty('allowNesting');
-      expect(off({ allowNesting: true }).properties).toHaveProperty('allowNesting');
+      expect(getSchema({}).properties).not.toHaveProperty('allowNesting');
+      expect(getSchema({ allowNesting: true }).properties).toHaveProperty('allowNesting');
     });
 
     it("offers outputFormat in every returnMode but 'both'", () => {
-      const schema = minionTool.inputSchema as (o: ToolOptions) => {
-        properties: Record<string, unknown>;
-      };
       // No returnMode resolves to 'both'.
-      expect(schema({}).properties).not.toHaveProperty('outputFormat');
-      expect(schema({ returnMode: 'both' }).properties).not.toHaveProperty('outputFormat');
+      expect(getSchema({}).properties).not.toHaveProperty('outputFormat');
+      expect(getSchema({ returnMode: 'both' }).properties).not.toHaveProperty('outputFormat');
       for (const returnMode of ['no-return', 'return-only', 'enforced', 'auto-enforced']) {
-        expect(schema({ returnMode }).properties.outputFormat).toMatchObject({
+        expect(getSchema({ returnMode }).properties.outputFormat).toMatchObject({
           type: 'string',
           enum: ['text', 'json'],
         });
       }
       // Legacy booleans resolve to a simplified mode.
-      expect(schema({ noReturnTool: true }).properties).toHaveProperty('outputFormat');
-      expect(schema({ returnOnly: true }).properties).toHaveProperty('outputFormat');
+      expect(getSchema({ noReturnTool: true }).properties).toHaveProperty('outputFormat');
+      expect(getSchema({ returnOnly: true }).properties).toHaveProperty('outputFormat');
     });
 
     it('exposes availablePersonas only when namespaced AND nesting are both on', () => {
-      const schema = minionTool.inputSchema as (o: ToolOptions) => { properties: object };
       // nesting on but not namespaced → hidden (child can't be a persona delegator)
-      expect(schema({ allowNesting: true }).properties).not.toHaveProperty('availablePersonas');
+      expect(getSchema({ allowNesting: true }).properties).not.toHaveProperty('availablePersonas');
       // namespaced but nesting off → hidden (child can't delegate at all)
-      expect(schema({ namespacedMinion: 'persona' }).properties).not.toHaveProperty(
+      expect(getSchema({ namespacedMinion: 'persona' }).properties).not.toHaveProperty(
         'availablePersonas'
       );
       // both on → exposed
-      expect(schema({ namespacedMinion: 'persona', allowNesting: true }).properties).toHaveProperty(
-        'availablePersonas'
-      );
+      expect(
+        getSchema({ namespacedMinion: 'persona', allowNesting: true }).properties
+      ).toHaveProperty('availablePersonas');
     });
 
-    it('schema verbosity property is a low/medium/high enum', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      const prop = schema.properties!.verbosity as { type: string; enum: string[] };
-      expect(prop.type).toBe('string');
-      expect(prop.enum).toEqual(['low', 'medium', 'high']);
-    });
+    it('defines static schema field shapes and base description text', () => {
+      const schema = getSchema();
+      expect(schema.properties!.verbosity).toMatchObject({
+        type: 'string',
+        enum: ['low', 'medium', 'high'],
+      });
+      expect(schema.properties!.verifyHook).toMatchObject({ type: 'string' });
+      expect(schema.properties!.fileLineNumbers).toMatchObject({ type: 'boolean' });
+      expect(schema.properties!.action).toMatchObject({ enum: ['message', 'retry'] });
 
-    it('schema verifyHook property is a string', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      const prop = schema.properties!.verifyHook as { type: string };
-      expect(prop.type).toBe('string');
-    });
-
-    it('description mentions verifyHook', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({});
+      const desc = getDescription();
       expect(desc).toContain('verifyHook');
+      expect(desc).toContain('injectFiles');
+      expect(desc).toContain('injectFilesAfter');
+      expect(desc).toContain('Retry the last run');
+      expect(desc).toContain('minionChatId');
     });
 
     it('schema injectFiles items accept a path string or an object with framing', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
+      const schema = getSchema();
       const prop = schema.properties!.injectFiles as {
         type: string;
         items: {
@@ -211,10 +204,7 @@ describe('minionTool', () => {
     });
 
     it('schema injectFilesAfter mirrors the injectFiles item shape', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
+      const schema = getSchema();
       const after = schema.properties!.injectFilesAfter as {
         type: string;
         items: unknown;
@@ -226,213 +216,88 @@ describe('minionTool', () => {
       expect(after.description).toContain('after the message');
     });
 
-    it('schema fileLineNumbers property is a boolean', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      const prop = schema.properties!.fileLineNumbers as { type: string };
-      expect(prop.type).toBe('boolean');
-    });
-
-    it('description mentions injectFiles', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({});
-      expect(desc).toContain('injectFiles');
-      expect(desc).toContain('injectFilesAfter');
-    });
-
     it('description and message schema say message may be omitted for inject-only calls', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      expect(descFn({})).toContain('message may be omitted');
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
+      expect(getDescription()).toContain('message may be omitted');
+      const schema = getSchema();
       const message = schema.properties.message as { description: string };
       expect(message.description).toContain('unless injectFiles / injectFilesAfter');
       expect(schema.required).not.toContain('message');
     });
 
-    it('schema always includes displayName regardless of options', () => {
-      const withNamespaced =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'all' })
-          : minionTool.inputSchema;
-      expect(withNamespaced.properties).toHaveProperty('displayName');
-
-      const withoutNamespaced =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'off' })
-          : minionTool.inputSchema;
-      expect(withoutNamespaced.properties).toHaveProperty('displayName');
-
-      const noOpts =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      expect(noOpts.properties).toHaveProperty('displayName');
-    });
-
-    it('schema action property has correct enum values', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      const actionProp = schema.properties!.action as { enum: string[] };
-      expect(actionProp.enum).toEqual(['message', 'retry']);
-    });
-
-    it('description mentions retry capability', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({});
-      expect(desc).toContain('Retry the last run');
-      expect(desc).toContain('minionChatId');
-    });
-
-    it('schema omits action when autoRollback is enabled', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ autoRollback: true })
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('action');
-    });
-
-    it('schema includes action when autoRollback is not set', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      expect(schema.properties).toHaveProperty('action');
-    });
-
-    it('description mentions auto-recovery when autoRollback is enabled', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({ autoRollback: true });
-      expect(desc).toContain('automatically recovers');
-      expect(desc).not.toContain('Retry the last run');
-    });
-
-    it('description mentions retry when autoRollback is not set', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({});
-      expect(desc).toContain('Retry the last run');
-      expect(desc).not.toContain('automatically recovers');
-    });
-
-    it('schema includes enableWeb when allowWebSearch is true', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ allowWebSearch: true })
-          : minionTool.inputSchema;
-      expect(schema.properties).toHaveProperty('enableWeb');
-    });
-
-    it('schema excludes enableWeb when allowWebSearch is false', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ allowWebSearch: false })
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('enableWeb');
-    });
-
-    it('schema excludes enableWeb when allowWebSearch is missing', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('enableWeb');
-    });
-
-    it('schema includes persona when namespacedMinion is "all"', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'all' })
-          : minionTool.inputSchema;
-      expect(schema.properties).toHaveProperty('persona');
-    });
-
-    it('schema includes persona when namespacedMinion is "persona"', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'persona' })
-          : minionTool.inputSchema;
-      expect(schema.properties).toHaveProperty('persona');
-    });
-
-    it('schema excludes persona when namespacedMinion is "off"', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'off' })
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('persona');
-    });
-
-    it('schema excludes persona when namespacedMinion is missing', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({})
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('persona');
-    });
-
-    it('schema gates prePersonaSystemPromptFile on namespacedMinion', () => {
-      const buildSchema = (opts: ToolOptions) =>
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema(opts)
-          : minionTool.inputSchema;
-      expect(buildSchema({ namespacedMinion: 'all' }).properties).toHaveProperty(
-        'prePersonaSystemPromptFile'
-      );
-      expect(buildSchema({ namespacedMinion: 'persona' }).properties).toHaveProperty(
-        'prePersonaSystemPromptFile'
-      );
-      expect(buildSchema({ namespacedMinion: 'off' }).properties).not.toHaveProperty(
-        'prePersonaSystemPromptFile'
-      );
-      expect(buildSchema({}).properties).not.toHaveProperty('prePersonaSystemPromptFile');
-    });
-
-    it('description mentions persona when namespacedMinion is "all"', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({ namespacedMinion: 'all' });
-      expect(desc).toContain('persona');
-    });
-
-    it('description mentions persona when namespacedMinion is "persona"', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({ namespacedMinion: 'persona' });
-      expect(desc).toContain('persona');
-    });
-
-    it('description omits persona when namespacedMinion is "off"', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({ namespacedMinion: 'off' });
-      expect(desc).not.toContain('persona');
-    });
-
-    it('description mentions web search only when allowWebSearch is true', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') {
-        throw new Error('Expected description to be a function');
+    it.each([
+      ['namespacedMinion: "all"', { namespacedMinion: 'all' }],
+      ['namespacedMinion: "off"', { namespacedMinion: 'off' }],
+      ['no options', {}],
+    ] as Array<[string, ToolOptions]>)(
+      'schema always includes displayName (%s)',
+      (_label, opts) => {
+        expect(getSchema(opts).properties).toHaveProperty('displayName');
       }
+    );
 
-      const withWeb = descFn({ allowWebSearch: true });
-      const withoutWeb = descFn({ allowWebSearch: false });
-      const noOpts = descFn({});
+    it.each([
+      [
+        'autoRollback enabled',
+        { autoRollback: true },
+        false,
+        'automatically recovers',
+        'Retry the last run',
+      ],
+      ['autoRollback not set', {}, true, 'Retry the last run', 'automatically recovers'],
+    ] as Array<[string, ToolOptions, boolean, string, string]>)(
+      'gates action schema and retry description when %s',
+      (_label, opts, hasAction, expectedDesc, absentDesc) => {
+        if (hasAction) {
+          expect(getSchema(opts).properties).toHaveProperty('action');
+        } else {
+          expect(getSchema(opts).properties).not.toHaveProperty('action');
+        }
+        const desc = getDescription(opts);
+        expect(desc).toContain(expectedDesc);
+        expect(desc).not.toContain(absentDesc);
+      }
+    );
 
-      expect(withWeb).toContain('web search');
-      expect(withoutWeb).not.toContain('web search');
-      expect(noOpts).not.toContain('web search');
-    });
+    it.each([
+      ['true', { allowWebSearch: true }, true],
+      ['false', { allowWebSearch: false }, false],
+      ['missing', {}, false],
+    ] as Array<[string, ToolOptions, boolean]>)(
+      'gates enableWeb schema and web search description when allowWebSearch is %s',
+      (_label, opts, included) => {
+        const schema = getSchema(opts);
+        const desc = getDescription(opts);
+        if (included) {
+          expect(schema.properties).toHaveProperty('enableWeb');
+          expect(desc).toContain('web search');
+        } else {
+          expect(schema.properties).not.toHaveProperty('enableWeb');
+          expect(desc).not.toContain('web search');
+        }
+      }
+    );
+
+    it.each([
+      ['"all"', { namespacedMinion: 'all' }, true],
+      ['"persona"', { namespacedMinion: 'persona' }, true],
+      ['"off"', { namespacedMinion: 'off' }, false],
+      ['missing', {}, false],
+    ] as Array<[string, ToolOptions, boolean]>)(
+      'gates persona, prePersonaSystemPromptFile, and persona description when namespacedMinion is %s',
+      (_label, opts, included) => {
+        const schema = getSchema(opts);
+        const desc = getDescription(opts);
+        if (included) {
+          expect(schema.properties).toHaveProperty('persona');
+          expect(schema.properties).toHaveProperty('prePersonaSystemPromptFile');
+          expect(desc).toContain('persona');
+        } else {
+          expect(schema.properties).not.toHaveProperty('persona');
+          expect(schema.properties).not.toHaveProperty('prePersonaSystemPromptFile');
+          expect(desc).not.toContain('persona');
+        }
+      }
+    );
 
     it('has option definitions for model, models, system prompt, allowWebSearch, autoRollback, verifyFeedback, continueTokens, returnMode, disableReasoning, deferReturn, deferred/return messages, autoAckMessage, namespacedMinion, and fileInjectionMode', () => {
       expect(minionTool.optionDefinitions).toBeDefined();
@@ -653,75 +518,49 @@ describe('minionTool', () => {
       ).toContain('LLM minion chats only.');
     });
 
-    it('description omits return tool paragraph when returnMode is no-return', () => {
-      const desc =
-        typeof minionTool.description === 'function'
-          ? minionTool.description({ returnMode: 'no-return' })
-          : minionTool.description;
-      expect(desc).not.toContain("'return' tool");
-    });
-
-    it('description includes return tool paragraph with legacy noReturnTool=false', () => {
-      const desc =
-        typeof minionTool.description === 'function'
-          ? minionTool.description({ noReturnTool: false })
-          : minionTool.description;
-      expect(desc).toContain("'return' tool");
-    });
-
-    it('description respects legacy noReturnTool=true via resolveReturnMode', () => {
-      const desc =
-        typeof minionTool.description === 'function'
-          ? minionTool.description({ noReturnTool: true })
-          : minionTool.description;
-      expect(desc).not.toContain("'return' tool");
-    });
+    it.each([
+      ['returnMode: "no-return"', { returnMode: 'no-return' }, false],
+      ['legacy noReturnTool: false', { noReturnTool: false }, true],
+      ['legacy noReturnTool: true', { noReturnTool: true }, false],
+    ] as Array<[string, ToolOptions, boolean]>)(
+      'description gates return tool paragraph for %s',
+      (_label, opts, expectsReturnParagraph) => {
+        const desc = getDescription(opts);
+        if (expectsReturnParagraph) {
+          expect(desc).toContain("'return' tool");
+        } else {
+          expect(desc).not.toContain("'return' tool");
+        }
+      }
+    );
 
     it('schema includes model enum when namespacedMinion + models configured', () => {
       const models: ModelReference[] = [
         { apiDefinitionId: 'api_1', modelId: 'claude-3' },
         { apiDefinitionId: 'api_2', modelId: 'us.anthropic.claude-3-5-sonnet:0' },
       ];
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'all', models })
-          : minionTool.inputSchema;
+      const schema = getSchema({ namespacedMinion: 'all', models });
       expect(schema.properties).toHaveProperty('model');
-      const modelProp = schema.properties!.model as { enum: string[] };
-      expect(modelProp.enum).toEqual(['api_1:claude-3', 'api_2:us.anthropic.claude-3-5-sonnet:0']);
+      expect(schema.properties!.model).toMatchObject({
+        enum: ['api_1:claude-3', 'api_2:us.anthropic.claude-3-5-sonnet:0'],
+      });
+      expect(getDescription({ namespacedMinion: 'all', models })).toContain('model parameter');
     });
 
-    it('schema excludes model param when namespacedMinion is "off"', () => {
-      const models: ModelReference[] = [{ apiDefinitionId: 'a', modelId: 'b' }];
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'off', models })
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('model');
-    });
-
-    it('schema excludes model param when models list is empty', () => {
-      const schema =
-        typeof minionTool.inputSchema === 'function'
-          ? minionTool.inputSchema({ namespacedMinion: 'all', models: [] })
-          : minionTool.inputSchema;
-      expect(schema.properties).not.toHaveProperty('model');
-    });
-
-    it('description mentions model selection when namespacedMinion + models configured', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const models: ModelReference[] = [{ apiDefinitionId: 'a', modelId: 'b' }];
-      const desc = descFn({ namespacedMinion: 'all', models });
-      expect(desc).toContain('model parameter');
-    });
-
-    it('description omits model selection when no models configured', () => {
-      const descFn = minionTool.description;
-      if (typeof descFn !== 'function') throw new Error('Expected description to be a function');
-      const desc = descFn({ namespacedMinion: 'all' });
-      expect(desc).not.toContain('model parameter');
-    });
+    it.each([
+      [
+        'namespacedMinion is "off"',
+        { namespacedMinion: 'off', models: [{ apiDefinitionId: 'a', modelId: 'b' }] },
+      ],
+      ['models list is empty', { namespacedMinion: 'all', models: [] }],
+      ['no models configured', { namespacedMinion: 'all' }],
+    ] as Array<[string, ToolOptions]>)(
+      'omits model param and model selection description when %s',
+      (_label, opts) => {
+        expect(getSchema(opts).properties).not.toHaveProperty('model');
+        expect(getDescription(opts)).not.toContain('model parameter');
+      }
+    );
   });
 
   describe('truncateError', () => {
@@ -822,18 +661,148 @@ describe('minionTool', () => {
   });
 
   describe('renderInput', () => {
-    it('renders basic message', () => {
-      const input = { message: 'Do something' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Do something');
-    });
-
-    it('renders with minionChatId', () => {
-      const input = { message: 'Continue task', minionChatId: 'minion_abc123' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Continue: minion_abc123');
-      expect(result).toContain('Continue task');
-    });
+    it.each([
+      ['basic message', { message: 'Do something' }, ['Do something'], []],
+      [
+        'minionChatId',
+        { message: 'Continue task', minionChatId: 'minion_abc123' },
+        ['Continue: minion_abc123', 'Continue task'],
+        [],
+      ],
+      ['enabled tools', { message: 'Task', enabledTools: ['js', 'fs'] }, ['Tools: js, fs'], []],
+      ['web enabled', { message: 'Search task', enableWeb: true }, ['Web: enabled'], []],
+      [
+        'all options combined',
+        {
+          message: 'Complex task',
+          minionChatId: 'minion_xyz',
+          enabledTools: ['memory', 'js'],
+          enableWeb: true,
+        },
+        ['Continue: minion_xyz', 'Tools: memory, js', 'Web: enabled', 'Complex task'],
+        [],
+      ],
+      ['verbosity override', { message: 'Task', verbosity: 'low' }, ['Verbosity: low'], []],
+      [
+        'retry action',
+        { action: 'retry', minionChatId: 'minion_abc' },
+        ['Action: retry', 'Continue: minion_abc'],
+        [],
+      ],
+      [
+        'retry with replacement message',
+        { action: 'retry', minionChatId: 'minion_abc', message: 'New instruction' },
+        ['Action: retry', 'New instruction'],
+        [],
+      ],
+      [
+        'model override',
+        { message: 'Task', model: 'api_1:claude-3' },
+        ['Model: api_1:claude-3'],
+        [],
+      ],
+      [
+        'displayName',
+        { message: 'Task', displayName: 'Code Reviewer' },
+        ['Display: Code Reviewer'],
+        [],
+      ],
+      [
+        'string injectFiles',
+        { message: 'Analyze', injectFiles: ['/src/foo.ts', '/README.md'] },
+        ['Files: /src/foo.ts, /README.md'],
+        [],
+      ],
+      [
+        'object-form injectFiles',
+        { message: 'Analyze', injectFiles: ['/src/foo.ts', { path: '/diary.md' }] },
+        ['Files: /src/foo.ts, /diary.md'],
+        [],
+      ],
+      [
+        'framed injectFiles entries',
+        {
+          message: 'Analyze',
+          injectFiles: [
+            '/src/foo.ts',
+            { path: '/diary.md', preamble: 'She read:' },
+            { path: '/notes.md', postamble: 'End of notes.' },
+          ],
+        },
+        ['Files: /src/foo.ts, /diary.md (framed), /notes.md (framed)'],
+        [],
+      ],
+      [
+        'injectFilesAfter with framing marker',
+        {
+          message: 'Analyze',
+          injectFiles: ['/lead.ts'],
+          injectFilesAfter: ['/trail.ts', { path: '/diary.md', preamble: 'She read:' }],
+        },
+        ['Files: /lead.ts', 'FilesAfter: /trail.ts, /diary.md (framed)'],
+        [],
+      ],
+      [
+        'omits FilesAfter when absent',
+        { message: 'Analyze', injectFiles: ['/lead.ts'] },
+        ['Files: /lead.ts'],
+        ['FilesAfter'],
+      ],
+      [
+        'maxOutputTokens, thinkingKeepTurns, and pruneThinkingBeforeApiCall',
+        {
+          message: 'Task',
+          maxOutputTokens: 4096,
+          thinkingKeepTurns: 2,
+          pruneThinkingBeforeApiCall: true,
+        },
+        ['MaxTokens: 4096', 'KeepThinking: 2', 'PruneThinking: on'],
+        [],
+      ],
+      [
+        'thinkingKeepTurns -1 as "all"',
+        { message: 'Task', thinkingKeepTurns: -1 },
+        ['KeepThinking: all'],
+        [],
+      ],
+      [
+        'explicitly-disabled booleans',
+        {
+          message: 'Task',
+          enableWeb: false,
+          allowNesting: false,
+          remote: false,
+          pruneThinkingBeforeApiCall: false,
+        },
+        ['Web: disabled', 'Nesting: denied', 'Remote: local', 'PruneThinking: off'],
+        [],
+      ],
+      [
+        'empty tool and persona grants as (none)',
+        { message: 'Task', enabledTools: [], availablePersonas: [] },
+        ['Tools: (none)', 'Grants personas: (none)'],
+        [],
+      ],
+      [
+        'omits Files line when injectFiles is empty',
+        { message: 'Task', injectFiles: [] },
+        [],
+        ['Files:'],
+      ],
+      [
+        'verifyHook when specified',
+        { message: 'Task', verifyHook: 'check-output' },
+        ['VerifyHook: check-output'],
+        [],
+      ],
+    ] as Array<[string, Record<string, unknown>, string[], string[]]>)(
+      'renders %s',
+      (_label, input, expectedContains, expectedAbsent) => {
+        const result = minionTool.renderInput!(input);
+        for (const text of expectedContains) expect(result).toContain(text);
+        for (const text of expectedAbsent) expect(result).not.toContain(text);
+      }
+    );
 
     it('renders a continue token apart from the chat id it continues', () => {
       expect(
@@ -844,147 +813,6 @@ describe('minionTool', () => {
         'Continue: (no chat id) (from k3x9q2ab)'
       );
       expect(minionTool.renderInput!({ minionChatId: 7 })).toBe('');
-    });
-
-    it('renders with enabled tools', () => {
-      const input = { message: 'Task', enabledTools: ['js', 'fs'] };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Tools: js, fs');
-    });
-
-    it('renders with web enabled', () => {
-      const input = { message: 'Search task', enableWeb: true };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Web: enabled');
-    });
-
-    it('renders all options combined', () => {
-      const input = {
-        message: 'Complex task',
-        minionChatId: 'minion_xyz',
-        enabledTools: ['memory', 'js'],
-        enableWeb: true,
-      };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Continue: minion_xyz');
-      expect(result).toContain('Tools: memory, js');
-      expect(result).toContain('Web: enabled');
-      expect(result).toContain('Complex task');
-    });
-
-    it('renders verbosity override', () => {
-      const result = minionTool.renderInput!({ message: 'Task', verbosity: 'low' });
-      expect(result).toContain('Verbosity: low');
-    });
-
-    it('renders retry action', () => {
-      const input = { action: 'retry', minionChatId: 'minion_abc' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Action: retry');
-      expect(result).toContain('Continue: minion_abc');
-    });
-
-    it('renders retry with replacement message', () => {
-      const input = { action: 'retry', minionChatId: 'minion_abc', message: 'New instruction' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Action: retry');
-      expect(result).toContain('New instruction');
-    });
-
-    it('renders model when specified', () => {
-      const input = { message: 'Task', model: 'api_1:claude-3' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Model: api_1:claude-3');
-    });
-
-    it('renders displayName when specified', () => {
-      const input = { message: 'Task', displayName: 'Code Reviewer' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Display: Code Reviewer');
-    });
-
-    it('renders injectFiles when specified', () => {
-      const input = { message: 'Analyze', injectFiles: ['/src/foo.ts', '/README.md'] };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Files: /src/foo.ts, /README.md');
-    });
-
-    it('renders the path of object-form injectFiles entries', () => {
-      const input = {
-        message: 'Analyze',
-        injectFiles: ['/src/foo.ts', { path: '/diary.md' }],
-      };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Files: /src/foo.ts, /diary.md');
-    });
-
-    it('marks injectFiles entries carrying custom framing', () => {
-      const input = {
-        message: 'Analyze',
-        injectFiles: [
-          '/src/foo.ts',
-          { path: '/diary.md', preamble: 'She read:' },
-          { path: '/notes.md', postamble: 'End of notes.' },
-        ],
-      };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('Files: /src/foo.ts, /diary.md (framed), /notes.md (framed)');
-    });
-
-    it('renders injectFilesAfter on its own line, with the framing marker', () => {
-      const result = minionTool.renderInput!({
-        message: 'Analyze',
-        injectFiles: ['/lead.ts'],
-        injectFilesAfter: ['/trail.ts', { path: '/diary.md', preamble: 'She read:' }],
-      });
-      expect(result).toContain('Files: /lead.ts');
-      expect(result).toContain('FilesAfter: /trail.ts, /diary.md (framed)');
-    });
-
-    it('omits FilesAfter when injectFilesAfter is not passed', () => {
-      const result = minionTool.renderInput!({ message: 'Analyze', injectFiles: ['/lead.ts'] });
-      expect(result).not.toContain('FilesAfter');
-    });
-
-    it('renders maxOutputTokens, thinkingKeepTurns and pruneThinkingBeforeApiCall', () => {
-      const result = minionTool.renderInput!({
-        message: 'Task',
-        maxOutputTokens: 4096,
-        thinkingKeepTurns: 2,
-        pruneThinkingBeforeApiCall: true,
-      });
-      expect(result).toContain('MaxTokens: 4096');
-      expect(result).toContain('KeepThinking: 2');
-      expect(result).toContain('PruneThinking: on');
-    });
-
-    it('renders thinkingKeepTurns -1 as "all"', () => {
-      const result = minionTool.renderInput!({ message: 'Task', thinkingKeepTurns: -1 });
-      expect(result).toContain('KeepThinking: all');
-    });
-
-    it('renders explicitly-disabled booleans instead of hiding them', () => {
-      const result = minionTool.renderInput!({
-        message: 'Task',
-        enableWeb: false,
-        allowNesting: false,
-        remote: false,
-        pruneThinkingBeforeApiCall: false,
-      });
-      expect(result).toContain('Web: disabled');
-      expect(result).toContain('Nesting: denied');
-      expect(result).toContain('Remote: local');
-      expect(result).toContain('PruneThinking: off');
-    });
-
-    it('renders empty tool and persona grants as an explicit (none)', () => {
-      const result = minionTool.renderInput!({
-        message: 'Task',
-        enabledTools: [],
-        availablePersonas: [],
-      });
-      expect(result).toContain('Tools: (none)');
-      expect(result).toContain('Grants personas: (none)');
     });
 
     it('omits every override the caller did not pass', () => {
@@ -1001,6 +829,8 @@ describe('minionTool', () => {
         'Temp:',
         'Reasoning:',
         'Output:',
+        'Files:',
+        'VerifyHook',
       ]) {
         expect(result).not.toContain(label);
       }
@@ -1019,34 +849,10 @@ describe('minionTool', () => {
       );
     });
 
-    it('omits Files line when injectFiles is empty', () => {
-      const input = { message: 'Task', injectFiles: [] };
-      const result = minionTool.renderInput!(input);
-      expect(result).not.toContain('Files:');
-    });
-
-    it('omits Files line when injectFiles is absent', () => {
-      const input = { message: 'Task' };
-      const result = minionTool.renderInput!(input);
-      expect(result).not.toContain('Files:');
-    });
-
     it('renders an inject-only call without a trailing blank message line', () => {
       const result = minionTool.renderInput!({ injectFiles: ['/a.ts'] });
       expect(result).toContain('Files: /a.ts');
       expect(result.endsWith('\n')).toBe(false);
-    });
-
-    it('renders verifyHook name when specified', () => {
-      const input = { message: 'Task', verifyHook: 'check-output' };
-      const result = minionTool.renderInput!(input);
-      expect(result).toContain('VerifyHook: check-output');
-    });
-
-    it('omits VerifyHook line when verifyHook is absent', () => {
-      const input = { message: 'Task' };
-      const result = minionTool.renderInput!(input);
-      expect(result).not.toContain('VerifyHook');
     });
   });
 
@@ -3306,8 +3112,11 @@ describe('remote (human) minions', () => {
   });
 
   it('adopts a question that landed although its response was lost', async () => {
+    vi.useFakeTimers();
     backend.dropNextMessageResponse = true;
-    const { result } = await run({ message: 'Approve?', remote: true });
+    const pending = run({ message: 'Approve?', remote: true });
+    await vi.advanceTimersByTimeAsync(1_000);
+    const { result } = await pending;
     expect(result.isError).toBeFalsy();
     expect(JSON.parse(result.content).result).toBe('Ship it');
     // One question for the human, read back instead of posted twice.
@@ -3438,8 +3247,11 @@ describe('remote (human) minions', () => {
     });
 
     it('adopts a note that landed although its response was lost', async () => {
+      vi.useFakeTimers();
       backend.dropNextMessageResponse = true;
-      const { result } = await run({ message: 'FYI', remote: true, async: true });
+      const pending = run({ message: 'FYI', remote: true, async: true });
+      await vi.advanceTimersByTimeAsync(1_000);
+      const { result } = await pending;
       expect(result.isError).toBeFalsy();
       expect(backend.callsTo('/message')).toHaveLength(1);
       expect(backend.calls.some(c => c.method === 'GET' && c.path === '/api/sessions/sess_1')).toBe(
@@ -3827,6 +3639,7 @@ describe('remote (human) minions', () => {
   });
 
   it('returns from Stop within a second when the cancel hangs, and writes nothing later', async () => {
+    vi.useFakeTimers();
     let releaseCancel!: () => void;
     backend.cancelGate = new Promise(resolve => (releaseCancel = resolve));
     backend.cancelState = { status: 'answered', response: { content: 'Too late' } };
@@ -3837,8 +3650,20 @@ describe('remote (human) minions', () => {
     });
     backend.sessions.add('sess_live');
 
+    backend.answer = undefined;
+    const gen = minionTool.execute(
+      { minionChatId: chat.id, message: 'Approve?' },
+      REMOTE_OPTIONS,
+      makeContext()
+    ) as AsyncGenerator<ToolStreamEvent, ToolResult, void>;
+    await gen.next();
+    const finished = gen.next();
+    await vi.waitFor(() => expect(backend.callsTo('/poll')).toHaveLength(1));
+
     const startedAt = Date.now();
-    const result = await abortWhileWaiting({ minionChatId: chat.id, message: 'Approve?' });
+    abortController.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = (await finished).value as ToolResult;
     expectAborted(result);
     expect(Date.now() - startedAt).toBeLessThan(2_000);
     const before = await storage.getMinionMessages(chat.id);
@@ -3847,7 +3672,7 @@ describe('remote (human) minions', () => {
     // The cancel was sent and is still out; let it land now.
     expect(backend.callsTo('/cancel')).toHaveLength(1);
     releaseCancel();
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await vi.advanceTimersByTimeAsync(0);
     expect(await storage.getMinionMessages(chat.id)).toEqual(before);
     expect((await storage.getMinionChat(chat.id))?.savepoint).toBe(savepoint);
   });

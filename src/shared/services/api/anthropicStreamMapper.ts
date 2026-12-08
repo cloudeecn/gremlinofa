@@ -177,6 +177,17 @@ export function mapAnthropicEventToStreamChunks(
             newState.pendingClientToolUse = { id: toolId, name: toolName, inputJson: '' };
           }
         }
+      } else if (blockType === 'fallback') {
+        // Server-side fallback hop: arrives as content_block_start/stop with no deltas.
+        const from = contentBlock.from as { model?: unknown } | undefined;
+        const to = contentBlock.to as { model?: unknown } | undefined;
+        const fromModel = typeof from?.model === 'string' ? from.model : undefined;
+        const toModel = typeof to?.model === 'string' ? to.model : undefined;
+        chunks.push({
+          type: 'fallback',
+          ...(fromModel ? { fromModel } : {}),
+          ...(toModel ? { toModel } : {}),
+        });
       }
       break;
     }

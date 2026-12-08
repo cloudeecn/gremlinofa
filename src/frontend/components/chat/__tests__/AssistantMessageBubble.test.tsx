@@ -1,37 +1,15 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import { userEvent } from '@testing-library/user-event';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import AssistantMessageBubble from '../AssistantMessageBubble';
 import { showAlert } from '../../../lib/alerts';
+import { formatTimestamp } from '../../../lib/messageFormatters';
 import type { Message, MessageMetadata } from '../../../../shared/protocol/types';
 import type { AssistantMessageBubbleProps } from '../types';
 
 /** The info bar hides its action buttons and token detail until the trigger row is clicked. */
-async function expandInfoBar() {
-  await userEvent.click(screen.getByRole('button', { name: 'Message details' }));
+function expandInfoBar() {
+  fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
 }
-
-vi.mock('../../../lib/messageFormatters', async importOriginal => ({
-  ...(await importOriginal<typeof import('../../../lib/messageFormatters')>()),
-  stripMetadata: (content: string) => content.replace(/<metadata>.*?<\/metadata>/gs, ''),
-  formatTimestamp: (date: Date) => date.toISOString().split('T')[0],
-  formatTokens: (label: string, count?: number) => (count ? `${label}${count}` : ''),
-  formatTokenCount: (count: number) => `${(count / 1000).toFixed(1)}k`,
-  formatTokenGroup: (
-    arrow: string,
-    main?: number,
-    extras?: { prefix: string; value?: number }[]
-  ) => {
-    if (!main) return '';
-    const active = (extras || []).filter((e: { value?: number }) => e.value && e.value > 0);
-    if (active.length === 0) return `${arrow}${main}`;
-    const parts = [
-      String(main),
-      ...active.map((e: { prefix: string; value?: number }) => `${e.prefix}${e.value}`),
-    ];
-    return `${arrow}(${parts.join(', ')})`;
-  },
-}));
 
 vi.mock('../../../lib/alerts', () => ({
   showAlert: vi.fn(),
@@ -64,13 +42,11 @@ vi.mock('../StopReasonBadge', () => ({
   ),
 }));
 
-// Mock navigator.clipboard
 const mockClipboard = {
   writeText: vi.fn(),
 };
-Object.assign(navigator, { clipboard: mockClipboard });
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
 
-// Helper function to create test messages
 function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unknown> {
   return {
     id: 'msg_assistant_123',
@@ -90,7 +66,6 @@ function createMessage(overrides: Partial<Message<unknown>> = {}): Message<unkno
   };
 }
 
-// Helper function to create test props
 function createProps(
   overrides: Partial<AssistantMessageBubbleProps> = {}
 ): AssistantMessageBubbleProps {
@@ -103,12 +78,33 @@ function createProps(
 describe('AssistantMessageBubble', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClipboard.writeText.mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: mockClipboard,
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      delete (navigator as { clipboard?: unknown }).clipboard;
+    }
   });
 
   describe('Basic Rendering', () => {
-    it('renders TextGroupView for text category', () => {
-      render(<AssistantMessageBubble {...createProps()} />);
+    it('renders TextGroupView, full-width transparent styling, and formatted timestamp', () => {
+      const timestamp = new Date('2024-01-01T12:00:00Z');
+      const { container } = render(
+        <AssistantMessageBubble {...createProps({ message: createMessage({ timestamp }) })} />
+      );
+
       expect(screen.getByTestId('text-group-view')).toBeInTheDocument();
+      expect(screen.getByText(formatTimestamp(timestamp))).toBeInTheDocument();
+      expect(container.querySelector('.w-full')).toBeInTheDocument();
+      expect(container.querySelector('.bg-transparent')).toBeInTheDocument();
     });
 
     it('renders BackstageView for backstage category', () => {
@@ -181,18 +177,7 @@ describe('AssistantMessageBubble', () => {
       expect(screen.getByTestId('text-group-view')).toHaveTextContent('math: off');
     });
 
-    it('shows timestamp in metadata line', () => {
-      const props = createProps({
-        message: createMessage({
-          timestamp: new Date('2024-01-01T12:00:00Z'),
-        }),
-      });
-      render(<AssistantMessageBubble {...props} />);
-
-      expect(screen.getByText('2024-01-01')).toBeInTheDocument();
-    });
-
-    it('renders without crashing when renderingContent is missing (legacy message)', async () => {
+    it('renders without crashing when renderingContent is missing (legacy message)', () => {
       const props = createProps({
         message: createMessage({
           content: {
@@ -205,28 +190,21 @@ describe('AssistantMessageBubble', () => {
 
       // No content groups, but the info bar still renders
       expect(screen.queryByTestId('text-group-view')).not.toBeInTheDocument();
-      await expandInfoBar();
+      expandInfoBar();
       expect(screen.getByTitle('Copy message')).toBeInTheDocument();
     });
   });
 
   describe('Action Buttons', () => {
-    it('keeps Copy on the trigger row and the rest behind it', async () => {
+    it('keeps Copy on the trigger row and Dump behind it', () => {
       render(<AssistantMessageBubble {...createProps()} />);
       expect(screen.getByTitle('Copy message')).toBeInTheDocument();
-      expect(screen.queryByTitle('Copy message JSON')).not.toBeInTheDocument();
-      await expandInfoBar();
-      expect(screen.getByTitle('Copy message JSON')).toBeInTheDocument();
-    });
-
-    it('shows Dump button', async () => {
-      render(<AssistantMessageBubble {...createProps()} />);
-      await expandInfoBar();
-      expect(screen.getByTitle('Copy message JSON')).toBeInTheDocument();
+      expect(screen.queryByTitle('View message JSON')).not.toBeInTheDocument();
+      expandInfoBar();
+      expect(screen.getByTitle('View message JSON')).toBeInTheDocument();
     });
 
     it('Copy button copies message text to clipboard', async () => {
-      mockClipboard.writeText.mockResolvedValue(undefined);
       const props = createProps({
         message: createMessage({
           content: {
@@ -238,22 +216,28 @@ describe('AssistantMessageBubble', () => {
       });
       render(<AssistantMessageBubble {...props} />);
 
-      await userEvent.click(screen.getByTitle('Copy message'));
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('Copy message'));
+      });
 
       expect(mockClipboard.writeText).toHaveBeenCalledWith('Copy this response');
       // Inline ✓, no dialog
-      expect(await screen.findByTitle('Copied')).toHaveTextContent('✓');
+      expect(screen.getByTitle('Copied')).toHaveTextContent('✓');
       expect(showAlert).not.toHaveBeenCalled();
     });
 
-    it('Dump button copies JSON to clipboard', async () => {
-      mockClipboard.writeText.mockResolvedValue(undefined);
+    it('Dump button opens the JSON modal, which copies it', async () => {
       const message = createMessage();
       const props = createProps({ message });
       render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
+      expandInfoBar();
 
-      await userEvent.click(screen.getByTitle('Copy message JSON'));
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('View message JSON'));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('Copy JSON'));
+      });
 
       expect(mockClipboard.writeText).toHaveBeenCalled();
       const clipboardContent = mockClipboard.writeText.mock.calls[0][0];
@@ -263,92 +247,57 @@ describe('AssistantMessageBubble', () => {
   });
 
   describe('Metadata Display', () => {
-    it('keeps token detail off the trigger row until expanded', async () => {
+    it('keeps token detail off the trigger row until expanded and shows input/output tokens', () => {
       const metadata: MessageMetadata = { inputTokens: 100, outputTokens: 200 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      render(<AssistantMessageBubble {...props} />);
+      render(<AssistantMessageBubble {...createProps({ message: createMessage({ metadata }) })} />);
 
       expect(screen.queryByText(/↑100/)).not.toBeInTheDocument();
-      await expandInfoBar();
+      expandInfoBar();
       expect(screen.getByText(/↑100/)).toBeInTheDocument();
-    });
-
-    it('displays input tokens', async () => {
-      const metadata: MessageMetadata = { inputTokens: 100 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
-
-      expect(screen.getByText(/↑100/)).toBeInTheDocument();
-    });
-
-    it('displays output tokens', async () => {
-      const metadata: MessageMetadata = { outputTokens: 200 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
-
       expect(screen.getByText(/↓200/)).toBeInTheDocument();
     });
 
-    it('displays reasoning tokens grouped with output', async () => {
+    it('displays reasoning tokens grouped with output', () => {
       const metadata: MessageMetadata = { outputTokens: 200, reasoningTokens: 50 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      const { container } = render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
+      const { container } = render(
+        <AssistantMessageBubble {...createProps({ message: createMessage({ metadata }) })} />
+      );
+      expandInfoBar();
 
       expect(container).toHaveTextContent('↓(200, R:50)');
     });
 
-    it('displays cache creation tokens grouped with input', async () => {
+    it('displays cache creation tokens grouped with input', () => {
       const metadata: MessageMetadata = { inputTokens: 100, cacheCreationTokens: 30 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      const { container } = render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
+      const { container } = render(
+        <AssistantMessageBubble {...createProps({ message: createMessage({ metadata }) })} />
+      );
+      expandInfoBar();
 
       expect(container).toHaveTextContent('↑(100, C↑30)');
     });
 
-    it('displays cache read tokens grouped with input', async () => {
+    it('displays cache read tokens grouped with input', () => {
       const metadata: MessageMetadata = { inputTokens: 100, cacheReadTokens: 40 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      const { container } = render(<AssistantMessageBubble {...props} />);
-      await expandInfoBar();
+      const { container } = render(
+        <AssistantMessageBubble {...createProps({ message: createMessage({ metadata }) })} />
+      );
+      expandInfoBar();
 
       expect(container).toHaveTextContent('↑(100, C↓40)');
     });
 
-    it('displays context window usage on the trigger row', () => {
-      const metadata: MessageMetadata = { contextWindowUsage: 12500, contextWindow: 200000 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      render(<AssistantMessageBubble {...props} />);
+    it('displays context window usage and message cost on the trigger row', () => {
+      const metadata: MessageMetadata = {
+        contextWindowUsage: 12500,
+        contextWindow: 200000,
+        messageCost: 0.123456,
+      };
+      render(<AssistantMessageBubble {...createProps({ message: createMessage({ metadata }) })} />);
 
       expect(screen.getByRole('button', { name: 'Message details' })).toHaveTextContent(
         '12.5k/200.0k'
       );
-    });
-
-    it('displays message cost', () => {
-      const metadata: MessageMetadata = { messageCost: 0.123456 };
-      const props = createProps({
-        message: createMessage({ metadata }),
-      });
-      render(<AssistantMessageBubble {...props} />);
-
       expect(screen.getByText(/\$0\.123/)).toBeInTheDocument();
     });
   });
@@ -433,22 +382,6 @@ describe('AssistantMessageBubble', () => {
       render(<AssistantMessageBubble {...props} />);
 
       expect(screen.queryByTestId('stop-reason-badge')).not.toBeInTheDocument();
-    });
-  });
-
-  describe('Styling', () => {
-    it('content wrapper has full width', () => {
-      const { container } = render(<AssistantMessageBubble {...createProps()} />);
-
-      const contentWrapper = container.querySelector('.w-full');
-      expect(contentWrapper).toBeInTheDocument();
-    });
-
-    it('text content has transparent background (no bubble)', () => {
-      const { container } = render(<AssistantMessageBubble {...createProps()} />);
-
-      const textContainer = container.querySelector('.bg-transparent');
-      expect(textContainer).toBeInTheDocument();
     });
   });
 });

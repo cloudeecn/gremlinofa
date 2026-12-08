@@ -23,22 +23,31 @@ export interface ToolResultViewProps {
 }
 
 /**
- * Amber notice shown when the claude-agent SDK delivered a different payload to
- * the model than the full result rendered here — truncated for size, or replaced
- * with an error. The full result still shows; this flags that the model didn't
- * see it.
+ * Amber notice shown when a provider that owns the tool loop (claude-agent, agy)
+ * handed the model something other than the full result rendered here: cut for
+ * size, replaced with an error or a notice, or sent in parts the model stopped
+ * reading. The full result still shows; this flags that the model didn't see it.
  */
 function ModelDeliveryBadge({
   modelDelivery,
 }: {
   modelDelivery: NonNullable<ToolResultRenderBlock['modelDelivery']>;
 }) {
-  const what = modelDelivery.status === 'error' ? 'an error instead of' : 'a truncated copy of';
+  const summary =
+    modelDelivery.status === 'partial'
+      ? 'The model read only part of this result.'
+      : `The model received ${
+          {
+            error: 'an error instead of',
+            replaced: 'a notice instead of',
+            truncated: 'a truncated copy of',
+          }[modelDelivery.status]
+        } this result — it may have acted on incomplete data.`;
   return (
     <div className="flex items-start gap-1 rounded border border-amber-300 bg-amber-50 px-2 py-1 text-xs text-amber-800">
       <span aria-hidden>⚠</span>
       <span>
-        The model received {what} this result — it may have acted on incomplete data.
+        {summary}
         {modelDelivery.detail ? ` (${modelDelivery.detail})` : ''}
       </span>
     </div>

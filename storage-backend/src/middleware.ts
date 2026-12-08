@@ -43,6 +43,9 @@ export function basicAuth(req: Request, res: Response, next: NextFunction): void
   }
 }
 
+/** Preflights are per URL; without this every record URL costs two requests. */
+const PREFLIGHT_MAX_AGE_SECONDS = '7200';
+
 /**
  * CORS middleware
  * Supports multiple origins via comma-separated CORS_ORIGIN env var
@@ -61,6 +64,7 @@ export function cors(req: Request, res: Response, next: NextFunction): void {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    res.setHeader('Access-Control-Max-Age', PREFLIGHT_MAX_AGE_SECONDS);
 
     // Handle preflight
     if (req.method === 'OPTIONS') {
@@ -77,6 +81,7 @@ export function cors(req: Request, res: Response, next: NextFunction): void {
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
       res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
       res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Max-Age', PREFLIGHT_MAX_AGE_SECONDS);
 
       // Handle preflight
       if (req.method === 'OPTIONS') {

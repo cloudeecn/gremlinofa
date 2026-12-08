@@ -22,6 +22,7 @@ import { useStableCallback } from '../../hooks/useStableCallback';
 
 function MessageList({
   messages,
+  chatId,
   onAction,
   actions,
   onDeleteMessage,
@@ -225,6 +226,7 @@ function MessageList({
             <MessageBubble
               key={message.id}
               message={message}
+              chatId={chatId}
               onAction={onAction}
               actions={actions}
               onDeleteMessage={onDeleteMessage}

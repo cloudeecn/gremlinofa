@@ -24,7 +24,7 @@ export const returnTool: ClientSideTool = {
   // Bridged into claude-agent minions as `mcp__gremlin__return`. The bridge
   // can't break the SDK's turn, so it forwards the returnValue via a side-channel
   // (free-run): the value is stored and delivered when the SDK turn ends.
-  claudeAgentBridgeable: true,
+  hostBridgeable: true,
 
   description: (opts: ToolOptions) => {
     if (opts.deferReturn === 'auto-ack') {

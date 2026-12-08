@@ -11,7 +11,7 @@ function carriesFiles(e: DragEvent) {
  * `onFiles` receives every dropped file; filtering is the caller's job so it
  * can report what it rejected.
  */
-export function useImageDropZone(onFiles: (files: File[]) => void) {
+export function useFileDropZone(onFiles: (files: File[]) => void) {
   const [isDragging, setIsDragging] = useState(false);
 
   const dropZoneProps = {

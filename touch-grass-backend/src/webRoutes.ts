@@ -16,6 +16,7 @@ import {
   sameUsername,
   usernameProblem,
   verifyPassword,
+  type ScryptParams,
 } from './passwords.js';
 import type { PollRegistry } from './pollManager.js';
 import type { Session, SessionListEntry, SessionScope, User } from './types.js';
@@ -82,6 +83,12 @@ export interface WebRouterOptions {
   staticDir: string;
   /** Answers and deletes wake the API's long-polls through it. */
   polls: PollRegistry;
+  /** Overrides AUTH_FAILURE_LIMIT; defaults to the production cap. */
+  authFailureLimit?: number;
+  /** Overrides the login backoff clock; defaults to Date.now. */
+  now?: () => number;
+  /** Overrides the scrypt cost for password hashing and dummy checks; defaults to DEFAULT_SCRYPT_PARAMS. */
+  scryptParams?: ScryptParams;
 }
 
 function genId(): string {
@@ -290,9 +297,12 @@ export function createWebRouter({
   webAdminUsername,
   staticDir,
   polls,
+  authFailureLimit,
+  now,
+  scryptParams,
 }: WebRouterOptions): Router {
   const router = Router();
-  const loginLimiter = createLoginLimiter();
+  const loginLimiter = createLoginLimiter(now);
   const loginQueue = createLoginQueue();
   const cookieKey = deriveCookieKey(webPassword);
   const adminPasswordMatches = createPasswordCheck(webPassword);
@@ -325,12 +335,12 @@ export function createWebRouter({
     if (target.role === 'admin') {
       // WEB_PASSWORD isn't hashed; the dummy scrypt keeps this path as slow as a user's, so
       // timing doesn't tell which name is the admin's.
-      await verifyPassword(password, undefined);
+      await verifyPassword(password, undefined, scryptParams);
       return adminPasswordMatches(password) ? admin : null;
     }
     const user = db.getUserByUsername(target.username);
     // An unknown name still runs scrypt, against a dummy salt.
-    const matches = await verifyPassword(password, user?.passwordHash);
+    const matches = await verifyPassword(password, user?.passwordHash, scryptParams);
     return matches && user ? userPrincipal(user) : null;
   }
 
@@ -370,7 +380,7 @@ export function createWebRouter({
         429,
         errorPage({ base: webRootFor(req.path), title: 'Too many attempts', message })
       );
-    })
+    }, authFailureLimit)
   );
 
   // ── Public: login and logout ──
@@ -583,7 +593,9 @@ export function createWebRouter({
       // Keyed as this user even when WEB_ADMIN_USERNAME has since moved onto their name, so
       // proving their own password never clears guesses at WEB_PASSWORD.
       const target: LoginTarget = { role: 'user', username: user.username };
-      if (!(await verifyPassword(formField(req, 'current') ?? '', user.passwordHash))) {
+      if (
+        !(await verifyPassword(formField(req, 'current') ?? '', user.passwordHash, scryptParams))
+      ) {
         const lockSeconds = loginLimiter.recordFailure(clientKey, target);
         if (lockSeconds > 0) {
           res.setHeader('Retry-After', String(lockSeconds));
@@ -605,7 +617,7 @@ export function createWebRouter({
         refuse(400, "The new passwords don't match.");
         return;
       }
-      const passwordHash = await hashPassword(password);
+      const passwordHash = await hashPassword(password, scryptParams);
       // Only over the hash just verified: an admin reset that landed during the two scrypts
       // wins, instead of being overwritten by the password the user picked.
       if (!db.setUserPasswordIfUnchanged(user.id, user.passwordHash, passwordHash)) {
@@ -666,7 +678,7 @@ export function createWebRouter({
     const user = db.createUser({
       id: genId(),
       username,
-      passwordHash: await hashPassword(password),
+      passwordHash: await hashPassword(password, scryptParams),
       token: generateUserToken(),
     });
     if (!user) {
@@ -735,7 +747,7 @@ export function createWebRouter({
       return;
     }
     // A new hash is a new cookie binding, which signs the user out everywhere.
-    if (!db.setUserPassword(userId, await hashPassword(password))) {
+    if (!db.setUserPassword(userId, await hashPassword(password, scryptParams))) {
       refuse(404, userGone);
       return;
     }

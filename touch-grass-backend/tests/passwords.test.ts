@@ -1,6 +1,7 @@
 import crypto from 'crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_SCRYPT_PARAMS,
   generateUserToken,
   hashPassword,
   passwordProblem,
@@ -8,6 +9,7 @@ import {
   usernameProblem,
   verifyPassword,
 } from '../src/passwords.js';
+import { FAST_SCRYPT_PARAMS } from './helpers.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -24,31 +26,35 @@ function tamper(encoded: string): string {
 
 describe('hashPassword / verifyPassword', () => {
   it('round-trips and stores the parameters with a fresh salt', async () => {
-    const encoded = await hashPassword('correct horse');
+    expect(DEFAULT_SCRYPT_PARAMS).toEqual({ N: 16384, r: 8, p: 1 });
+    const [encoded, second] = await Promise.all([
+      hashPassword('correct horse'),
+      hashPassword('correct horse'),
+    ]);
     expect(encoded).toMatch(/^scrypt\$16384\$8\$1\$[A-Za-z0-9_-]{22}\$[A-Za-z0-9_-]{86}$/);
+    expect(second).not.toBe(encoded);
     expect(await verifyPassword('correct horse', encoded)).toBe(true);
-    expect(await hashPassword('correct horse')).not.toBe(encoded);
   });
 
   it('round-trips a non-ASCII password', async () => {
-    const encoded = await hashPassword('pässwörd-✓-草');
-    expect(await verifyPassword('pässwörd-✓-草', encoded)).toBe(true);
-    expect(await verifyPassword('passwort-✓-草', encoded)).toBe(false);
+    const encoded = await hashPassword('pässwörd-✓-草', FAST_SCRYPT_PARAMS);
+    expect(await verifyPassword('pässwörd-✓-草', encoded, FAST_SCRYPT_PARAMS)).toBe(true);
+    expect(await verifyPassword('passwort-✓-草', encoded, FAST_SCRYPT_PARAMS)).toBe(false);
   });
 
   it('refuses a wrong password, a tampered hash and a missing hash', async () => {
-    const encoded = await hashPassword('correct horse');
-    expect(await verifyPassword('correct horsf', encoded)).toBe(false);
-    expect(await verifyPassword('correct horse', tamper(encoded))).toBe(false);
-    expect(await verifyPassword('correct horse', undefined)).toBe(false);
+    const encoded = await hashPassword('correct horse', FAST_SCRYPT_PARAMS);
+    expect(await verifyPassword('correct horsf', encoded, FAST_SCRYPT_PARAMS)).toBe(false);
+    expect(await verifyPassword('correct horse', tamper(encoded), FAST_SCRYPT_PARAMS)).toBe(false);
+    expect(await verifyPassword('correct horse', undefined, FAST_SCRYPT_PARAMS)).toBe(false);
   });
 
   it('honours the parameters stored with an older hash', async () => {
     const salt = crypto.randomBytes(16);
     const key = crypto.scryptSync('old one', salt, 32, { N: 1024, r: 8, p: 1 });
     const encoded = `scrypt$1024$8$1$${salt.toString('base64url')}$${key.toString('base64url')}`;
-    expect(await verifyPassword('old one', encoded)).toBe(true);
-    expect(await verifyPassword('old two', encoded)).toBe(false);
+    expect(await verifyPassword('old one', encoded, FAST_SCRYPT_PARAMS)).toBe(true);
+    expect(await verifyPassword('old two', encoded, FAST_SCRYPT_PARAMS)).toBe(false);
   });
 
   it.each([
@@ -63,7 +69,7 @@ describe('hashPassword / verifyPassword', () => {
     ['an empty hash', 'scrypt$16384$8$1$c2FsdA$'],
     ['an N OpenSSL refuses for r=1 (N >= 2^16)', 'scrypt$131072$1$1$c2FsdA$aGFzaA'],
   ])('returns false for a malformed hash (%s)', async (_label, encoded) => {
-    expect(await verifyPassword('anything', encoded)).toBe(false);
+    expect(await verifyPassword('anything', encoded, FAST_SCRYPT_PARAMS)).toBe(false);
   });
 
   // p + 2 > N in both, so OpenSSL needs more than 256 * N * r bytes for them.
@@ -74,25 +80,27 @@ describe('hashPassword / verifyPassword', () => {
     const salt = crypto.randomBytes(16);
     const key = crypto.scryptSync('tiny', salt, 32, { N, r, p });
     const encoded = `scrypt$${N}$${r}$${p}$${salt.toString('base64url')}$${key.toString('base64url')}`;
-    expect(await verifyPassword('tiny', encoded)).toBe(true);
-    expect(await verifyPassword('tinz', encoded)).toBe(false);
+    expect(await verifyPassword('tiny', encoded, FAST_SCRYPT_PARAMS)).toBe(true);
+    expect(await verifyPassword('tinz', encoded, FAST_SCRYPT_PARAMS)).toBe(false);
   });
 
   it('still fails loudly when scrypt breaks for a reason other than its parameters', async () => {
-    const encoded = await hashPassword('correct horse');
+    const encoded = await hashPassword('correct horse', FAST_SCRYPT_PARAMS);
     vi.spyOn(crypto, 'scrypt').mockImplementation(((...args: unknown[]) => {
       const callback = args.at(-1) as (err: Error) => void;
       callback(Object.assign(new Error('out of memory'), { code: 'ERR_OUT_OF_MEMORY' }));
     }) as typeof crypto.scrypt);
-    await expect(verifyPassword('correct horse', encoded)).rejects.toThrow('out of memory');
+    await expect(verifyPassword('correct horse', encoded, FAST_SCRYPT_PARAMS)).rejects.toThrow(
+      'out of memory'
+    );
   });
 
   it('runs exactly one scrypt whether or not there is a usable hash', async () => {
-    const encoded = await hashPassword('correct horse');
+    const encoded = await hashPassword('correct horse', FAST_SCRYPT_PARAMS);
     const scrypt = vi.spyOn(crypto, 'scrypt');
     for (const stored of [encoded, undefined, 'garbage']) {
       scrypt.mockClear();
-      await verifyPassword('correct horse', stored);
+      await verifyPassword('correct horse', stored, FAST_SCRYPT_PARAMS);
       expect(scrypt).toHaveBeenCalledTimes(1);
     }
   });

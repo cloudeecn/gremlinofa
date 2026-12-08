@@ -217,7 +217,7 @@ export function loadConfig(configPath: string): DeployConfig {
   try {
     raw = JSON.parse(readFileSync(configPath, 'utf8'));
   } catch (err) {
-    throw new Error(`${configPath}: invalid JSON (${(err as Error).message})`);
+    throw new Error(`${configPath}: invalid JSON (${(err as Error).message})`, { cause: err });
   }
   return validateConfig(raw, configPath);
 }
@@ -245,7 +245,7 @@ export function planDeploy(
     try {
       return { name, targetConfig, dest: parseDest(targetConfig.dest, configDir) };
     } catch (err) {
-      throw new Error(`${name}: ${(err as Error).message}`);
+      throw new Error(`${name}: ${(err as Error).message}`, { cause: err });
     }
   });
 

@@ -73,6 +73,35 @@ describe('ImageLightbox', () => {
     expect(downloadLink).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
+  it('parses parameterized and uppercase base64 data URL headers', () => {
+    render(
+      <ImageLightbox
+        src="data:image/png;charset=utf-8;name=chart.png;BASE64,AAAA"
+        onClose={vi.fn()}
+      />
+    );
+
+    expect(createObjectURLMock).toHaveBeenCalledTimes(1);
+    const downloadLink = screen.getByRole('link', { name: 'Download' });
+    expect(downloadLink).toHaveAttribute('href', 'blob:mock-download-url');
+    expect(downloadLink).toHaveAttribute('download', 'image.png');
+  });
+
+  it.each([
+    ['empty parameter segment', 'data:image/png;;base64,AAAA'],
+    ['missing MIME type', 'data:;base64,AAAA'],
+    ['non-base64 data URL', 'data:image/png,AAAA'],
+    ['newline in header', 'data:image/png\n;base64,AAAA'],
+    ['many semicolon parameters without base64 suffix', `data:image/png${';a'.repeat(5000)},AAAA`],
+  ])('falls back without creating a Blob URL for malformed header (%s)', (_label, src) => {
+    render(<ImageLightbox src={src} onClose={vi.fn()} />);
+
+    expect(createObjectURLMock).not.toHaveBeenCalled();
+    const downloadLink = screen.getByRole('link', { name: 'Download' });
+    expect(downloadLink).toHaveAttribute('href', src);
+    expect(downloadLink).toHaveAttribute('download', 'image');
+  });
+
   it('closes on Escape, Close button, and backdrop click', () => {
     const onClose = vi.fn();
     render(<ImageLightbox src="data:image/png;base64,AAAA" alt="Photo" onClose={onClose} />);

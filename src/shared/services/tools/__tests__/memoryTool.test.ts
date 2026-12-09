@@ -47,15 +47,18 @@ describe('memoryTool', () => {
       expect(memoryTool.displayName).toBe('Memory');
     });
 
-    it('has optionDefinitions with useSystemPrompt and noHandHolding', () => {
+    it('has optionDefinitions with useSystemPrompt, noHandHolding and fileHistory', () => {
       expect(memoryTool.optionDefinitions).toBeDefined();
-      expect(memoryTool.optionDefinitions?.length).toBe(2);
+      expect(memoryTool.optionDefinitions?.length).toBe(3);
       const syspromptOpt = memoryTool.optionDefinitions?.[0] as BooleanToolOption;
       expect(syspromptOpt.id).toBe('useSystemPrompt');
       expect(syspromptOpt.default).toBe(false);
       const noHandHoldingOpt = memoryTool.optionDefinitions?.[1] as BooleanToolOption;
       expect(noHandHoldingOpt.id).toBe('noHandHolding');
       expect(noHandHoldingOpt.default).toBe(false);
+      const fileHistoryOpt = memoryTool.optionDefinitions?.[2] as BooleanToolOption;
+      expect(fileHistoryOpt.id).toBe('fileHistory');
+      expect(fileHistoryOpt.default).toBe(false);
     });
 
     it('getApiOverride returns native tool for Anthropic without useSystemPrompt', () => {

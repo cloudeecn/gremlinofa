@@ -56,6 +56,13 @@ export const checkpointTool: ClientSideTool = {
     },
     {
       type: 'boolean',
+      id: 'tidyGrep',
+      label: 'Tidy Grep',
+      subtitle: 'Remove grep tool blocks before checkpoint',
+      default: true,
+    },
+    {
+      type: 'boolean',
       id: 'tidyMemory',
       label: 'Tidy Memory',
       subtitle: 'Remove memory tool blocks before checkpoint',

@@ -26,7 +26,10 @@ import type {
   DeletePathResult,
 } from './vfsService';
 import { withTreeLock } from './treeLock';
-import { VfsError, isBinaryContent } from './vfsService';
+import { VfsError, isBinaryContent, resolveNamespacedPath } from './vfsService';
+import { normalizePath } from '../../engine/lib/vfsPaths';
+import type { GrepQuery, GrepScan } from './grep/grepTypes';
+import { runGrep } from './grep/grepEngine';
 
 export class LocalVfsAdapter implements VfsAdapter {
   private svc: VfsService;
@@ -135,11 +138,11 @@ export class LocalVfsAdapter implements VfsAdapter {
   }
 
   async getFileMeta(path: string) {
-    return this.lock(() => this.svc.getFileMeta(this.projectId, path));
+    return this.lock(() => this.svc.getFileMeta(this.projectId, path, this.namespace));
   }
 
   async getFileId(path: string): Promise<string | null> {
-    return this.lock(() => this.svc.getFileId(this.projectId, path));
+    return this.lock(() => this.svc.getFileId(this.projectId, path, this.namespace));
   }
 
   async listVersions(fileId: string): Promise<VersionInfo[]> {
@@ -148,6 +151,10 @@ export class LocalVfsAdapter implements VfsAdapter {
 
   async getVersion(fileId: string, version: number): Promise<string | null> {
     return this.lock(() => this.svc.getVersion(this.projectId, fileId, version));
+  }
+
+  async readVersion(path: string, version: number): Promise<ReadFileResult | null> {
+    return this.lock(() => this.svc.readVersion(this.projectId, path, version, this.namespace));
   }
 
   async dropOldVersions(fileId: string, keepCount: number): Promise<number> {
@@ -159,7 +166,9 @@ export class LocalVfsAdapter implements VfsAdapter {
   }
 
   async restoreOrphan(fileId: string, targetPath: string): Promise<void> {
-    return this.lock(() => this.svc.restoreOrphan(this.projectId, fileId, targetPath));
+    return this.lock(() =>
+      this.svc.restoreOrphan(this.projectId, fileId, targetPath, this.namespace)
+    );
   }
 
   async purgeOrphan(fileId: string): Promise<void> {
@@ -232,5 +241,19 @@ export class LocalVfsAdapter implements VfsAdapter {
     options?: CompactOptions
   ): Promise<CompactResult> {
     return this.lock(() => this.svc.compactProject(this.projectId, onProgress, options));
+  }
+
+  /**
+   * Holds `lock` only while taking the tree snapshot; the scan can run for
+   * seconds. `/share` and `/sharerw` sit at the project root whatever the
+   * namespace, so a search there takes `.gitignore` rules from the project
+   * root down, as the VFS server does.
+   */
+  async grep(query: GrepQuery, signal?: AbortSignal): Promise<GrepScan> {
+    const path = normalizePath(query.path);
+    const namespace =
+      resolveNamespacedPath(path, this.namespace) === path ? undefined : this.namespace;
+    const source = await this.lock(() => this.svc.createGrepSource(this.projectId, namespace));
+    return runGrep(query, source, signal);
   }
 }

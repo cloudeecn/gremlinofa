@@ -39,6 +39,7 @@ export function createMockVfsAdapter(): VfsAdapter {
     getFileId: vi.fn(),
     listVersions: vi.fn(),
     getVersion: vi.fn(),
+    readVersion: vi.fn(),
     dropOldVersions: vi.fn(),
     listOrphans: vi.fn(),
     restoreOrphan: vi.fn(),
@@ -50,6 +51,7 @@ export function createMockVfsAdapter(): VfsAdapter {
     ensureDirAndWrite: vi.fn(),
     writeFileWithHistory: vi.fn(),
     compactProject: vi.fn(),
+    grep: vi.fn(),
   } as VfsAdapter;
 }
 
@@ -93,6 +95,14 @@ export function buildStubVfsDeps() {
             parentId: record.parentId,
           }));
         return { rows, hasMore: false };
+      }),
+      batchGet: vi.fn(async (table: string, ids: string[]) => {
+        const tableMap = mockStorage.get(table);
+        const rows = ids.flatMap(id => {
+          const record = tableMap?.get(id);
+          return record ? [{ id, encryptedData: record.encryptedData }] : [];
+        });
+        return { rows };
       }),
     }),
   };

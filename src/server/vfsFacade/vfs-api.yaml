@@ -112,6 +112,139 @@ components:
               enum: [PATH_NOT_FOUND, NOT_A_FILE, INVALID_PATH, IO_ERROR]
             message:
               type: string
+    GrepQuery:
+      type: object
+      description: |
+        What `runGrep` takes (`src/shared/services/vfs/grep/grepTypes.ts`).
+        Paths are in the caller's path space; the request's `root` maps them
+        onto the project.
+      required:
+        - pattern
+        - ignoreCase
+        - multiline
+        - path
+        - globs
+        - type
+        - mode
+        - before
+        - after
+        - offset
+        - headLimit
+        - respectGitignore
+      properties:
+        pattern:
+          type: string
+          description: RE2 syntax, at most 1,000 chars and 2,500 compiled instructions
+        ignoreCase:
+          type: boolean
+        multiline:
+          type: boolean
+          description: Match across line breaks (`.` matches newline) instead of line by line
+        path:
+          type: string
+          description: File or directory to search
+          example: /src
+        globs:
+          type: array
+          maxItems: 256
+          description: |
+            Gitignore-style globs, braces already expanded, matched against the
+            path relative to `/`. A leading `!` excludes files and prunes
+            directories; with at least one plain glob a file must match one.
+          items:
+            type: string
+        type:
+          type: string
+          nullable: true
+          description: A built-in file type (`ts`, `py`, `md`, ...) or null for any file
+        mode:
+          type: string
+          enum: [files_with_matches, content, count]
+        before:
+          type: integer
+          minimum: 0
+          description: Context lines before each match (`content` mode)
+        after:
+          type: integer
+          minimum: 0
+        offset:
+          type: integer
+          minimum: 0
+          description: Entries to skip (paths, printed lines or count rows, by mode)
+        headLimit:
+          type: integer
+          minimum: 0
+          description: Entries to return after `offset`; 0 means no entry cap
+        respectGitignore:
+          type: boolean
+    GrepLine:
+      type: object
+      required: [n, text, match]
+      properties:
+        n:
+          type: integer
+          description: 1-based line number
+        text:
+          type: string
+          description: Lines over 500 chars arrive windowed around the first match
+        match:
+          type: boolean
+          description: False for a context line
+    GrepFileResult:
+      type: object
+      required: [path, mtime, count]
+      properties:
+        path:
+          type: string
+          description: In the caller's path space
+        mtime:
+          type: number
+        count:
+          type: integer
+          description: Matching lines, or matches in multiline mode (1 in `files_with_matches` mode)
+        lines:
+          type: array
+          description: '`content` mode: the lines of this file on the requested page'
+          items:
+            $ref: '#/components/schemas/GrepLine'
+    GrepScan:
+      type: object
+      required: [files, matchedFiles, matchCount, more, stats]
+      properties:
+        files:
+          type: array
+          description: The requested page, in output order
+          items:
+            $ref: '#/components/schemas/GrepFileResult'
+        matchedFiles:
+          type: integer
+          description: Files with a match in the whole scan (so far, when `content` mode stopped early)
+        matchCount:
+          type: integer
+        more:
+          type: boolean
+          description: Entries exist past this page
+        stats:
+          type: object
+          required: [searched, skippedBinary, skippedLarge, skippedLongLines, ignored]
+          properties:
+            searched:
+              type: integer
+            skippedBinary:
+              type: integer
+            skippedLarge:
+              type: integer
+              description: Files over 10 MiB (UTF-8 bytes), binary or not
+            skippedLongLines:
+              type: integer
+              description: Files with a line too long to match against this pattern in one bounded step (in multiline mode, files too long as a whole)
+            ignored:
+              type: integer
+              description: Files and directories left out by `.gitignore`
+            stopped:
+              type: string
+              enum: [files, deadline, aborted]
+              description: Set when the 20,000-file cap, the 30 s deadline or a client disconnect cut the scan short
 
 paths:
   /health:
@@ -309,6 +442,65 @@ paths:
                       $ref: '#/components/schemas/DeletePathResult'
         '400':
           description: paths missing or not an array of strings
+
+  /api/grep:
+    post:
+      summary: Regex search over the project's files
+      description: |
+        Runs the same engine as every other VFS mode, so results match the
+        worker's for the same tree. The walk sees what `/ls` lists (dotfiles
+        and version directories hidden, symlinks per VFS_FOLLOW_SYMLINKS) and
+        observes `.gitignore` files when `respectGitignore` is set: a
+        directory holding `.git` is a repo root, where rules from above stop
+        and `.git/info/exclude` applies.
+
+        `root` scopes the search: request path `/a` means `{root}/a`, and the
+        response uses request paths. A minion's namespace directory goes
+        here. A client that disconnects stops the scan.
+
+        Clients that get a 404 without a `code` are talking to an older
+        server and can fall back to `/ls` + `/read`.
+      parameters:
+        - $ref: '#/components/parameters/projectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [query, root]
+              properties:
+                query:
+                  $ref: '#/components/schemas/GrepQuery'
+                root:
+                  type: string
+                  description: Absolute directory the query's paths are relative to
+                  example: /minions/coder
+      responses:
+        '200':
+          description: The scan; limits end it early with `stats.stopped` set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GrepScan'
+        '400':
+          description: Malformed body or root, or a query that fails validation or has an invalid pattern (code INVALID_QUERY)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '403':
+          description: The path goes through a symlink the policy refuses, or outside the allowed roots
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '404':
+          description: The query's path doesn't exist (code PATH_NOT_FOUND)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
 
   /api/rmdir:
     delete:

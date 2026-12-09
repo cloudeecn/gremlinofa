@@ -451,7 +451,7 @@ export interface Project {
   // Minimum prompt-cache lifetime for OpenAI GPT (`prompt_cache_options.ttl`, gpt-5.6+).
   // Undefined leaves it unset (provider default); '12h' is Responses API only.
   gptCacheTtl?: GptCacheTtl;
-  // Strip line numbers from filesystem/memory tool output
+  // Strip line numbers from filesystem/memory/grep tool output
   noLineNumbers?: boolean;
   // Scope for the per-request cache-routing key (OpenAI `prompt_cache_key`,
   // Anthropic `metadata.user_id`). 'project' (default) maximizes cache hits
@@ -1272,12 +1272,30 @@ export interface StandardToolDefinition {
   input_schema: ToolInputSchema;
 }
 
+/**
+ * Settings umbrella for tools the user thinks of as one feature (the
+ * `filesystem` and `grep` tools under "Filesystem"). Purely a ProjectSettings
+ * layout: each member stays its own tool with its own options.
+ */
+export interface ToolGroupInfo {
+  id: string;
+  displayName: string;
+  displaySubtitle?: string;
+  /**
+   * The member the umbrella checkbox mirrors: the umbrella is ticked exactly
+   * when this tool is enabled, and the member shows no checkbox of its own.
+   */
+  primaryTool: string;
+}
+
 export interface ClientSideTool {
   name: string;
   /** Display name for UI (e.g., "JavaScript Execution"). Falls back to name if not provided. */
   displayName?: string;
   /** Short UI description shown below the tool toggle in ProjectSettings */
   displaySubtitle?: string;
+  /** Settings umbrella this tool renders under. Members of a group are listed next to each other in `allTools`. */
+  group?: ToolGroupInfo;
   /** Internal tools are not shown in ProjectSettings UI (e.g., 'return' for minions) */
   internal?: boolean;
   /**

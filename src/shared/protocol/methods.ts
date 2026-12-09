@@ -24,6 +24,7 @@ import type {
   MinionChat,
   Model,
   Project,
+  ToolGroupInfo,
   ToolOptionDefinition,
   ToolUseBlock,
 } from './types';
@@ -106,6 +107,7 @@ export interface ToolInventoryEntry {
   displayName?: string;
   displaySubtitle?: string;
   optionDefinitions?: ToolOptionDefinition[];
+  group?: ToolGroupInfo;
 }
 
 // ============================================================================
@@ -770,6 +772,11 @@ export interface GremlinMethods {
   vfsGetVersion: {
     params: { projectId: string; fileId: string; version: number };
     result: { content: string | null };
+    streams: never;
+  };
+  vfsReadVersion: {
+    params: { projectId: string; path: string; version: number };
+    result: { file: ReadFileResult | null };
     streams: never;
   };
   vfsDropOldVersions: {

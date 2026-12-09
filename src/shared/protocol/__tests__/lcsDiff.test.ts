@@ -4,6 +4,7 @@ import {
   splitLines,
   getDiffStats,
   filterDiffContext,
+  formatUnifiedDiff,
   type DiffLine,
 } from '../lcsDiff';
 
@@ -557,5 +558,35 @@ describe('lcsDiff', () => {
         { type: 'same', content: '}' },
       ]);
     });
+  });
+});
+
+describe('formatUnifiedDiff', () => {
+  const unified = (oldText: string[], newText: string[], context?: number) =>
+    formatUnifiedDiff(computeLcsDiff(oldText, newText), 'a', 'b', context);
+
+  it('prints only the header when nothing changed', () => {
+    expect(unified(['x', 'y'], ['x', 'y'])).toBe('--- a\n+++ b');
+  });
+
+  it('numbers a hunk in the middle of a file', () => {
+    const oldLines = ['1', '2', '3', '4', '5', '6', '7', '8', '9'];
+    const newLines = ['1', '2', '3', '4', 'five', '6', '7', '8', '9'];
+
+    expect(unified(oldLines, newLines, 1)).toBe('--- a\n+++ b\n@@ -4,3 +4,3 @@\n 4\n-5\n+five\n 6');
+  });
+
+  it('keeps separate hunks and shifts later new-side line numbers', () => {
+    const oldLines = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+    const newLines = ['a', 'new', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'j'];
+
+    expect(unified(oldLines, newLines, 1)).toBe(
+      '--- a\n+++ b\n@@ -1,2 +1,3 @@\n a\n+new\n b\n@@ -8,3 +9,2 @@\n h\n-i\n j'
+    );
+  });
+
+  it('omits ,1 and points an empty side at the line before', () => {
+    expect(unified([], ['only'])).toBe('--- a\n+++ b\n@@ -0,0 +1 @@\n+only');
+    expect(unified(['gone'], [])).toBe('--- a\n+++ b\n@@ -1 +0,0 @@\n-gone');
   });
 });

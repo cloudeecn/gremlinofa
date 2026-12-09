@@ -1,5 +1,5 @@
 import { useMemo, type CSSProperties } from 'react';
-import type { DiffHunk, DiffLine } from '../../lib/lcsDiff';
+import type { DiffHunk, DiffLine } from '../../../shared/protocol/lcsDiff';
 
 interface VfsDiffViewProps {
   diff: DiffLine[];

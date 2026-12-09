@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import VfsDiffView from '../VfsDiffView';
-import type { DiffHunk, DiffLine } from '../../../lib/lcsDiff';
+import type { DiffHunk, DiffLine } from '../../../../shared/protocol/lcsDiff';
 
 function gutterAndPrefixOf(text: string) {
   const row = screen.getByText(text).parentElement!;

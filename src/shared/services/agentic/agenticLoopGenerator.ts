@@ -67,6 +67,7 @@ const DEFERRED_FORCE_STOP_ROUNDS = 10;
 /** Maps checkpoint tidy option IDs to tool names */
 const TIDY_OPTION_TO_TOOL: Record<string, string> = {
   tidyFilesystem: 'filesystem',
+  tidyGrep: 'grep',
   tidyMemory: 'memory',
   tidyJavascript: 'javascript',
   tidyMinion: 'minion',

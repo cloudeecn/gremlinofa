@@ -396,6 +396,7 @@ Turn your AI into a semi-autonomous agent with client-side tool execution. No se
 - **`/memories` sandbox** — Each project gets its own memory space, isolated from other projects
 - **README auto-injection** — `/memories/README.md` automatically injected into system prompt
 - **Full file operations** — Create, view, edit, rename, delete with version history
+- **Time travel, opt-in** — Turn on "File history" and the agent can list a memory file's versions, read or diff old ones, and restore one. On Anthropic this swaps the native memory tool for the full definition, because the native one can't learn new commands
 - **Encrypted at rest** — Same AES-256-GCM as everything else
 
 Implements Anthropic's memory tool spec, so Claude already knows how to use it. Other models figure it out.
@@ -407,11 +408,21 @@ Implements Anthropic's memory tool spec, so Claude already knows how to use it. 
 - **Library preloading** — Drop UMD/IIFE builds in `/lib` and they load automatically
 - **Memories opt-in** — `/memories` stays read-only from JS unless you turn on the tool's own "Writable /memories" option. Bulk-rewriting your agent's memory with a script is now a checkbox away
 
-**Filesystem Tool** — Full VFS access for storing code, data, and artifacts:
+**Filesystem** — One checkbox in Project Settings turns on two tools: read & write, and grep. Each keeps its own options, and grep has its own checkbox if you'd rather the agent only read and write.
+
+Read & write — full VFS access for storing code, data, and artifacts:
 
 - **Text and binary files** — Create images, PDFs, whatever (via dataUrl)
 - **Tree operations** — Create, view, edit, rename, delete, recursive directory ops
 - **Readonly `/memories`, by default** — The memory tool's space is look-don't-touch for the filesystem tool. Flip its "Writable /memories" option when you want the agent to edit memories with the full toolbox
+- **Undo for agents** — With "File history" on, the agent can list a file's versions, read or diff any of them, and restore an old one. A restore saves a new version instead of rewinding, so even a bad restore is one more restore away from fixed
+
+Search (grep) — Claude Code's Grep, pointed at the project's VFS:
+
+- **Same knobs** — `files_with_matches`, `content` and `count` modes, context lines, glob and type filters, case and multiline switches, paging with `head_limit` / `offset`. Models that already know ripgrep feel at home
+- **No regex footguns** — Patterns run on RE2, which is linear-time, so a model-written `(a+)+$` can't freeze your tab or the server. Linear isn't free either: a monster like `.{999}.{999}.{999}` gets refused, and a file whose lines are too long for a heavy pattern gets skipped with a note instead of hogging the event loop. The price: no lookaround or backreferences
+- **Respects `.gitignore`** — Nested ones included, and each git checkout plays by its own rules, so a search across three repos doesn't drown in three `node_modules`. One option turns it off
+- **Same engine everywhere** — Browser, server, real files on disk or the remote VFS backend all run one search engine, and a parity test checks them against each other. The one difference is deliberate: grep sees what `view` lists, so dotfiles only get searched where they're visible
 
 All tools persist data in the project's encrypted VFS. **Filesystem Manager** lets you peek behind the curtain — read Markdown, SVG and images rendered (sanitized, because the agent wrote them), edit files, step through versions and roll back, ZIP folders in and out, or wipe the slate clean. Every file gets its own URL, so a reload lands right where you were, and the tree works from the keyboard like a civilized file browser.
 

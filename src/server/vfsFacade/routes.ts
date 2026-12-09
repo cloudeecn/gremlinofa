@@ -8,6 +8,10 @@ import express from 'express';
 import * as fsOps from '../vfsEngine/fsEngine.js';
 import type { VfsContext } from '../vfsEngine/fsEngine.js';
 import { getAllowedRootsForProject, type VfsAccessConfig } from '../vfsEngine/accessConfig.js';
+import { createDiskGrepSource } from '../vfsEngine/grepSource.js';
+import { runGrep, validateGrepQuery } from '../../shared/services/vfs/grep/grepEngine';
+import type { GrepQuery } from '../../shared/services/vfs/grep/grepTypes';
+import { VfsError } from '../../shared/services/vfs/vfsService';
 
 const jsonBody = express.json();
 const rawBody = express.raw({ type: () => true, limit: '50mb' });
@@ -298,6 +302,45 @@ export function createRouter(dataDir: string, accessConfig: VfsAccessConfig): Ro
       res.json(result);
     } catch (e) {
       handleError(res, e, 'append');
+    }
+  });
+
+  // ============================================================================
+  // Search
+  // ============================================================================
+
+  r.post('/grep', jsonBody, async (req, res) => {
+    const ctx = await getProjectContext(req, res);
+    if (!ctx) return;
+
+    const body = req.body as { query?: unknown; root?: unknown } | undefined;
+    if (typeof body?.root !== 'string' || !body.root.startsWith('/')) {
+      res.status(400).json({ error: 'root must be an absolute path' });
+      return;
+    }
+    const problem = validateGrepQuery(body.query);
+    if (problem) {
+      res.status(400).json({ error: problem, code: 'INVALID_QUERY' });
+      return;
+    }
+
+    // A client that gave up (aborted fetch) shouldn't keep a 30 s scan running.
+    const abort = new AbortController();
+    res.on('close', () => {
+      if (!res.writableFinished) abort.abort();
+    });
+
+    try {
+      const source = createDiskGrepSource(ctx, body.root);
+      res.json(await runGrep(body.query as GrepQuery, source, abort.signal));
+    } catch (e) {
+      if (e instanceof VfsError) {
+        // The code tells this 404 from an older server's unknown route.
+        const status = e.code === 'PATH_NOT_FOUND' ? 404 : 400;
+        res.status(status).json({ error: e.message, code: e.code });
+        return;
+      }
+      handleError(res, e, 'grep');
     }
   });
 

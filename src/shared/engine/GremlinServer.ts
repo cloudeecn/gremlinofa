@@ -778,6 +778,10 @@ export class GremlinServer {
         const adapter = await this.getProjectVfsAdapter(params.projectId);
         return { content: await adapter.getVersion(params.fileId, params.version) };
       }
+      case 'vfsReadVersion': {
+        const adapter = await this.getProjectVfsAdapter(params.projectId);
+        return { file: await adapter.readVersion(params.path, params.version) };
+      }
       case 'vfsDropOldVersions': {
         const adapter = await this.getProjectVfsAdapter(params.projectId);
         return {
@@ -1445,6 +1449,7 @@ export class GremlinServer {
       displayName: tool.displayName,
       displaySubtitle: tool.displaySubtitle,
       optionDefinitions: tool.optionDefinitions,
+      group: tool.group,
     }));
   }
 

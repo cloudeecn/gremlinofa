@@ -128,6 +128,10 @@ function CompactModalContent({ onClose, projectId }: { onClose: () => void; proj
                   for 3 days, daily for 30 days, weekly for 1 year
                 </li>
               </ul>
+              <p className="text-amber-700">
+                Kept revisions may be renumbered, so a version number a model saw in file history
+                before compacting can point at a different revision afterwards.
+              </p>
             </div>
 
             <label className="mb-4 flex cursor-pointer items-start gap-2 rounded-lg border border-red-200 bg-red-50 p-3">

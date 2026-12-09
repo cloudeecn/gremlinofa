@@ -29,15 +29,23 @@ import type {
   VersionInfo,
 } from '../../shared/services/vfs/vfsService';
 import { VfsError, detectMimeFromBuffer } from '../../shared/services/vfs/vfsService';
+import type { GrepQuery, GrepScan } from '../../shared/services/vfs/grep/grepTypes';
+import { runGrep } from '../../shared/services/vfs/grep/grepEngine';
 import * as engine from '../vfsEngine/fsEngine.js';
 import type { VfsContext } from '../vfsEngine/fsEngine.js';
 import { type VfsAccessConfig, getAllowedRootsForProject } from '../vfsEngine/accessConfig.js';
+import { createDiskGrepSource } from '../vfsEngine/grepSource.js';
 import {
+  buildLineInsertPatch,
+  buildStrReplacePatch,
   cloneFile,
   isVersionDir,
   removeVersionDir,
   renameVersionDir,
   saveVersion,
+  writeVersionedAppend,
+  writeVersionedFile,
+  writeVersionedPatch,
 } from '../vfsEngine/versioning.js';
 import { withFileLock } from '../vfsEngine/fileLock.js';
 
@@ -146,6 +154,22 @@ function bufferToArrayBufferCopy(buf: Buffer): ArrayBuffer {
 }
 
 /**
+ * Type file bytes the way the worker's tree records them: valid UTF-8 is
+ * text, anything else binary with a sniffed (then extension-based) mime.
+ * Judged per buffer, so a version keeps its own type even when the file
+ * changed type later.
+ */
+function toReadFileResult(buf: Buffer, absPath: string): ReadFileResult {
+  const text = decodeText(buf);
+  if (text !== null) return { content: text, isBinary: false, mime: 'text/plain' };
+  const arrayBuffer = bufferToArrayBufferCopy(buf);
+  const sniffed = detectMimeFromBuffer(arrayBuffer);
+  const mime =
+    sniffed !== 'application/octet-stream' ? sniffed : engine.detectMimeByExtension(absPath);
+  return { content: bufferToBase64(buf), isBinary: true, mime, buffer: arrayBuffer };
+}
+
+/**
  * Translate engine FsError (and bare Errors thrown by node fs) into the
  * VfsError shape adapter callers expect.
  */
@@ -213,40 +237,16 @@ export class FilesystemVfsAdapter implements VfsAdapter {
 
   async readDir(dirPath: string, _includeDeleted?: boolean): Promise<DirEntry[]> {
     const abs = await this.resolveCanonical(dirPath);
-    const { followSymlinks } = await this.getCtx();
-
-    const entries = await withNodeErrors(dirPath, () => fs.readdir(abs, { withFileTypes: true }));
-
-    // Hide all dotfiles (version dirs and other hidden files). In follow=off
-    // mode, drop symlinks entirely — they're refused at access time, so
-    // listing them would be a lie. In follow=on mode the per-op
-    // resolveCanonicalPath handles allow-list enforcement on individual reads.
-    const visible = entries.filter(
-      entry => !entry.name.startsWith('.') && (followSymlinks || !entry.isSymbolicLink())
-    );
-
-    const results: DirEntry[] = await Promise.all(
-      visible.map(async entry => {
-        const stat = await fs.stat(path.join(abs, entry.name));
-        const isDirectory = entry.isDirectory() || (entry.isSymbolicLink() && stat.isDirectory());
-        return {
-          name: entry.name,
-          type: isDirectory ? 'dir' : 'file',
-          deleted: false,
-          createdAt: stat.mtimeMs,
-          updatedAt: stat.mtimeMs,
-          size: isDirectory ? undefined : stat.size,
-        } satisfies DirEntry;
-      })
-    );
-
-    // Sort: directories first, then alphabetical
-    results.sort((a, b) => {
-      if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
-      return a.name.localeCompare(b.name);
-    });
-
-    return results;
+    const ctx = await this.getCtx();
+    const entries = await withNodeErrors(dirPath, () => engine.listVisibleEntries(ctx, abs));
+    return entries.map((entry): DirEntry => ({
+      name: entry.name,
+      type: entry.type,
+      deleted: false,
+      createdAt: entry.mtime,
+      updatedAt: entry.mtime,
+      size: entry.type === 'dir' ? undefined : entry.size,
+    }));
   }
 
   async readFile(filePath: string): Promise<string> {
@@ -262,24 +262,7 @@ export class FilesystemVfsAdapter implements VfsAdapter {
   async readFileWithMeta(filePath: string): Promise<ReadFileResult> {
     const abs = await this.resolveCanonical(filePath);
     const buf = await withNodeErrors(filePath, () => fs.readFile(abs));
-    const text = decodeText(buf);
-    if (text === null) {
-      const arrayBuffer = bufferToArrayBufferCopy(buf);
-      const sniffed = detectMimeFromBuffer(arrayBuffer);
-      const mime =
-        sniffed !== 'application/octet-stream' ? sniffed : engine.detectMimeByExtension(abs);
-      return {
-        content: bufferToBase64(buf),
-        isBinary: true,
-        mime,
-        buffer: arrayBuffer,
-      };
-    }
-    return {
-      content: text,
-      isBinary: false,
-      mime: 'text/plain',
-    };
+    return toReadFileResult(buf, abs);
   }
 
   async writeFile(filePath: string, content: FileContent): Promise<void> {
@@ -287,8 +270,7 @@ export class FilesystemVfsAdapter implements VfsAdapter {
     await withFileLock(abs, () =>
       withNodeErrors(filePath, async () => {
         await fs.mkdir(path.dirname(abs), { recursive: true });
-        await fs.writeFile(abs, fileContentToBuffer(content));
-        await saveVersion(abs);
+        await writeVersionedFile(abs, fileContentToBuffer(content));
       })
     );
   }
@@ -407,7 +389,9 @@ export class FilesystemVfsAdapter implements VfsAdapter {
   async strReplace(filePath: string, oldStr: string, newStr: string): Promise<StrReplaceResult> {
     const abs = await this.resolveCanonical(filePath);
     return withFileLock(abs, async () => {
-      const content = await withNodeErrors(filePath, () => fs.readFile(abs, 'utf-8'));
+      const rawBuf = await withNodeErrors(filePath, () => fs.readFile(abs));
+      const strictText = decodeText(rawBuf);
+      const content = strictText ?? rawBuf.toString('utf-8');
       const idx = content.indexOf(oldStr);
       if (idx === -1) {
         throw new VfsError(`String not found in ${filePath}`, 'STRING_NOT_FOUND');
@@ -417,8 +401,11 @@ export class FilesystemVfsAdapter implements VfsAdapter {
         throw new VfsError(`String is not unique in ${filePath}`, 'STRING_NOT_UNIQUE');
       }
       const updated = content.slice(0, idx) + newStr + content.slice(idx + oldStr.length);
-      await fs.writeFile(abs, updated, 'utf-8');
-      await saveVersion(abs);
+      await withNodeErrors(filePath, () =>
+        strictText !== null
+          ? writeVersionedPatch(abs, buildStrReplacePatch(content, idx, oldStr, newStr))
+          : writeVersionedFile(abs, updated)
+      );
       const editLine = content.slice(0, idx).split('\n').length;
       const lines = updated.split('\n');
       const snippetStart = Math.max(0, editLine - 2);
@@ -433,27 +420,31 @@ export class FilesystemVfsAdapter implements VfsAdapter {
   async insert(filePath: string, line: number, text: string): Promise<InsertResult> {
     const abs = await this.resolveCanonical(filePath);
     return withFileLock(abs, async () => {
-      const content = await withNodeErrors(filePath, () => fs.readFile(abs, 'utf-8'));
+      const rawBuf = await withNodeErrors(filePath, () => fs.readFile(abs));
+      const strictText = decodeText(rawBuf);
+      const content = strictText ?? rawBuf.toString('utf-8');
       const lines = content.split('\n');
       const insertAt = Math.max(0, Math.min(line - 1, lines.length));
-      lines.splice(insertAt, 0, text);
-      await fs.writeFile(abs, lines.join('\n'), 'utf-8');
-      await saveVersion(abs);
+      await withNodeErrors(filePath, () => {
+        if (strictText !== null) {
+          return writeVersionedPatch(abs, buildLineInsertPatch(lines, insertAt, text));
+        }
+        lines.splice(insertAt, 0, text);
+        return writeVersionedFile(abs, lines.join('\n'));
+      });
       return { insertedAt: insertAt + 1 };
     });
   }
 
   async appendFile(filePath: string, text: string): Promise<{ created: boolean }> {
     const abs = await this.resolveCanonical(filePath, { forWrite: true });
-    const fileExists = await pathExists(abs);
-    await withFileLock(abs, () =>
+    return withFileLock(abs, () =>
       withNodeErrors(filePath, async () => {
         await fs.mkdir(path.dirname(abs), { recursive: true });
-        await fs.appendFile(abs, text, 'utf-8');
-        await saveVersion(abs);
+        const { created } = await writeVersionedAppend(abs, text);
+        return { created };
       })
     );
-    return { created: !fileExists };
   }
 
   // --------------------------------------------------------------------------
@@ -575,7 +566,7 @@ export class FilesystemVfsAdapter implements VfsAdapter {
       const versions = await Promise.all(
         validEntries.map(async e => {
           const st = await fs.stat(path.join(vd, e.name));
-          return { version: e.version, createdAt: st.mtimeMs };
+          return { version: e.version, createdAt: st.mtimeMs, size: st.size };
         })
       );
 
@@ -592,6 +583,19 @@ export class FilesystemVfsAdapter implements VfsAdapter {
     try {
       const buf = await fs.readFile(versionPath);
       return decodeText(buf) ?? buf.toString('base64');
+    } catch {
+      return null;
+    }
+  }
+
+  async readVersion(filePath: string, version: number): Promise<ReadFileResult | null> {
+    const abs = await this.resolveCanonical(filePath);
+    const st = await withNodeErrors(filePath, () => fs.stat(abs));
+    if (st.isDirectory()) throw new VfsError(`Not a file: ${filePath}`, 'NOT_A_FILE');
+    if (!Number.isInteger(version) || version < 1) return null;
+    try {
+      const buf = await fs.readFile(path.join(verDir(abs), String(version)));
+      return toReadFileResult(buf, abs);
     } catch {
       return null;
     }
@@ -743,7 +747,7 @@ export class FilesystemVfsAdapter implements VfsAdapter {
 
         if (entry.isDirectory()) {
           await walk(fullPath);
-        } else {
+        } else if (entry.isFile()) {
           result.fileCount++;
           // Prune versions older than keepCount (default: keep 5)
           const vd = verDir(fullPath);
@@ -774,5 +778,14 @@ export class FilesystemVfsAdapter implements VfsAdapter {
 
     onProgress?.({ phase: 'done', current: result.fileCount, total: result.fileCount });
     return result;
+  }
+
+  async grep(query: GrepQuery, signal?: AbortSignal): Promise<GrepScan> {
+    const source = createDiskGrepSource(await this.getCtx(), '/');
+    try {
+      return await runGrep(query, source, signal);
+    } catch (e) {
+      translateError(e);
+    }
   }
 }

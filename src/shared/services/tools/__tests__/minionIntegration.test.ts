@@ -424,6 +424,44 @@ describe('Minion Integration', () => {
       expect(infoBlock.type).toBe('tool_info');
     });
 
+    it("forwards the parent's jsEngines into the child loop's tool context", async () => {
+      const returnToolUse = [
+        {
+          type: 'tool_use' as const,
+          id: 'toolu_1',
+          name: 'return',
+          input: { result: 'done' },
+        },
+      ];
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(
+        createMockStream([], {
+          textContent: '',
+          fullContent: returnToolUse,
+          stopReason: 'tool_use',
+          inputTokens: 1,
+          outputTokens: 1,
+        }) as never
+      );
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(returnToolUse);
+      let childContext: ToolContext | undefined;
+      vi.mocked(executeClientSideTool).mockImplementation((_n, _i, _e, _o, ctx) => {
+        childContext = ctx;
+        return mockToolGenerator({ content: 'done', breakLoop: { returnValue: 'done' } });
+      });
+      // Identity is all this test checks
+      const jsEngines = {} as NonNullable<ToolContext['jsEngines']>;
+
+      await collectToolResult(
+        minionTool.execute(
+          { message: 'Return something' },
+          DEFAULT_MINION_OPTIONS,
+          createMinionContext({ jsEngines })
+        )
+      );
+
+      expect(childContext?.jsEngines).toBe(jsEngines);
+    });
+
     it('yields init, then streaming_ops deltas, during streaming', async () => {
       const mockResult = {
         textContent: 'Done!',

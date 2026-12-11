@@ -17,6 +17,7 @@ import type { EncryptionCore } from '../services/encryption/encryptionCore';
 import type { UnifiedStorage } from '../services/storage/unifiedStorage';
 import type { CachedStorageAdapter } from '../services/storage/adapters/CachedStorageAdapter';
 import type { ClientSideToolRegistry } from '../services/tools/clientSideTools';
+import type { JsEngineRuntime } from '../services/tools/jsvm/jsEngine';
 import type { VfsAdapter } from '../services/vfs/vfsAdapter';
 import type { VfsService } from '../services/vfs/vfsService';
 import type { Project } from '../protocol/types';
@@ -95,4 +96,10 @@ export interface BackendDeps {
    * VFS table records to the filesystem adapter and cleans up the tables.
    */
   vfsMode?: 'filesystem' | 'encrypted';
+  /**
+   * V8 engines of the `javascript` tool, injected by the node entry via
+   * `GremlinServer.setBootstrapJsEngineRuntime`. Absent in worker mode.
+   * Forwarded into every `ToolContext` the loop builds.
+   */
+  jsEngines?: JsEngineRuntime;
 }

@@ -129,7 +129,7 @@ node dist/server/server.js --instance-env /var/lib/gremlinofa/alice/.env
 
 Relative paths in that file resolve against the file's directory, so each env file fully describes one instance — its port, its data, its user. A `gremlinofa-server@.service` systemd template unit ships in `dist/server/`; see [src/server/README.md](src/server/README.md) for the full recipe.
 
-Note: `better-sqlite3` has native bindings — `npm install` on the target machine before running.
+Note: `better-sqlite3` has native bindings — `npm install` on the target machine before running. The same install pulls the optional `isolated-vm` and `koffi` for the javascript tool's V8 engines; if they fail, the server still runs and the engine settings say what's missing.
 
 **Reverse proxy for the WebSocket server:**
 
@@ -401,12 +401,24 @@ Turn your AI into a semi-autonomous agent with client-side tool execution. No se
 
 Implements Anthropic's memory tool spec, so Claude already knows how to use it. Other models figure it out.
 
-**JavaScript Execution** — Run code in a secure QuickJS sandbox:
+**JavaScript Execution** — Run code in a secure QuickJS sandbox, or on V8 if you run the server:
 
 - **Isolated environment** — Fresh context per call, no DOM access, no network, 300s timeout
 - **Filesystem access** — Node-flavored `fs` API over the project's virtual filesystem, including `appendFile` for logs and an array-taking `rm` that deletes a whole batch in one call instead of one round trip per file
 - **Library preloading** — Drop UMD/IIFE builds in `/lib` and they load automatically
 - **Memories opt-in** — `/memories` stays read-only from JS unless you turn on the tool's own "Writable /memories" option. Bulk-rewriting your agent's memory with a script is now a checkbox away
+- **Pick your engine** — The tool's "Engine" option. QuickJS is the default and runs everywhere, browser included. Server mode adds three V8 engines that run CPU-heavy code roughly 2 to 100 times faster (`fib(32)`: 376 ms on QuickJS, about 40 ms on V8). Same `fs`, same console, same output format; [a few edge cases](development.md#javascript-execution-tool) differ, like error message wording and `localeCompare` order
+
+The engines differ in what an attacker gets after a working exploit. The settings show each V8 choice's trade-off in a colored box under the buttons:
+
+- **QuickJS** (default) — WebAssembly inside the app. Breaking out takes a QuickJS bug and then a V8 WebAssembly escape, but whoever pulls that off lands in the process that holds your decrypted keys. The slowest, and the only one that works in the browser
+- **V8, sandboxed** (`v8-jail`, yellow box) — The pick when the model reads web pages, fetched files or anyone else's text. Code runs in a V8 isolate inside an OS sandbox built from whatever the host supports: namespaces with a read-only root that holds the engine's code, `/usr` (minus `/usr/local`), `/lib` and whatever few other files Node turned out to need when the server traced its startup, Landlock holding it to the same list, a seccomp syscall denylist, a separate user when the server runs as root, and a cgroup with memory, task and CPU caps. An escape lands in a process with no secrets, no network and no files worth reading, so the attacker still needs a kernel bug. The box lists every layer as on or off, says why an off one is off and how to turn it on, and warns that seccomp here is a denylist: a kernel bug in a syscall that isn't on the list is still reachable. It needs at least one filesystem layer (namespaces, Landlock or the separate user). With none (no user namespaces, no Landlock, not root) it's unsupported, no exceptions: seccomp alone would hand an escape every file the server can read, your database and the env file with the API keys included. Turn one of them on, or take a weaker V8 engine at your own risk, or QuickJS. Linux on x86_64 or arm64 only
+- **V8, isolate only** (`v8-isolate`, amber box) — A V8 isolate in a separate process, no OS sandbox. The isolate can't reach Node, files or the network, so it's safe against everything short of a V8 exploit. Those exist: Node treats JavaScript-only V8 bugs as plain bugs rather than security issues, and Node 22 ships a V8 from spring 2024. An exploit lands in a process running as the server's user, with its files and network. Fine for a personal server whose model only reads what you hand it
+- **V8, no sandbox** (`v8-unsandboxed`, red box) — `node:vm`, which Node's own docs say isn't a security mechanism. One line of JavaScript gets out and runs as the server's user with Node's APIs. Yolo mode, for when neither native module installs and you trust every byte the model will ever read
+
+**The sandbox you accepted is the sandbox you get.** Picking a V8 engine records the layers it has at that moment, next to the option. Before each call the server checks the engine host it's about to use against that record. If a layer went missing (a kernel update, a unit edit, a move into a stricter container), the call fails and names what's gone and why. There's no quiet fallback to QuickJS or a weaker engine, since that would swap out the threat model you signed up for. Project settings then show both sets, the missing layers in red with their fixes, and an "Accept current layers" button. Gaining a layer never needs you. Picking an engine this server can't run gets an "Unsupported here" box with the reason and fix; save it anyway and the project runs QuickJS until the server can run it and you accept its layers. The V8 choices always show as unsupported in browser-only mode, which has no Node to host them. Acceptances don't travel: a `.gremlin.json` export leaves them out and an import drops any a bundle carries, so an imported V8 project won't run code until you accept its layers yourself. Someone else's yolo mode doesn't become yours by import.
+
+Setup (Node version, the optional native modules, the systemd lines, Docker) lives in the [server README](src/server/README.md#javascript-tool-v8-engines).
 
 **Filesystem** — One checkbox in Project Settings turns on two tools: read & write, and grep. Each keeps its own options, and grep has its own checkbox if you'd rather the agent only read and write.
 

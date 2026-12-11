@@ -25,6 +25,16 @@ ProtectHome=true
 PrivateTmp=true
 ReadWritePaths=/var/lib/gremlinofa/%i
 
+# Cgroup layer of the javascript tool's v8-jail engine: systemd hands the
+# server this unit's cgroup and starts it in a `server` subgroup, so each
+# jailed engine host gets a cgroup of its own beside it, with memory, task
+# and CPU caps. DelegateSubgroup= needs systemd 254 or newer; older versions
+# skip it with a warning, and the project's engine settings say what to do.
+# Adding RestrictNamespaces= turns the jail's namespace layer off, and
+# ProtectControlGroups= its cgroup layer; MemoryDenyWriteExecute= stops Node.
+Delegate=memory pids cpu
+DelegateSubgroup=server
+
 # Logging
 StandardOutput=journal
 StandardError=journal

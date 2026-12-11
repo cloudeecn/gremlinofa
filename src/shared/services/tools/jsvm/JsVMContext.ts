@@ -19,15 +19,12 @@ import {
 import variant from '@jitl/quickjs-ng-wasmfile-release-sync';
 import { injectPolyfills } from './polyfills';
 import { FsBridge, type FsBridgeOptions } from './fsPolyfill';
+import { listJsLibFiles, type ConsoleEntry, type ConsoleLevel } from './jsEngine';
+import { JS_TIMEOUT_MESSAGE, formatJsError, stringifyJsValue } from './jsFormat';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
 import { yieldToHost } from '../../../engine/lib/yieldToHost';
 
-export type ConsoleLevel = 'LOG' | 'WARN' | 'ERROR' | 'INFO' | 'DEBUG';
-
-export interface ConsoleEntry {
-  level?: ConsoleLevel;
-  message: string;
-}
+export type { ConsoleEntry, ConsoleLevel } from './jsEngine';
 
 export interface EvalResult {
   value: unknown;
@@ -123,84 +120,66 @@ export class JsVMContext {
    * Console output during library loading is captured in libraryConsoleOutput.
    */
   private async loadLibScripts(adapter: VfsAdapter, libPath: string): Promise<void> {
+    // Same discovery as the V8 engine's `loadJsLibs`, but each file is read
+    // right before it runs, so an earlier library's fs writes are visible.
+    const jsFiles = await listJsLibFiles(adapter, libPath);
+    if (jsFiles.length === 0) {
+      return;
+    }
+
+    console.debug('[JsVMContext] Loading lib scripts:', jsFiles);
+
+    // Temporarily swap consoleOutput to capture library logs separately
+    const originalConsoleOutput = this.consoleOutput;
+
     try {
-      // Check if directory exists
-      const libExists = await adapter.isDirectory(libPath);
-      if (!libExists) {
-        return;
-      }
+      // Execute each script with filename for stack traces
+      for (const fileName of jsFiles) {
+        const filePath = `${libPath}/${fileName}`;
 
-      // List files (non-recursive)
-      const entries = await adapter.readDir(libPath);
+        // Capture output for this specific library
+        const libraryOutput: ConsoleEntry[] = [];
+        this.consoleOutput = libraryOutput;
 
-      // Filter for .js files and sort alphabetically for deterministic order
-      const jsFiles = entries
-        .filter(e => e.type === 'file' && e.name.endsWith('.js'))
-        .sort((a, b) => a.name.localeCompare(b.name));
+        try {
+          const content = await adapter.readFile(filePath);
 
-      if (jsFiles.length === 0) {
-        return;
-      }
+          // Use evalCode directly (not evaluate) to avoid resetting consoleOutput
+          // and to have simpler error handling during init
+          const result = this.context.evalCode(content, filePath, {
+            type: 'global',
+            backtraceBarrier: false,
+          });
 
-      console.debug(
-        '[JsVMContext] Loading lib scripts:',
-        jsFiles.map(f => f.name)
-      );
-
-      // Temporarily swap consoleOutput to capture library logs separately
-      const originalConsoleOutput = this.consoleOutput;
-
-      try {
-        // Execute each script with filename for stack traces
-        for (const file of jsFiles) {
-          const filePath = `${libPath}/${file.name}`;
-
-          // Capture output for this specific library
-          const libraryOutput: ConsoleEntry[] = [];
-          this.consoleOutput = libraryOutput;
-
-          try {
-            const content = await adapter.readFile(filePath);
-
-            // Use evalCode directly (not evaluate) to avoid resetting consoleOutput
-            // and to have simpler error handling during init
-            const result = this.context.evalCode(content, filePath, {
-              type: 'global',
-              backtraceBarrier: false,
-            });
-
-            if (result.error) {
-              const errorValue = this.context.dump(result.error);
-              result.error.dispose();
-              console.error('[JsVMContext] Error loading', filePath, ':', errorValue);
-            } else {
-              result.value.dispose();
-            }
-
-            // Drain pending jobs, fs operations, and timers from this script
-            const deadline = Date.now() + TIMEOUT_MS;
-            const drainError = await this.drainPendingJobs(deadline);
-            if (drainError) {
-              console.error('[JsVMContext] Error draining', filePath, ':', drainError);
-            }
-
-            // Only add header + output if this library produced console output
-            if (libraryOutput.length > 0) {
-              this.libraryConsoleOutput.push({
-                message: `=== Output of library ${file.name} ===`,
-              });
-              this.libraryConsoleOutput.push(...libraryOutput);
-            }
-          } catch (error) {
-            console.error('[JsVMContext] Failed to load', filePath, ':', error);
+          if (result.error) {
+            const errorValue = this.context.dump(result.error);
+            result.error.dispose();
+            console.error('[JsVMContext] Error loading', filePath, ':', errorValue);
+          } else {
+            result.value.dispose();
           }
+
+          // Drain pending jobs, fs operations, and timers from this script
+          const deadline = Date.now() + TIMEOUT_MS;
+          const drainError = await this.drainPendingJobs(deadline);
+          if (drainError) {
+            console.error('[JsVMContext] Error draining', filePath, ':', drainError);
+          }
+
+          // Only add header + output if this library produced console output
+          if (libraryOutput.length > 0) {
+            this.libraryConsoleOutput.push({
+              message: `=== Output of library ${fileName} ===`,
+            });
+            this.libraryConsoleOutput.push(...libraryOutput);
+          }
+        } catch (error) {
+          console.error('[JsVMContext] Failed to load', filePath, ':', error);
         }
-      } finally {
-        // Restore original consoleOutput
-        this.consoleOutput = originalConsoleOutput;
       }
-    } catch {
-      // /lib doesn't exist or can't be read - that's fine, it's optional
+    } finally {
+      // Restore original consoleOutput
+      this.consoleOutput = originalConsoleOutput;
     }
   }
 
@@ -248,7 +227,7 @@ export class JsVMContext {
           };
         }
 
-        const message = this.formatError(errorValue);
+        const message = formatJsError(errorValue);
         return {
           value: message,
           consoleOutput: [...this.consoleOutput],
@@ -328,7 +307,7 @@ export class JsVMContext {
         }
 
         return {
-          value: this.formatError(errorValue),
+          value: formatJsError(errorValue),
           consoleOutput: [...this.consoleOutput],
           isError: true,
         };
@@ -364,12 +343,11 @@ export class JsVMContext {
     for (const op of fsOps) {
       // Check timeout
       if (Date.now() > deadline) {
-        return 'Error: Execution timeout (300s)';
+        return JS_TIMEOUT_MESSAGE;
       }
 
       try {
-        const result = (await op.execute()) as { ok: boolean; value?: unknown; error?: string };
-        const { handle, isError } = this.fsBridge.resultToHandle(result);
+        const { handle, isError } = this.fsBridge.resultToHandle(await op.execute());
         if (isError) {
           op.reject(handle);
         } else {
@@ -403,7 +381,7 @@ export class JsVMContext {
     ) {
       // Check timeout
       if (Date.now() > deadline) {
-        return 'Error: Execution timeout (300s)';
+        return JS_TIMEOUT_MESSAGE;
       }
 
       // Process pending fs operations first using helper
@@ -429,7 +407,7 @@ export class JsVMContext {
             return `HALT:${this.haltMessage}`;
           }
 
-          return this.formatError(errorValue);
+          return formatJsError(errorValue);
         }
         continue;
       }
@@ -464,7 +442,7 @@ export class JsVMContext {
       await new Promise(resolve => globalThis.setTimeout(resolve, waitMs));
     }
     if (Date.now() > deadline) {
-      return 'Error: Execution timeout (300s)';
+      return JS_TIMEOUT_MESSAGE;
     }
 
     const now = Date.now();
@@ -485,7 +463,7 @@ export class JsVMContext {
           if (this.isHalted) {
             return `HALT:${this.haltMessage}`;
           }
-          return this.formatError(errorValue);
+          return formatJsError(errorValue);
         }
         callResult.value.dispose();
       } finally {
@@ -541,7 +519,7 @@ export class JsVMContext {
 
     const createMethod = (level: ConsoleLevel) => {
       return this.context.newFunction(level.toLowerCase(), (...args: QuickJSHandle[]) => {
-        const message = args.map(arg => this.stringify(this.context.dump(arg))).join(' ');
+        const message = args.map(arg => stringifyJsValue(this.context.dump(arg))).join(' ');
         this.consoleOutput.push({ level, message });
       });
     };
@@ -633,33 +611,5 @@ export class JsVMContext {
     });
     this.context.setProp(this.context.global, 'halt', haltFn);
     haltFn.dispose();
-  }
-
-  private stringify(value: unknown): string {
-    if (value === undefined) return 'undefined';
-    if (value === null) return 'null';
-    if (typeof value === 'string') return value;
-    if (typeof value === 'function') return '[Function]';
-    if (value instanceof Error) {
-      return value.stack ?? `${value.name}: ${value.message}`;
-    }
-    try {
-      return JSON.stringify(value, null, 2);
-    } catch {
-      return String(value);
-    }
-  }
-
-  private formatError(errorValue: unknown): string {
-    if (typeof errorValue === 'object' && errorValue !== null) {
-      const err = errorValue as Record<string, unknown>;
-      if (err.message === 'interrupted') {
-        return 'Error: Execution timeout (300s)';
-      }
-      const base = `${err.name || 'Error'}: ${err.message || String(errorValue)}`;
-      const stack = typeof err.stack === 'string' ? `\n${err.stack}` : '';
-      return `${base}${stack}`;
-    }
-    return String(errorValue);
   }
 }

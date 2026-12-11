@@ -39,6 +39,7 @@ import { Tables, type QueryCursor, type StorageAdapter } from '../services/stora
 import type { StorageConfig } from '../protocol/types/storageConfig';
 import { ClientSideToolRegistry } from '../services/tools/clientSideTools';
 import { registerAllTools } from '../services/tools';
+import { serverModeOnlySupport, type JsEngineRuntime } from '../services/tools/jsvm/jsEngine';
 import { applyClaudeAgentRewindOnRollback } from '../services/tools/minionTool';
 import { resolveAgentSystemPromptSegments } from '../services/agentic/agentSystemPrompt';
 import { cloneMinionChatToChat } from './cloneMinionChat';
@@ -232,6 +233,17 @@ export class GremlinServer {
   private bootstrapServerClientFactories: ServerClientFactories = {};
   setBootstrapServerClientFactories(factories: ServerClientFactories): void {
     this.bootstrapServerClientFactories = factories;
+  }
+
+  /**
+   * Out-of-band bootstrap channel for the `javascript` tool's V8 engines,
+   * which run in a Node child process. The node entry sets it; `init()`
+   * puts it into the deps bundle as `jsEngines`. Worker entry never sets
+   * one, so V8 modes report "server mode only" there.
+   */
+  private bootstrapJsEngineRuntime: JsEngineRuntime | null = null;
+  setBootstrapJsEngineRuntime(runtime: JsEngineRuntime): void {
+    this.bootstrapJsEngineRuntime = runtime;
   }
 
   /**
@@ -658,6 +670,14 @@ export class GremlinServer {
       // ----- tool inventory -----
       case 'listTools':
         return { tools: this.listTools() };
+      case 'getJsEngineSupport': {
+        const runtime = this.deps.jsEngines;
+        return {
+          support: runtime
+            ? await runtime.getSupport(params.recheck === true)
+            : serverModeOnlySupport(),
+        };
+      }
 
       // ----- encryption / CEK -----
       case 'validateRemoteStorage':
@@ -1786,6 +1806,7 @@ export class GremlinServer {
         createVfsAdapter: this.bootstrapAdapterFactories.createVfsAdapter,
         buildMigrationSourceAdapter: this.bootstrapAdapterFactories.buildMigrationSourceAdapter,
         vfsMode: this.bootstrapAdapterFactories.vfsMode,
+        jsEngines: this.bootstrapJsEngineRuntime ?? undefined,
       };
       this.initialized = false;
       this.vfsAdapters.clear();

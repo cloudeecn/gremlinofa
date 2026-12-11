@@ -60,6 +60,12 @@ export async function setupServerE2E(): Promise<ServerE2EContext> {
     agySessionDir: path.join(tmpDir, 'agy-sessions'),
     agyIdleTimeoutMs: 60_000,
     agyMaxProcesses: 1,
+    jsV8MemoryMb: 512,
+    jsJailMemoryMb: 768,
+    jsJailCpus: 2,
+    jsJailUid: 65534,
+    jsJailGid: 65534,
+    jsJailRoot: null,
   };
 
   const now = new Date('2026-01-01T00:00:00.000Z');

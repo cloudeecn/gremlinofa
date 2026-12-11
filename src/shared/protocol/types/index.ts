@@ -1012,11 +1012,35 @@ export interface TextToolOption extends BaseToolOption {
   secret?: boolean;
 }
 
+/** Box the settings form shows under a select while its choice is picked. */
+export interface SelectChoiceNotice {
+  tone: 'caution' | 'warning' | 'danger';
+  title: string;
+  body: string;
+}
+
+/** One value of a select option. */
+export interface SelectChoice {
+  value: string;
+  label: string;
+  /** Static notice shown under the select while this choice is picked. */
+  notice?: SelectChoiceNotice;
+  /**
+   * Backend capability this choice needs (e.g. `jsEngine:v8-jail`). The form
+   * shows why it's unsupported when the backend says so, and records the
+   * capability's reported layers under `<optionId>Accepted` when it's picked;
+   * picking a choice of the same select without a capability removes that
+   * record. Project bundles never carry the record (`acceptedOptionIds`).
+   * Capability kinds are resolved in the frontend's `capabilitySupport.ts`.
+   */
+  capability?: string;
+}
+
 /** Select option (single choice from predefined values) */
 export interface SelectToolOption extends BaseToolOption {
   type: 'select';
   default: string;
-  choices: { value: string; label: string }[];
+  choices: SelectChoice[];
   /** Map legacy boolean option IDs to select values for backward compat */
   migrateFrom?: { optionId: string; whenTrue: string }[];
 }
@@ -1078,6 +1102,24 @@ export function isModelListOption(opt: ToolOptionDefinition): opt is ModelListTo
  */
 export function isSelectOption(opt: ToolOptionDefinition): opt is SelectToolOption {
   return opt.type === 'select';
+}
+
+/** The tool option holding the accepted record of select option `optionId` (see `SelectChoice.capability`). */
+export function acceptedOptionId(optionId: string): string {
+  return `${optionId}Accepted`;
+}
+
+/**
+ * The accepted-record options of `definitions`: one per select with capability
+ * choices. A record is one user's acceptance on one backend, so project
+ * bundles leave them out on export and drop them on import.
+ */
+export function acceptedOptionIds(definitions: readonly ToolOptionDefinition[]): string[] {
+  return definitions.flatMap(def =>
+    isSelectOption(def) && def.choices.some(choice => choice.capability)
+      ? [acceptedOptionId(def.id)]
+      : []
+  );
 }
 
 /**
@@ -1224,6 +1266,12 @@ export interface ToolContext {
    * agentic loop's `ToolContext` construction site.
    */
   loopRegistry: import('../../engine/LoopRegistry').LoopRegistry;
+  /**
+   * V8 engines of the `javascript` tool. Server mode only (from
+   * `BackendDeps.jsEngines`); absent in worker mode, where V8 modes fail
+   * with a "server mode only" result.
+   */
+  jsEngines?: import('../../services/tools/jsvm/jsEngine').JsEngineRuntime;
 }
 
 /** Context passed to system prompt functions for dynamic generation */

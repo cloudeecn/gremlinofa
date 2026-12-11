@@ -1174,9 +1174,11 @@ describe('agenticLoopGenerator', () => {
         expect(sendStreamSpy).not.toHaveBeenCalled();
       });
 
-      it('forwards options.signal and options.loopId into ToolContext for tools (e.g. minionTool)', async () => {
+      it('forwards options.signal, options.loopId and deps.jsEngines into ToolContext for tools (e.g. minionTool)', async () => {
         const parentController = new AbortController();
         const PARENT_LOOP_ID = 'loop_parent_123';
+        // Identity is all this test checks
+        const jsEngines = {} as import('../../tools/jsvm/jsEngine').JsEngineRuntime;
 
         const toolUseBlocks = [
           {
@@ -1211,6 +1213,7 @@ describe('agenticLoopGenerator', () => {
           enabledTools: ['minion'],
           signal: parentController.signal,
           loopId: PARENT_LOOP_ID,
+          deps: { ...createMockDeps(), jsEngines },
         });
 
         await collectAgenticLoop(runAgenticLoop(options, [createMockUserMessage('go')]));
@@ -1222,6 +1225,8 @@ describe('agenticLoopGenerator', () => {
         // The parent loop id reaches the tool so minionTool can forward it
         // as parentLoopId on the child loop options.
         expect(capturedContext!.loopId).toBe(PARENT_LOOP_ID);
+        // The javascript tool's V8 engines reach every tool call (server mode).
+        expect(capturedContext!.jsEngines).toBe(jsEngines);
       });
     });
   });

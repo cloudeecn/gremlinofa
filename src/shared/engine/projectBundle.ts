@@ -11,11 +11,12 @@ import { Tables } from '../services/storage/StorageAdapter';
 import { generateUniqueId } from '../protocol/idGenerator';
 import { normalizePath, getPathSegments } from './lib/vfsPaths';
 import { getChildNode, setChildNode } from './lib/vfsTreeChildren';
-import { isTextOption } from '../protocol/types';
+import { acceptedOptionIds, isTextOption } from '../protocol/types';
 import type {
   BundleFileEntry,
   Project,
   ProjectBundle,
+  ToolOptionDefinition,
   ToolOptions,
   VfsFile,
   VfsNode,
@@ -93,39 +94,49 @@ export function collectLiveEntries(
   return { fileInfos, dirEntries };
 }
 
+type ToolOptionsByTool = Record<string, ToolOptions>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
 /**
- * Drop every tool option whose registry definition is marked `secret`. Options
- * of tools the registry doesn't know are kept: with no definition there is
- * nothing that says they are credentials. Import doesn't validate
+ * Drop, from each tool's options, the ids `dropIds` picks from that tool's
+ * registry definitions. Options of tools the registry doesn't know are kept:
+ * with no definition there is nothing to pick them by. Import doesn't validate
  * `toolOptions`, so an entry can be null, a string or an array from a
  * hand-written bundle; those are kept verbatim since they hold no keyed option.
  */
-function stripSecretToolOptions(
-  toolOptions: Record<string, ToolOptions>,
-  toolRegistry: Pick<ClientSideToolRegistry, 'get'>
-): Record<string, ToolOptions> {
-  const kept: Record<string, ToolOptions> = {};
+function dropToolOptions(
+  toolOptions: ToolOptionsByTool,
+  toolRegistry: Pick<ClientSideToolRegistry, 'get'>,
+  dropIds: (definitions: readonly ToolOptionDefinition[]) => string[]
+): ToolOptionsByTool {
+  const kept: ToolOptionsByTool = {};
   for (const [toolName, options] of Object.entries(toolOptions)) {
-    const secretIds = new Set(
-      (toolRegistry.get(toolName)?.optionDefinitions ?? [])
-        .filter(def => isTextOption(def) && def.secret)
-        .map(def => def.id)
-    );
-    const isKeyedObject = !!options && typeof options === 'object' && !Array.isArray(options);
+    const dropped = new Set(dropIds(toolRegistry.get(toolName)?.optionDefinitions ?? []));
     kept[toolName] =
-      secretIds.size === 0 || !isKeyedObject
+      dropped.size === 0 || !isPlainObject(options)
         ? options
-        : Object.fromEntries(Object.entries(options).filter(([id]) => !secretIds.has(id)));
+        : Object.fromEntries(Object.entries(options).filter(([id]) => !dropped.has(id)));
   }
   return kept;
 }
 
+/** Credentials and accepted records: what an export leaves out. */
+function exportDroppedOptionIds(definitions: readonly ToolOptionDefinition[]): string[] {
+  const secretIds = definitions.filter(def => isTextOption(def) && def.secret).map(def => def.id);
+  return [...secretIds, ...acceptedOptionIds(definitions)];
+}
+
 /**
  * Strip a project for export. Drops id, createdAt and lastUsedAt (regenerated
- * on import) and every credential: `remoteVfsPassword` plus the tool options
- * the registry marks `secret`. Bundles are plain JSON that get shared around,
- * so the importer re-enters passwords in project settings. Import still
- * accepts a bundle that carries them.
+ * on import), every credential (`remoteVfsPassword` plus the tool options the
+ * registry marks `secret`) and every accepted record (`acceptedOptionIds`,
+ * such as the javascript tool's `engineAccepted`). Bundles are plain JSON that
+ * get shared around, so the importer re-enters passwords and accepts sandbox
+ * layers in project settings. Import still accepts a bundle that carries
+ * passwords; it drops accepted records whatever the bundle holds.
  */
 export function stripProjectForExport(
   project: Project,
@@ -136,7 +147,7 @@ export function stripProjectForExport(
     createdAt: project.createdAt.toISOString(),
     lastUsedAt: project.lastUsedAt.toISOString(),
     ...(project.toolOptions && {
-      toolOptions: stripSecretToolOptions(project.toolOptions, toolRegistry),
+      toolOptions: dropToolOptions(project.toolOptions, toolRegistry, exportDroppedOptionIds),
     }),
   };
   const {
@@ -364,6 +375,7 @@ export async function runProjectImport(
     );
   }
   const bundleProject = bundle.project as Record<string, unknown>;
+  const { toolOptions } = bundleProject;
 
   const projectId = generateUniqueId('proj');
   const projectName = `${bundleProject.name} (Imported)`;
@@ -372,6 +384,15 @@ export async function runProjectImport(
   const project: Project = {
     ...PROJECT_DEFAULTS,
     ...bundleProject,
+    // An accepted record is the importer's call, never the bundle's: without
+    // one a V8 engine refuses to run until the importer accepts its layers.
+    ...(isPlainObject(toolOptions) && {
+      toolOptions: dropToolOptions(
+        toolOptions as ToolOptionsByTool,
+        deps.toolRegistry,
+        acceptedOptionIds
+      ),
+    }),
     id: projectId,
     name: projectName,
     createdAt: now,

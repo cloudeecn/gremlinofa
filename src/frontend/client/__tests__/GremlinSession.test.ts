@@ -4,9 +4,16 @@ import { GremlinSession } from '../GremlinSession';
 import type { GremlinClient } from '../GremlinClient';
 import type {
   LoopEvent,
+  RunLoopParams,
   StreamEndEnvelope,
   StreamEventEnvelope,
 } from '../../../shared/protocol/protocol';
+import { ProtocolError } from '../../../shared/protocol/protocolError';
+import type {
+  CarriedInjection,
+  MessageAttachment,
+  ToolUseBlock,
+} from '../../../shared/protocol/types';
 
 /** Drain pending microtasks so async generator pumps settle without real timers. */
 async function flushMicrotasks(): Promise<void> {
@@ -220,77 +227,114 @@ describe('GremlinSession', () => {
     session.dispose();
   });
 
-  it('send() delegates to client.startLoop and records the loopId from loop_started', async () => {
-    const attach = makeAttachController();
-    const { client } = makeMockClient(attach);
-    (client.startLoop as ReturnType<typeof vi.fn>).mockResolvedValue({ loopId: 'loop_send' });
-    const session = new GremlinSession(client, 'chat_1');
-    session.onEvent(ev => received.push(ev));
-    void session.attach();
-    await Promise.resolve();
+  describe('commands', () => {
+    const attachments = [
+      { id: 'att_1', type: 'image', mimeType: 'image/png', data: 'iVBOR' },
+    ] as MessageAttachment[];
+    const injection: CarriedInjection = {
+      mode: 'inline',
+      before: [],
+      after: [],
+      endMarker: false,
+    };
+    const pendingToolUseBlocks: ToolUseBlock[] = [
+      { type: 'tool_use', id: 'tu_1', name: 'memory', input: {} },
+    ];
+    /** Every command and the startLoop params it sends for chat_1. */
+    const commands: [string, (session: GremlinSession) => Promise<void>, RunLoopParams][] = [
+      [
+        'send',
+        s => s.send('hello there'),
+        { chatId: 'chat_1', mode: 'send', content: 'hello there' },
+      ],
+      [
+        'send with attachments and a carried injection',
+        s => s.send('look', attachments, injection),
+        { chatId: 'chat_1', mode: 'send', content: 'look', attachments, injection },
+      ],
+      [
+        'send replacing an edited message',
+        s => s.send('edited', undefined, undefined, { afterEdit: true }),
+        { chatId: 'chat_1', mode: 'send', content: 'edited', afterEdit: true },
+      ],
+      [
+        'resend',
+        s => s.resend('again', attachments),
+        { chatId: 'chat_1', mode: 'resend', content: 'again', attachments },
+      ],
+      ['retry', s => s.retry('msg_7'), { chatId: 'chat_1', mode: 'retry', fromMessageId: 'msg_7' }],
+      ['continueLoop', s => s.continueLoop(), { chatId: 'chat_1', mode: 'continue' }],
+      [
+        'resolveContinue',
+        s => s.resolveContinue(pendingToolUseBlocks, 'and then', attachments),
+        {
+          chatId: 'chat_1',
+          mode: 'continue',
+          pendingToolUseBlocks,
+          pendingTrailingContent: 'and then',
+          pendingTrailingAttachments: attachments,
+        },
+      ],
+    ];
 
-    await session.send('hello there');
+    it('each command starts its loop with its own params, and stop and abort reach that loop', async () => {
+      const { client } = makeMockClient(makeAttachController());
+      const startLoop = vi.mocked(client.startLoop);
+      const session = new GremlinSession(client, 'chat_1');
 
-    expect(client.startLoop).toHaveBeenCalledWith({
-      chatId: 'chat_1',
-      mode: 'send',
-      content: 'hello there',
-      attachments: undefined,
+      // Nothing running yet: nothing to stop
+      await session.softStop();
+      await session.abort();
+      expect(client.softStopLoop).not.toHaveBeenCalled();
+      expect(client.abortLoop).not.toHaveBeenCalled();
+      expect(session.isRunning).toBe(false);
+
+      for (const [label, run, params] of commands) {
+        const loopId = `loop ${label}`;
+        startLoop.mockResolvedValueOnce({ loopId });
+        await run(session);
+
+        const sent = startLoop.mock.lastCall?.[0];
+        expect.soft(sent, label).toEqual(params);
+        // Only an edit's send carries the flag, not even as `false`
+        expect.soft(sent && 'afterEdit' in sent, label).toBe('afterEdit' in params);
+        expect.soft(session.loopId, label).toBe(loopId);
+        expect.soft(session.isRunning, label).toBe(true);
+        await session.softStop();
+        await session.abort();
+        expect.soft(client.softStopLoop, label).toHaveBeenLastCalledWith(loopId);
+        expect.soft(client.abortLoop, label).toHaveBeenLastCalledWith(loopId);
+      }
+
+      session.dispose();
     });
-    expect(session.loopId).toBe('loop_send');
 
-    // The loop_started event arriving via attachChat sets currentLoopId from
-    // the broadcast. We synthesize it here to verify the path.
-    attach.pushEvent({ type: 'loop_started', loopId: 'loop_send' });
-    await flushMicrotasks();
-    expect(received.map(e => e.type)).toEqual(['loop_started']);
+    it('a refused start reaches onError and onEnd, then rejects, for every command', async () => {
+      const { client } = makeMockClient(makeAttachController());
+      const startLoop = vi.mocked(client.startLoop);
+      const session = new GremlinSession(client, 'chat_1');
+      const errors: Error[] = [];
+      session.onError(err => errors.push(err));
+      session.onEnd((status, detail) => endStatuses.push({ status, detail }));
 
-    session.dispose();
-  });
+      for (const [label, run] of commands) {
+        startLoop.mockRejectedValueOnce(new ProtocolError('CHAT_BUSY', `busy: ${label}`));
+        await expect.soft(run(session), label).rejects.toThrow(`busy: ${label}`);
+      }
+      // A transport can reject with a bare string; it still arrives as an Error
+      startLoop.mockRejectedValueOnce('socket closed');
+      await expect(session.continueLoop()).rejects.toThrow('socket closed');
 
-  it('softStop and abort fire while a loop is in flight', async () => {
-    const attach = makeAttachController();
-    const { client } = makeMockClient(attach);
-    (client.startLoop as ReturnType<typeof vi.fn>).mockResolvedValue({ loopId: 'loop_inflight' });
-    const session = new GremlinSession(client, 'chat_1');
-    session.onEvent(ev => received.push(ev));
-    void session.attach();
-    await Promise.resolve();
+      const details = [...commands.map(([label]) => `busy: ${label}`), 'socket closed'];
+      expect(errors.map(err => err.message)).toEqual(details);
+      expect(errors.slice(0, -1).every(err => (err as ProtocolError).code === 'CHAT_BUSY')).toBe(
+        true
+      );
+      expect(endStatuses).toEqual(details.map(detail => ({ status: 'error', detail })));
+      expect(session.isRunning).toBe(false);
 
-    void session.send('go');
-    // Drain microtasks so startLoop's await resolves and currentLoopId is set.
-    await flushMicrotasks();
-
-    expect(session.loopId).toBe('loop_inflight');
-    expect(session.isRunning).toBe(true);
-
-    await session.softStop();
-    expect(client.softStopLoop).toHaveBeenCalledWith('loop_inflight');
-
-    await session.abort();
-    expect(client.abortLoop).toHaveBeenCalledWith('loop_inflight');
-
-    session.dispose();
-  });
-
-  it('startLoop errors are forwarded via onError + synthetic onEnd', async () => {
-    const attach = makeAttachController();
-    const { client } = makeMockClient(attach);
-    (client.startLoop as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('chat is busy'));
-    const session = new GremlinSession(client, 'chat_1');
-    const errors: Error[] = [];
-    session.onError(err => errors.push(err));
-    session.onEnd((status, detail) => endStatuses.push({ status, detail }));
-    void session.attach();
-    await Promise.resolve();
-
-    await expect(session.send('test')).rejects.toThrow('chat is busy');
-
-    expect(errors).toHaveLength(1);
-    expect(errors[0].message).toBe('chat is busy');
-    expect(endStatuses).toEqual([{ status: 'error', detail: 'chat is busy' }]);
-
-    session.dispose();
+      session.dispose();
+    });
   });
 
   it('dispose() drops handlers so post-unmount events do nothing', async () => {

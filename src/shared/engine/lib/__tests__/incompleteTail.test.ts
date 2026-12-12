@@ -1,74 +1,105 @@
-import { describe, it, expect } from 'vitest';
+import { expect, it } from 'vitest';
 import {
   CHAT_INCOMPLETE_TAIL_ERROR_CODE,
+  CHAT_UNANSWERED_TAIL_ERROR_CODE,
   ChatIncompleteTailError,
+  ChatUnansweredTailError,
   assertChatNotLockedByIncompleteTail,
   isChatLockedByIncompleteTail,
 } from '../incompleteTail';
+import { ProtocolError } from '../../../protocol/protocolError';
 import type { Message } from '../../../protocol/types';
 
-const mkMsg = (
+const message = (
+  id: string,
   role: Message<unknown>['role'],
-  text: string,
-  incomplete?: boolean
+  options: { incomplete?: boolean; stopReason?: string } = {}
 ): Message<unknown> => ({
-  id: `msg_${Math.random().toString(36).slice(2, 8)}`,
+  id,
   role,
-  content: { type: 'text', content: text },
-  timestamp: new Date(),
-  ...(incomplete ? { incomplete: true } : {}),
+  content: { type: 'text', content: id, stopReason: options.stopReason },
+  timestamp: new Date(0),
+  ...(options.incomplete ? { incomplete: true } : {}),
 });
 
-describe('incompleteTail', () => {
-  describe('isChatLockedByIncompleteTail', () => {
-    it('returns false for an empty chat', () => {
-      expect(isChatLockedByIncompleteTail([])).toBe(false);
-    });
+const human = (id: string) => message(id, 'user');
+const reply = (id: string) => message(id, 'assistant');
+const partial = (id: string) =>
+  message(id, 'assistant', { incomplete: true, stopReason: 'aborted' });
 
-    it('returns false when last message is a complete assistant message', () => {
-      const messages = [mkMsg('user', 'hi'), mkMsg('assistant', 'hello')];
-      expect(isChatLockedByIncompleteTail(messages)).toBe(false);
-    });
+it('locks exactly the chats whose last message is an aborted partial reply', () => {
+  const chats: [label: string, messages: Message<unknown>[], locked: boolean][] = [
+    ['empty chat', [], false],
+    ['finished reply', [human('m0'), reply('m1')], false],
+    ['partial reply', [human('m0'), partial('m1')], true],
+    ['partial reply with nothing before it', [partial('m0')], true],
+    // The flag marks the partial, whatever stop reason it was saved with.
+    [
+      'partial reply with a clean stop reason',
+      [human('m0'), message('m1', 'assistant', { incomplete: true, stopReason: 'end_turn' })],
+      true,
+    ],
+    [
+      'stopped reply without the partial flag',
+      [human('m0'), message('m1', 'assistant', { stopReason: 'aborted' })],
+      false,
+    ],
+    // The lock would have refused this follow-up; the predicate only reads the tail.
+    ['human message after a partial', [human('m0'), partial('m1'), human('m2')], false],
+    // Errors and stops lock managed-loop chats elsewhere (getManagedLoopFollowUpLock).
+    ['errored reply', [human('m0'), message('m1', 'assistant', { stopReason: 'error' })], false],
+    ['incomplete flag on a human message', [message('m0', 'user', { incomplete: true })], false],
+  ];
 
-    it('returns false when last message is a user message (even if assistant earlier was incomplete)', () => {
-      const messages = [
-        mkMsg('user', 'hi'),
-        mkMsg('assistant', 'partial', true),
-        mkMsg('user', 'follow up'),
-      ];
-      // Note: this case shouldn't happen in practice because the lock would
-      // have prevented the user message from being added — but the predicate
-      // just looks at the tail.
-      expect(isChatLockedByIncompleteTail(messages)).toBe(false);
-    });
+  for (const [label, messages, locked] of chats) {
+    expect.soft(isChatLockedByIncompleteTail(messages), label).toBe(locked);
+    let thrown: unknown;
+    try {
+      assertChatNotLockedByIncompleteTail(messages);
+    } catch (err) {
+      thrown = err;
+    }
+    if (locked) {
+      expect.soft(thrown, label).toBeInstanceOf(ChatIncompleteTailError);
+      expect.soft(thrown, label).toMatchObject({ code: 'CHAT_INCOMPLETE_TAIL' });
+    } else {
+      expect.soft(thrown, label).toBeUndefined();
+    }
+  }
+});
 
-    it('returns true when last message is an incomplete assistant message', () => {
-      const messages = [mkMsg('user', 'hi'), mkMsg('assistant', 'partial', true)];
-      expect(isChatLockedByIncompleteTail(messages)).toBe(true);
-    });
-  });
+it('both tail errors reach clients as ProtocolErrors with their own code and message', () => {
+  // Transports keep the code only for ProtocolError instances; anything else
+  // arrives as INTERNAL_ERROR.
+  const errors = [
+    {
+      ErrorClass: ChatIncompleteTailError,
+      name: 'ChatIncompleteTailError',
+      code: 'CHAT_INCOMPLETE_TAIL',
+      exportedCode: CHAT_INCOMPLETE_TAIL_ERROR_CODE,
+      message:
+        'The last assistant message was aborted. Resolve the incomplete tail before continuing.',
+    },
+    {
+      ErrorClass: ChatUnansweredTailError,
+      name: 'ChatUnansweredTailError',
+      code: 'CHAT_UNANSWERED_TAIL',
+      exportedCode: CHAT_UNANSWERED_TAIL_ERROR_CODE,
+      message:
+        'The last turn was stopped or failed. Edit your last message, or roll back to before it, then send.',
+    },
+  ];
 
-  describe('assertChatNotLockedByIncompleteTail', () => {
-    it('does not throw on a healthy chat', () => {
-      const messages = [mkMsg('user', 'hi'), mkMsg('assistant', 'hello')];
-      expect(() => assertChatNotLockedByIncompleteTail(messages)).not.toThrow();
+  for (const { ErrorClass, name, code, exportedCode, message: defaultMessage } of errors) {
+    const err = new ErrorClass();
+    expect.soft(err, name).toBeInstanceOf(ProtocolError);
+    expect.soft(exportedCode, name).toBe(code);
+    expect
+      .soft({ code: err.code, name: err.name, message: err.message }, name)
+      .toEqual({ code, name, message: defaultMessage });
+    expect.soft(new ErrorClass('custom'), `${name} with a custom message`).toMatchObject({
+      code,
+      message: 'custom',
     });
-
-    it('throws ChatIncompleteTailError when last message is incomplete', () => {
-      const messages = [mkMsg('user', 'hi'), mkMsg('assistant', 'partial', true)];
-      expect(() => assertChatNotLockedByIncompleteTail(messages)).toThrow(ChatIncompleteTailError);
-    });
-
-    it('thrown error carries the CHAT_INCOMPLETE_TAIL code', () => {
-      const messages = [mkMsg('assistant', 'partial', true)];
-      try {
-        assertChatNotLockedByIncompleteTail(messages);
-        throw new Error('expected to throw');
-      } catch (err) {
-        expect(err).toBeInstanceOf(ChatIncompleteTailError);
-        expect((err as ChatIncompleteTailError).code).toBe(CHAT_INCOMPLETE_TAIL_ERROR_CODE);
-        expect((err as ChatIncompleteTailError).code).toBe('CHAT_INCOMPLETE_TAIL');
-      }
-    });
-  });
+  }
 });

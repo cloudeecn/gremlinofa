@@ -5,7 +5,8 @@
  *
  *   1. Loads the chat context (chat / project / apiDef / model) via
  *      `loadChatLoopContext`.
- *   2. Verifies the chat is not locked by an incomplete tail.
+ *   2. Verifies the chat is not locked by an incomplete tail, nor (claude-agent
+ *      / agy) by a stopped, failed or unanswered one.
  *   3. Mints a `loopId` and registers itself with `LoopRegistry`.
  *   4. Builds `AgenticLoopOptions` and runs `runAgenticLoop`.
  *   5. Adapts the loop's `AgenticLoopEvent`s into the protocol's
@@ -30,8 +31,17 @@ import {
 } from '../services/agentic/agenticLoopGenerator';
 import {
   assertChatNotLockedByIncompleteTail,
+  ChatUnansweredTailError,
   isChatLockedByIncompleteTail,
 } from './lib/incompleteTail';
+import {
+  computeManagedLoopRewindBefore,
+  getManagedLoopFollowUpLock,
+  splitManagedLoopRewindPatch,
+  type ManagedLoopRewindPatch,
+} from './lib/managedLoopRewind';
+import { retireAgySessions } from './lib/agySessionGc';
+import { ownsToolLoop } from '../protocol/apiDefinition';
 import { carriesFiles } from '../protocol/carriedInjection';
 import { generateUniqueId } from '../protocol/idGenerator';
 import { generateMessageWithMetadata } from './messageMetadata';
@@ -104,9 +114,17 @@ export class ChatRunner {
       throw new ProtocolError('CHAT_BUSY', `chat ${ctx.chat.id} already has a running loop`);
     }
 
-    // 3. Load existing messages and check the incomplete-tail lock.
+    // 3. Load existing messages and check the incomplete-tail lock and the
+    //    managed-loop follow-up guard. Both throw before the first yield, so
+    //    `startLoop` rejects straight away.
     const existingMessages = await this.storage.getMessages(ctx.chat.id);
     assertChatNotLockedByIncompleteTail(existingMessages);
+    const followUpRewind = planManagedLoopFollowUp(
+      ctx.apiDef.apiType,
+      ctx.chat,
+      params,
+      existingMessages
+    );
 
     // 4. Build the active loop record + register with LoopRegistry. From
     //    this point on, abortLoop can fire on this controller.
@@ -136,13 +154,20 @@ export class ChatRunner {
       const contextMessages = built.messages;
       const trailingUserMessage = built.trailingUserMessage;
 
+      // A re-sent human tail: rewind the provider's session to before it
+      // (after retry's truncation, so both sides drop the same messages) and
+      // build the options from the rewound row.
+      const loopCtx = followUpRewind
+        ? { ...ctx, chat: await this.applyRewind(ctx.chat.id, followUpRewind) }
+        : ctx;
+
       // 6. Build options. The signal threads through to every API call,
       //    every tool, and the dummy hook VM. `deps` carries the injected
       //    storage / encryption / api / tool registry into the agentic loop
       //    so they end up in `ToolContext` for tool execution.
       const options = await buildAgenticLoopOptionsForContext(
         this.deps,
-        ctx,
+        loopCtx,
         abortController.signal,
         loopId,
         parentLoopId
@@ -167,14 +192,19 @@ export class ChatRunner {
       const consumeResult = yield* this.consumeLoop(
         options,
         contextMessages,
-        ctx,
-        storedMessageCount
+        loopCtx,
+        storedMessageCount,
+        abortController
       );
       terminalStatus = consumeResult.status;
     } catch (err) {
       terminalStatus = 'error';
       errorDetail = err instanceof Error ? err.message : String(err);
       thrown = err;
+      // A failure here can leave the loop suspended mid-turn, never resumed:
+      // its abort listeners cancel the provider turn, stop running tools and
+      // hand a parked agy session back to its pool.
+      abortController.abort();
     }
 
     // Recompute the incomplete-tail lock state from the now-final message
@@ -208,6 +238,13 @@ export class ChatRunner {
   // ==========================================================================
   // Internals
   // ==========================================================================
+
+  /** Write a managed-loop rewind onto the chat row; clears go through `unset`. */
+  private async applyRewind(chatId: string, patch: ManagedLoopRewindPatch): Promise<Chat> {
+    const { fields, unset } = splitManagedLoopRewindPatch(patch);
+    console.debug('[ChatRunner] rewinding %s before the re-sent message: %o', chatId, patch);
+    return this.storage.patchChat(chatId, fields, { unset });
+  }
 
   /**
    * Build the message context the agentic loop sees and yield a
@@ -385,7 +422,8 @@ export class ChatRunner {
     options: Parameters<typeof runAgenticLoop>[0],
     context: Message<unknown>[],
     ctx: ChatLoopContext,
-    storedMessageCount: number
+    storedMessageCount: number,
+    abortController: AbortController
   ): AsyncGenerator<LoopEvent, { status: ChatRunnerResult['status'] }, void> {
     const totals = createTokenTotals();
     let messageCount = storedMessageCount;
@@ -531,20 +569,40 @@ export class ChatRunner {
             }
 
             case 'agy_turn': {
+              const gcDeps = { storage: this.storage, apiService: this.deps.apiService };
+              const consumedForkSource =
+                currentChat.agyForkFromSessionId !== event.sessionId
+                  ? currentChat.agyForkFromSessionId
+                  : undefined;
               const needsSessionSave = currentChat.agySessionId !== event.sessionId;
-              const needsForkClear = currentChat.agyForkFromSessionId !== undefined;
-              if (needsSessionSave || needsForkClear) {
+              const needsForkClear =
+                currentChat.agyForkFromSessionId !== undefined ||
+                currentChat.agyForkFromMessageId !== undefined;
+              if (!needsSessionSave && !needsForkClear) break;
+              try {
                 currentChat = needsForkClear
                   ? await this.storage.patchChat(
                       ctx.chat.id,
                       { agySessionId: event.sessionId },
-                      { unset: ['agyForkFromSessionId'] }
+                      { unset: ['agyForkFromSessionId', 'agyForkFromMessageId'] }
                     )
                   : await this.storage.patchChat(ctx.chat.id, {
                       agySessionId: event.sessionId,
                     });
-                yield { type: 'chat_updated', chat: currentChat };
+              } catch (err) {
+                // No row names the new session (the chat was deleted, or the
+                // write failed). The abort hands it back to the pool at once,
+                // so nothing holds it when the retirement scan gets to it.
+                abortController.abort();
+                void retireAgySessions(gcDeps, [event.sessionId]);
+                throw err;
               }
+              // The row no longer names the fork source. Detached: the scan
+              // walks every chat, and this event fires before the first token.
+              // A clone or another rewind still naming it keeps it alive.
+              // Before the yield, which a closing consumer may never resume.
+              if (consumedForkSource) void retireAgySessions(gcDeps, [consumedForkSource]);
+              yield { type: 'chat_updated', chat: currentChat };
               break;
             }
           }
@@ -565,6 +623,54 @@ export class ChatRunner {
       yield { type: 'streaming_end' };
     }
   }
+}
+
+/**
+ * The follow-up guard for providers that own the tool loop (claude-agent,
+ * agy), whose session and our transcript must agree on every turn.
+ *
+ * - `send` / `resend` on a stopped, failed or unanswered tail is refused
+ *   (`CHAT_UNANSWERED_TAIL`) unless it is an edit-send (`afterEdit`), which
+ *   already truncated and rewound.
+ * - `continue` and `retry` re-send the last human message. On an unanswered
+ *   human tail they return the rewind to before it, so the provider gets it
+ *   once (agy would otherwise append it a second time). On a stopped or failed
+ *   tail there is nothing sane to re-send on top, so they are refused too.
+ * - A `retry` that drops turns after a finished anchor returns the rewind
+ *   keeping the anchor; otherwise the provider would still hold the turns
+ *   the transcript just lost.
+ *
+ * Legacy agy history whose rewind is blocked never locks
+ * (`getManagedLoopFollowUpLock`) and runs as before.
+ */
+function planManagedLoopFollowUp(
+  apiType: string,
+  chat: Chat,
+  params: RunLoopParams,
+  messages: Message<unknown>[]
+): ManagedLoopRewindPatch | undefined {
+  if (!ownsToolLoop(apiType)) return undefined;
+
+  if (params.mode === 'send' || params.mode === 'resend') {
+    if (!params.afterEdit && getManagedLoopFollowUpLock(apiType, chat, messages)) {
+      throw new ChatUnansweredTailError();
+    }
+    return undefined;
+  }
+
+  // retry keeps the messages up to its anchor; the guard judges what is left.
+  const anchorIndex =
+    params.mode === 'retry' && params.fromMessageId
+      ? messages.findIndex(m => m.id === params.fromMessageId)
+      : -1;
+  const kept = anchorIndex >= 0 ? messages.slice(0, anchorIndex + 1) : messages;
+  const lock = getManagedLoopFollowUpLock(apiType, chat, kept);
+  if (lock && lock.kind !== 'unanswered') throw new ChatUnansweredTailError();
+  const cutoffIndex =
+    lock?.humanMessageIndex ?? (kept.length < messages.length ? kept.length : undefined);
+  if (cutoffIndex === undefined) return undefined;
+  const { patch } = computeManagedLoopRewindBefore(chat, kept, cutoffIndex);
+  return Object.keys(patch).length > 0 ? patch : undefined;
 }
 
 /**

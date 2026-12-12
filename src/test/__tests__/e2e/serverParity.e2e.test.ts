@@ -190,11 +190,14 @@ describe('Server-Mode Dual-Mode Parity E2E (WebSocket + SQLite + FilesystemVfs)'
     expect(storedAfterAbort[1].incomplete).toBe(true);
     expect(storedAfterAbort[1].content.content).toBe('Server partial output');
 
-    // Locked chat rejects any new startLoop (ChatIncompleteTailError is currently
-    // serialized over WS as INTERNAL_ERROR with the incomplete-tail message).
-    await expect(
-      ctx.client.startLoop({ chatId: chat.id, mode: 'send', content: 'Blocked send' })
-    ).rejects.toThrow(/Resolve the incomplete tail before continuing/i);
+    // Locked chat rejects any new startLoop, with its own code on the wire
+    const blocked = ctx.client.startLoop({
+      chatId: chat.id,
+      mode: 'send',
+      content: 'Blocked send',
+    });
+    await expect(blocked).rejects.toThrow(/Resolve the incomplete tail before continuing/i);
+    await expect(blocked).rejects.toMatchObject({ code: 'CHAT_INCOMPLETE_TAIL' });
 
     // Deleting the aborted assistant message unlocks the chat.
     await ctx.client.deleteMessageAndAfter(chat.id, storedAfterAbort[1].id);

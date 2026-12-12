@@ -175,7 +175,7 @@ describe('SettingsPage add form', () => {
     fireEvent.click(buttonByName('+ Add API Definition'));
     fireEvent.click(buttonByName(/Antigravity CLI \(agy\)/));
 
-    expect(screen.getByText(/session\/fork/)).toBeInTheDocument();
+    expect(screen.getByText(/Edits, rollbacks, and cloning/)).toBeInTheDocument();
     expect(screen.getByText(/Supports quoted arguments/)).toBeInTheDocument();
 
     fireEvent.click(buttonByName('Advanced'));

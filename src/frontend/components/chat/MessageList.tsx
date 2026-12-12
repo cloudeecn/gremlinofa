@@ -25,6 +25,7 @@ function MessageList({
   chatId,
   onAction,
   actions,
+  actionsByMessageId,
   onDeleteMessage,
   isLoading,
   streamingGroups,
@@ -228,7 +229,7 @@ function MessageList({
               message={message}
               chatId={chatId}
               onAction={onAction}
-              actions={actions}
+              actions={actionsByMessageId?.get(message.id) ?? actions}
               onDeleteMessage={onDeleteMessage}
               isHidden={hiddenMessageIds.has(message.id)}
               onRegister={registerMessage}

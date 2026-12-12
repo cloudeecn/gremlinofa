@@ -26,6 +26,7 @@ export interface UseMinionChatResult {
    */
   isRemote: boolean;
   deleteMessage: (messageId: string) => Promise<void>;
+  /** Rejects, with the messages put back, when the backend refuses the rollback. */
   rollbackToMessage: (messageId: string) => Promise<void>;
   /** Promote this transcript into a regular chat; resolves to the new chat id. */
   cloneToChat: (name?: string) => Promise<{ newChatId: string; notes: string[] }>;
@@ -141,10 +142,15 @@ export function useMinionChat(
       }
       await trackDelete(async () => {
         setMessages(prev => prev.filter(m => m.id !== messageId));
-        await gremlinClient.deleteSingleMessage(messageId);
+        try {
+          await gremlinClient.deleteSingleMessage(messageId, minionChatId);
+        } catch (error) {
+          setMessages(messages);
+          throw error;
+        }
       });
     },
-    [isRemote, minionChatId, trackDelete]
+    [isRemote, messages, minionChatId, trackDelete]
   );
 
   const rollbackToMessage = useCallback(
@@ -158,7 +164,20 @@ export function useMinionChat(
       const nextMessageId = messages[messageIndex + 1].id;
       await trackDelete(async () => {
         setMessages(prev => prev.slice(0, messageIndex + 1));
-        await gremlinClient.deleteMessageAndAfter(minionChatId, nextMessageId);
+        try {
+          await gremlinClient.deleteMessageAndAfter(minionChatId, nextMessageId);
+        } catch (error) {
+          setMessages(messages);
+          throw error;
+        }
+        // The rollback rewound the provider session on the row (claude-agent
+        // resume point, agy fork), which the gating reads
+        try {
+          const row = await gremlinClient.getMinionChat(minionChatId);
+          if (row) setMinionChat(row);
+        } catch (error) {
+          console.debug('[useMinionChat] Row reload after rollback failed: %o', error);
+        }
       });
     },
     [isRemote, messages, minionChatId, trackDelete]

@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import {
   runAgenticLoop,
   collectAgenticLoop,
@@ -167,6 +167,11 @@ const createMockApiDef = (): APIDefinition => ({
   updatedAt: new Date(),
 });
 
+const apiDefOfType = (apiType: APIDefinition['apiType']): APIDefinition => ({
+  ...createMockApiDef(),
+  apiType,
+});
+
 const createMockModel = (): Model => ({
   id: 'claude-3-opus',
   name: 'Claude 3 Opus',
@@ -295,6 +300,14 @@ async function runLoopWithEvents(
 }
 
 describe('agenticLoopGenerator', () => {
+  // The loop logs every iteration and tool call; formatting those lines costs
+  // more than most of these tests.
+  let silenceDebug: { mockRestore(): void };
+  beforeAll(() => {
+    silenceDebug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  });
+  afterAll(() => silenceDebug.mockRestore());
+
   beforeEach(() => {
     vi.clearAllMocks();
   });
@@ -928,105 +941,39 @@ describe('agenticLoopGenerator', () => {
       expect(result.tokens.cost).toBeGreaterThan(0); // calculateCost mock returns 0.001
     });
 
-    describe('agy session', () => {
-      const runCollecting = async (options: AgenticLoopOptions) => {
-        const events: AgenticLoopEvent[] = [];
-        const gen = runAgenticLoop(options, [createMockUserMessage('go')]);
-        let next = await gen.next();
-        while (!next.done) {
-          events.push(next.value);
-          next = await gen.next();
-        }
-        return { events, result: next.value };
-      };
-
-      it('turns the agy_session chunk into an agy_turn event before any output', async () => {
-        const mockStream = createMockStream(
-          [
-            { type: 'agy_session', sessionId: 'agy-sess' } as never,
-            { type: 'content.start' },
-            { type: 'content', content: 'hello' },
-            { type: 'content.end' },
-          ],
-          {
-            textContent: 'hello',
-            fullContent: [],
-            stopReason: 'end_turn',
-            inputTokens: 1,
-            outputTokens: 1,
-          }
-        );
-        vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
-        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
-
-        const { events, result } = await runCollecting(
-          createMockOptions({ apiDef: { ...createMockApiDef(), apiType: 'agy' } })
+    describe('managed-loop sessions', () => {
+      /** The agy session fields of loop or stream options, undefined ones left out. */
+      const agySessionOf = (options: {
+        agySessionId?: string;
+        agyForkFromSessionId?: string;
+        agyForkFromMessageId?: string | null;
+      }) =>
+        Object.fromEntries(
+          Object.entries({
+            agySessionId: options.agySessionId,
+            agyForkFromSessionId: options.agyForkFromSessionId,
+            agyForkFromMessageId: options.agyForkFromMessageId,
+          }).filter(([, value]) => value !== undefined)
         );
 
-        expect(result.status).toBe('complete');
-        const types = events.map(e => e.type);
-        expect(events.find(e => e.type === 'agy_turn')).toEqual({
-          type: 'agy_turn',
-          sessionId: 'agy-sess',
-        });
-        // The session id is bookkeeping: it lands before the first visible chunk.
-        expect(types.indexOf('agy_turn')).toBeLessThan(types.indexOf('first_chunk'));
-      });
-
-      it('emits nothing when the chat already carries that session, and forwards it', async () => {
-        const mockStream = createMockStream(
-          [{ type: 'agy_session', sessionId: 'agy-sess' } as never],
-          {
-            textContent: '',
-            fullContent: [],
-            stopReason: 'end_turn',
-            inputTokens: 1,
-            outputTokens: 0,
-          }
-        );
-        vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream as never);
-        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
-
-        const { events } = await runCollecting(
-          createMockOptions({
-            apiDef: { ...createMockApiDef(), apiType: 'agy' },
-            agySessionId: 'agy-sess',
-          })
-        );
-
-        expect(events.some(e => e.type === 'agy_turn')).toBe(false);
-        expect(vi.mocked(apiService.sendMessageStream).mock.calls[0][3]).toMatchObject({
-          agySessionId: 'agy-sess',
-        });
-      });
-
-      it('forwards agyForkFromSessionId and clears it once the new agy_session arrives', async () => {
-        // Two iterations (a synthetic tool call on turn 1) prove that the
-        // fork source is consumed on the first turn and not re-sent on turn 2.
+      it('announces an agy session the row would change, before any output, and sends a pending fork once', async () => {
+        const ROWS: Record<string, Partial<AgenticLoopOptions>> = {
+          'new chat': {},
+          'live session': { agySessionId: 'agy-sess' },
+          'fork after a turn': {
+            agyForkFromSessionId: 'agy-parent',
+            agyForkFromMessageId: 'step-3',
+          },
+          'fresh-session rewind': {
+            agyForkFromSessionId: 'agy-parent',
+            agyForkFromMessageId: null,
+          },
+          'whole-session fork': { agyForkFromSessionId: 'agy-parent' },
+          'stray fork point': { agySessionId: 'agy-sess', agyForkFromMessageId: 'step-1' },
+        };
+        // A synthetic tool call makes two iterations, so the second request
+        // shows what the first turn left behind.
         const toolBlock = { type: 'tool_use' as const, id: 'tu_1', name: 'ping', input: {} };
-        const turn1 = createMockStream(
-          [{ type: 'agy_session', sessionId: 'agy-forked' } as never],
-          {
-            textContent: '',
-            fullContent: [toolBlock],
-            stopReason: 'tool_use',
-            inputTokens: 1,
-            outputTokens: 1,
-          }
-        );
-        const turn2 = createMockStream(
-          [{ type: 'agy_session', sessionId: 'agy-forked' } as never],
-          {
-            textContent: 'done',
-            fullContent: [{ type: 'text', text: 'done' }],
-            stopReason: 'end_turn',
-            inputTokens: 1,
-            outputTokens: 1,
-          }
-        );
-        vi.mocked(apiService.sendMessageStream)
-          .mockReturnValueOnce(turn1 as never)
-          .mockReturnValueOnce(turn2 as never);
         vi.mocked(apiService.extractToolUseBlocks).mockImplementation((_apiType, fullContent) =>
           Array.isArray(fullContent)
             ? (fullContent as Array<{ type?: string }>).filter(
@@ -1034,124 +981,244 @@ describe('agenticLoopGenerator', () => {
               )
             : []
         );
-        vi.mocked(executeClientSideTool).mockReturnValue(mockToolGenerator({ content: 'pong' }));
-
-        const { events } = await runCollecting(
-          createMockOptions({
-            apiDef: { ...createMockApiDef(), apiType: 'agy' },
-            agyForkFromSessionId: 'agy-parent',
-            enabledTools: ['ping'],
-          })
+        vi.mocked(executeClientSideTool).mockImplementation(() =>
+          mockToolGenerator({ content: 'pong' })
         );
 
-        expect(events.filter(e => e.type === 'agy_turn')).toEqual([
-          { type: 'agy_turn', sessionId: 'agy-forked' },
-        ]);
-        expect(vi.mocked(apiService.sendMessageStream).mock.calls[0][3]).toMatchObject({
-          agySessionId: undefined,
-          agyForkFromSessionId: 'agy-parent',
-        });
-        expect(vi.mocked(apiService.sendMessageStream).mock.calls[1][3]).toMatchObject({
-          agySessionId: 'agy-forked',
-          agyForkFromSessionId: undefined,
-        });
+        for (const [rowLabel, row] of Object.entries(ROWS)) {
+          // agy lands in the row's live session, the fork source, or a new one.
+          const candidates = [row.agySessionId, row.agyForkFromSessionId, 'agy-new'];
+          for (const reported of new Set(candidates.filter(id => id !== undefined))) {
+            vi.mocked(apiService.sendMessageStream)
+              .mockReset()
+              .mockReturnValueOnce(
+                createMockStream(
+                  [
+                    { type: 'agy_session', sessionId: reported } as never,
+                    { type: 'content.start' },
+                    { type: 'content', content: 'calling' },
+                    { type: 'content.end' },
+                  ],
+                  makeToolUseResult([toolBlock])
+                ) as never
+              )
+              .mockReturnValueOnce(
+                createMockStream(
+                  [{ type: 'agy_session', sessionId: reported } as never],
+                  makeTextResult('done')
+                ) as never
+              );
+
+            const { events, result } = await runLoopWithEvents(
+              createMockOptions({ apiDef: apiDefOfType('agy'), enabledTools: ['ping'], ...row }),
+              [createMockUserMessage('go')]
+            );
+
+            // The dispatcher saves the reported session and clears both fork
+            // fields; the event fires only when that changes the row, and
+            // names the fork source it stops naming.
+            const changesRow =
+              JSON.stringify(agySessionOf(row)) !== JSON.stringify({ agySessionId: reported });
+            const forkSource = row.agyForkFromSessionId;
+            const consumed = forkSource !== reported ? forkSource : undefined;
+            const types = events.map(e => e.type);
+            const firstOutput = types.indexOf('first_chunk');
+            expect
+              .soft(
+                {
+                  status: result.status,
+                  announced: events.filter(e => e.type === 'agy_turn'),
+                  announcedBeforeOutput:
+                    firstOutput >= 0 && types.slice(0, firstOutput).includes('agy_turn'),
+                  requested: vi
+                    .mocked(apiService.sendMessageStream)
+                    .mock.calls.map(([, , , options]) => agySessionOf(options)),
+                },
+                `${rowLabel}, agy reports ${reported}`
+              )
+              .toStrictEqual({
+                status: 'complete',
+                announced: changesRow
+                  ? [
+                      {
+                        type: 'agy_turn',
+                        sessionId: reported,
+                        ...(consumed ? { consumedForkFromSessionId: consumed } : {}),
+                      },
+                    ]
+                  : [],
+                announcedBeforeOutput: changesRow,
+                requested: [agySessionOf(row), { agySessionId: reported }],
+              });
+          }
+        }
       });
 
-      it('keeps an aborted agy turn as a plain message, so the chat is not locked', async () => {
-        const controller = new AbortController();
-        vi.mocked(apiService.sendMessageStream).mockImplementation(() => {
-          return (async function* () {
-            yield { type: 'agy_session', sessionId: 'agy-sess' };
-            yield { type: 'content.start' };
-            yield { type: 'content', content: 'partial' };
-            controller.abort();
-            yield { type: 'content', content: 'never seen' };
-            return { textContent: '', fullContent: [], inputTokens: 0, outputTokens: 0 };
-          })() as never;
-        });
+      it('stamps only a finished agy turn; claude-agent stamps every turn its SDK names', async () => {
+        // Intended difference: a failed claude-agent turn keeps its SDK uuid
+        // and the rewind skips it; agy's id would name a turn agy dropped.
+        const ENDINGS: Record<string, { stopReason?: string; error?: { message: string } }> = {
+          finished: { stopReason: 'end_turn' },
+          failed: { error: { message: 'process exited' } },
+          cancelled: { stopReason: 'cancelled' },
+        };
+        const IDS: Record<string, unknown> = {
+          'a string id': 'turn-7',
+          'no id': undefined,
+          'a numeric id': 7,
+        };
         vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-        const { events, result } = await runCollecting(
-          createMockOptions({
-            apiDef: { ...createMockApiDef(), apiType: 'agy' },
-            signal: controller.signal,
-          })
-        );
+        for (const apiType of ['agy', 'claude-agent'] as const) {
+          const stampKey = apiType === 'agy' ? 'agyMessageId' : 'claudeAgentMessageUuid';
+          for (const [ending, endingFields] of Object.entries(ENDINGS)) {
+            for (const [idLabel, id] of Object.entries(IDS)) {
+              const providerExtra =
+                id === undefined
+                  ? undefined
+                  : apiType === 'agy'
+                    ? { agyMessageId: id }
+                    : { claudeAgentMessageUuid: id, claudeAgentSessionId: 'ca-sess' };
+              vi.mocked(apiService.sendMessageStream).mockReturnValueOnce(
+                createMockStream([], {
+                  textContent: 'ok',
+                  fullContent: [],
+                  inputTokens: 1,
+                  outputTokens: 1,
+                  ...endingFields,
+                  providerExtra,
+                }) as never
+              );
 
-        expect(result.status).toBe('aborted');
-        // The session id survived the abort: agy holds this user message now.
-        expect(events.some(e => e.type === 'agy_turn')).toBe(true);
-        const partial = result.messages.find(m => m.role === 'assistant');
-        expect(partial?.content.stopReason).toBe('aborted');
-        expect(partial?.incomplete).toBeUndefined();
+              const { result } = await runLoopWithEvents(
+                createMockOptions({ apiDef: apiDefOfType(apiType) }),
+                [createMockUserMessage('go')]
+              );
+
+              const reply = result.messages.find(m => m.role === 'assistant');
+              const stamped =
+                typeof id === 'string' && (apiType === 'claude-agent' || ending === 'finished');
+              expect
+                .soft(
+                  { stopReason: reply?.content.stopReason, stamp: reply?.metadata?.[stampKey] },
+                  `${apiType} ${ending} turn with ${idLabel}`
+                )
+                .toEqual({
+                  stopReason: endingFields.error ? 'error' : endingFields.stopReason,
+                  stamp: stamped ? id : undefined,
+                });
+            }
+          }
+        }
       });
     });
 
     describe('hard-abort', () => {
-      it('returns aborted status with synthesized incomplete partial when signal fires mid-stream', async () => {
-        const controller = new AbortController();
-
-        vi.mocked(apiService.sendMessageStream).mockImplementation(() => {
-          return (async function* mockAbortableStream() {
-            yield { type: 'content', content: 'partial response' };
-            // Simulate the user clicking hard-abort while streaming. The
-            // generator's throwIfAborted() between chunks will trigger the
-            // abort path before the next yield is processed.
-            controller.abort();
-            yield { type: 'content', content: 'never reaches the result' };
-            return {
-              textContent: 'should not be used',
-              fullContent: [],
-              stopReason: 'end_turn',
-              inputTokens: 0,
-              outputTokens: 0,
-            };
-          })() as never;
-        });
+      it('keeps an aborted turn as an unstamped incomplete partial on every provider', async () => {
+        // How the provider's stream reacts once Stop fires: it still delivers a
+        // chunk already in flight, ends cleanly with a result (OpenAI's
+        // iterator, agy's cancelled turn), or throws an AbortError.
+        type StreamOnAbort = 'delivers an in-flight chunk' | 'returns' | 'throws';
+        const SCENARIOS: {
+          apiType: APIDefinition['apiType'];
+          streamed: Array<Record<string, unknown>>;
+          onAbort: StreamOnAbort;
+          partialText: string;
+        }[] = [
+          {
+            apiType: 'anthropic',
+            streamed: [{ type: 'content.start' }, { type: 'content', content: 'partial ' }],
+            onAbort: 'delivers an in-flight chunk',
+            partialText: 'partial response',
+          },
+          {
+            apiType: 'chatgpt',
+            streamed: [{ type: 'content.start' }, { type: 'content', content: 'partial' }],
+            onAbort: 'returns',
+            partialText: 'partial',
+          },
+          {
+            apiType: 'agy',
+            streamed: [
+              { type: 'agy_session', sessionId: 'agy-sess' },
+              { type: 'content.start' },
+              { type: 'content', content: 'partial' },
+            ],
+            onAbort: 'returns',
+            partialText: 'partial',
+          },
+          {
+            // Still a partial, so the tail is a stopped turn, not a bare human message.
+            apiType: 'agy',
+            streamed: [{ type: 'agy_session', sessionId: 'agy-sess' }],
+            onAbort: 'returns',
+            partialText: '',
+          },
+          {
+            apiType: 'claude-agent',
+            streamed: [{ type: 'content.start' }, { type: 'content', content: 'partial' }],
+            onAbort: 'throws',
+            partialText: 'partial',
+          },
+        ];
         vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
 
-        const options = createMockOptions({ signal: controller.signal });
-        const context = [createMockUserMessage('Hi')];
+        for (const { apiType, streamed, onAbort, partialText } of SCENARIOS) {
+          const controller = new AbortController();
+          vi.mocked(apiService.sendMessageStream).mockImplementationOnce(
+            () =>
+              (async function* () {
+                for (const chunk of streamed) yield chunk;
+                controller.abort();
+                if (onAbort === 'delivers an in-flight chunk') {
+                  yield { type: 'content', content: 'response' };
+                }
+                if (onAbort === 'throws') {
+                  throw Object.assign(new Error('The operation was aborted'), {
+                    name: 'AbortError',
+                  });
+                }
+                return {
+                  textContent: 'a result the loop must not use',
+                  fullContent: [],
+                  stopReason: 'cancelled',
+                  error: { message: 'Stream ended before the response finished' },
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  providerExtra: { agyMessageId: 'step-2' },
+                };
+              })() as never
+          );
 
-        const result = await collectAgenticLoop(runAgenticLoop(options, context));
+          const { events, result } = await runLoopWithEvents(
+            createMockOptions({ apiDef: apiDefOfType(apiType), signal: controller.signal }),
+            [createMockUserMessage('go')]
+          );
 
-        expect(result.status).toBe('aborted');
-
-        const assistantMsg = result.messages.find(m => m.role === 'assistant');
-        expect(assistantMsg).toBeDefined();
-        expect(assistantMsg?.incomplete).toBe(true);
-        expect(assistantMsg?.content.stopReason).toBe('aborted');
-      });
-
-      it('returns aborted when the SDK swallows the abort and ends the stream cleanly', async () => {
-        const controller = new AbortController();
-
-        vi.mocked(apiService.sendMessageStream).mockImplementation(() => {
-          return (async function* mockSwallowingStream() {
-            yield { type: 'content', content: 'partial response' };
-            // OpenAI's stream iterator returns on AbortError instead of
-            // throwing, so the client returns a result after the abort.
-            controller.abort();
-            return {
-              textContent: 'partial response',
-              fullContent: [],
-              error: { message: 'Stream ended before the response finished' },
-              inputTokens: 0,
-              outputTokens: 0,
-            };
-          })() as never;
-        });
-        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
-
-        const options = createMockOptions({ signal: controller.signal });
-        const context = [createMockUserMessage('Hi')];
-
-        const result = await collectAgenticLoop(runAgenticLoop(options, context));
-
-        expect(result.status).toBe('aborted');
-        const assistantMsg = result.messages.find(m => m.role === 'assistant');
-        expect(assistantMsg?.incomplete).toBe(true);
-        expect(assistantMsg?.content.stopReason).toBe('aborted');
+          const label = `${apiType} streaming ${JSON.stringify(partialText)}, stream ${onAbort}`;
+          expect
+            .soft(
+              {
+                status: result.status,
+                replies: result.messages
+                  .filter(m => m.role === 'assistant')
+                  .map(m => ({
+                    text: m.content.content,
+                    stopReason: m.content.stopReason,
+                    incomplete: m.incomplete,
+                    stamp: m.metadata?.agyMessageId,
+                  })),
+                // agy holds the user message once its session opened.
+                sessionAnnounced: events.some(e => e.type === 'agy_turn'),
+              },
+              label
+            )
+            .toEqual({
+              status: 'aborted',
+              replies: [{ text: partialText, stopReason: 'aborted', incomplete: true }],
+              sessionAnnounced: apiType === 'agy',
+            });
+        }
       });
 
       it('aborts immediately at the iteration boundary when signal is already fired', async () => {

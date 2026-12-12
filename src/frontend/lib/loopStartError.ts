@@ -11,5 +11,8 @@ export function describeLoopStartError(err: unknown): string {
   if (code === 'CHAT_INCOMPLETE_TAIL') {
     return 'The last assistant message was aborted. Resolve it (delete the message or roll back) before continuing.';
   }
+  if (code === 'CHAT_UNANSWERED_TAIL') {
+    return 'The last turn was stopped, failed or got no reply. Edit your last message, or roll back to before it, then send.';
+  }
   return err instanceof Error ? err.message : String(err);
 }

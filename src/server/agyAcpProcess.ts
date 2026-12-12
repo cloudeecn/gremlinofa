@@ -31,6 +31,11 @@ export type AgySpawn = (
 export interface AgySessionUpdate {
   sessionUpdate: string;
   content?: { type?: string; text?: string };
+  /**
+   * Positional step id (`step-N`) on `agent_message_chunk` /
+   * `agent_thought_chunk`; tool calls and user messages carry none.
+   */
+  messageId?: unknown;
   used?: number;
   size?: number;
   [key: string]: unknown;

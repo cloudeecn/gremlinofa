@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { UnifiedStorage } from '../../services/storage/unifiedStorage';
 import type { EncryptionCore } from '../../services/encryption/encryptionCore';
-import type { Message, MinionChat, Project, ToolUseBlock } from '../../protocol/types';
+import type { Chat, Message, MinionChat, Project, ToolUseBlock } from '../../protocol/types';
 import {
   createMockAdapter,
   createMockEncryptionService,
@@ -68,6 +68,18 @@ function assistantMsg(
 }
 
 const returnCall: ToolUseBlock = { type: 'tool_use', id: 'tu_ret', name: 'return', input: {} };
+
+const LINEAGE_KEYS = [
+  'agySessionId',
+  'agyForkFromSessionId',
+  'agyForkFromMessageId',
+  'agyUnavailable',
+  'apiDefinitionId',
+  'modelId',
+] as const;
+/** The agy and model fields of a stored chat, absent keys left out. */
+const lineageOf = (chat: Chat) =>
+  Object.fromEntries(LINEAGE_KEYS.filter(key => key in chat).map(key => [key, chat[key]]));
 
 describe('deriveChatAgentConfigFromMinion', () => {
   it("nsMode 'off': no persona, no namespace, pre-persona explicitly disabled", () => {
@@ -323,29 +335,112 @@ describe('cloneMinionChatToChat', () => {
     expect(notes.some(n => n.includes('written by a human operator'))).toBe(true);
   });
 
-  it('carries over the agy model and sets agyForkFromSessionId for lazy session fork', async () => {
-    await seed(
-      minionChat({
-        agySessionId: 'agy-sess',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash-low',
-      }),
-      [userMsg('hi'), assistantMsg('done', { at: '2024-01-01T00:05:00Z', toolCalls: [returnCall] })]
-    );
-    const { chat, notes } = await cloneMinionChatToChat(storage, 'minion-chat-1');
-    expect(chat).toMatchObject({
-      apiDefinitionId: 'api_agy',
-      modelId: 'gemini-3.8-flash-low',
-      agyForkFromSessionId: 'agy-sess',
+  describe('agy lineage', () => {
+    // Transcript tokens: `u` a human turn, `S<n>` a finished agy reply stamped
+    // `step-<n>`, `L` a finished agy reply from before stamping, `F<n>` an
+    // errored agy reply stamped `step-<n>`. Every reply ends on a `return`.
+    const transcripts: Record<string, string[]> = {
+      'stamped, failed tail': ['u', 'S1', 'u', 'F3'],
+      'human only': ['u'],
+      stamped: ['u', 'S2'],
+      legacy: ['u', 'L'],
+      'stamped, then legacy': ['u', 'S1', 'u', 'L'],
+    };
+    const agyModel = { apiDefinitionId: 'api_agy', modelId: 'gemini-3.8-flash-low' };
+    const minionStates: Record<string, Partial<MinionChat>> = {
+      'live agy session': { ...agyModel, agySessionId: 'agy-sess' },
+      'rolled back to a turn': {
+        ...agyModel,
+        agyForkFromSessionId: 'agy-root',
+        agyForkFromMessageId: 'step-1',
+      },
+      'rolled back to the start': {
+        ...agyModel,
+        agyForkFromSessionId: 'agy-root',
+        agyForkFromMessageId: null,
+      },
+      'never ran on agy': {},
+    };
+    const turnFor = (token: string, index: number): Message<unknown> => {
+      const at = `2024-01-01T00:0${index}:00Z`;
+      if (token === 'u') return userMsg('go', at);
+      return {
+        id: `msg-${++msgSeq}`,
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: token,
+          modelFamily: 'agy',
+          stopReason: token.startsWith('F') ? 'error' : 'end_turn',
+          toolCalls: [returnCall],
+        },
+        timestamp: new Date(at),
+        metadata: /\d/.test(token) ? { agyMessageId: `step-${token.slice(1)}` } : {},
+      };
+    };
+
+    /**
+     * A promotion keeps the whole transcript, so it is a tip clone: it forks
+     * the minion's current agy session after the last finished stamp, or opens
+     * a fresh session (`null`) without one. An unstamped reply after that
+     * stamp leaves a whole-session fork, or a pending fork's point as it stands.
+     */
+    const expectedFork = (minion: MinionChat, tokens: string[]): Partial<Chat> => {
+      const current = minion.agySessionId ?? minion.agyForkFromSessionId;
+      if (!current) return {};
+      const anchor = tokens.findLastIndex(token => token.startsWith('S'));
+      const forkPoint = tokens.slice(anchor + 1).includes('L')
+        ? minion.agySessionId
+          ? undefined
+          : minion.agyForkFromMessageId
+        : anchor < 0
+          ? null
+          : `step-${tokens[anchor].slice(1)}`;
+      return {
+        agyForkFromSessionId: current,
+        ...(forkPoint === undefined ? {} : { agyForkFromMessageId: forkPoint }),
+      };
+    };
+    const expectedNote = (fork: Partial<Chat>): RegExp | undefined => {
+      if (!fork.agyForkFromSessionId) return undefined;
+      if (fork.agyForkFromMessageId === null) return /fresh agy session/;
+      if (fork.agyForkFromMessageId === undefined) return /whole session.*1\.5\.23/;
+      return /after the last finished turn.*1\.5\.28/;
+    };
+
+    it('forks by the tip-clone rule, keeps the model, and leaves an agy tail unclosed', async () => {
+      let seeded = 0;
+      for (const [stateLabel, fields] of Object.entries(minionStates)) {
+        for (const [transcriptLabel, tokens] of Object.entries(transcripts)) {
+          const label = `${stateLabel} / ${transcriptLabel}`;
+          const minion = minionChat({ id: `minion-${++seeded}`, ...fields });
+          await seed(minion, tokens.map(turnFor));
+
+          const { chat, notes } = await cloneMinionChatToChat(storage, minion.id);
+          const stored = (await storage.getChat(chat.id))!;
+          const fork = expectedFork(minion, tokens);
+          const note = expectedNote(fork);
+          // agy owns its tool loop, like claude-agent; only other providers get
+          // a closure turn for the trailing `return`.
+          const closed = !fork.agyForkFromSessionId && tokens.at(-1) !== 'u';
+          const expectedCount = tokens.length + (closed ? 1 : 0);
+
+          expect.soft(lineageOf(stored), label).toStrictEqual({
+            apiDefinitionId: minion.apiDefinitionId,
+            modelId: minion.modelId,
+            ...fork,
+          });
+          expect
+            .soft(
+              notes.filter(n => n.includes('agy')),
+              label
+            )
+            .toEqual(note ? [expect.stringMatching(note)] : []);
+          expect.soft(await storage.getMessageCount(chat.id), label).toBe(expectedCount);
+          expect.soft(stored.messageCount, label).toBe(expectedCount);
+        }
+      }
     });
-    expect(chat.agySessionId).toBeUndefined();
-    expect(chat.agyUnavailable).toBeUndefined();
-    // Like claude-agent, agy owns its tool loop so no synthetic closure user turn is appended.
-    const copied = await storage.getMessages(chat.id);
-    expect(copied).toHaveLength(2);
-    expect(notes.some(n => n.includes('agy session carried over') && n.includes('1.5.23'))).toBe(
-      true
-    );
   });
 
   it('adds no remote note for an LLM minion', async () => {
@@ -615,19 +710,6 @@ describe('cloneMinionChatToChat — claude-agent session', () => {
     expect(chat.claudeAgentProtectedSessionIds).toEqual(['sess-B']);
   });
 
-  it('skips tail closure for claude-agent clones', async () => {
-    // The SDK owns the turn; a synthetic empty-text user message would become
-    // `extractLastUserMessage`'s pick on a bare continue and throw.
-    await seed(minionChat({ claudeAgentSessionId: 'sess-A' }), [
-      assistantMsg('done', { uuid: 'u1', sessionId: 'sess-A', toolCalls: [returnCall] }),
-    ]);
-
-    const { chat } = await cloneMinionChatToChat(storage, 'minion-chat-1');
-    const copied = await storage.getMessages(chat.id);
-    expect(copied).toHaveLength(1);
-    expect(copied[0].role).toBe('assistant');
-  });
-
   it('degrades cleanly when no assistant anywhere carries a stamp', async () => {
     await seed(minionChat({ claudeAgentSessionId: 'sess-A' }), [
       userMsg('go'),
@@ -662,4 +744,92 @@ describe('cloneMinionChatToChat — claude-agent session', () => {
     expect(chat.claudeAgentProtectedSessionIds).toBeUndefined();
     expect(notes).toEqual([]);
   });
+});
+
+describe('cloneMinionChatToChat — claude-agent and agy parity', () => {
+  let storage: UnifiedStorage;
+
+  beforeEach(async () => {
+    msgSeq = 0;
+    storage = new UnifiedStorage(
+      createMockAdapter(),
+      createMockEncryptionService() as unknown as EncryptionCore
+    );
+    await storage.saveProject(project());
+  });
+
+  const seed = async (chat: MinionChat, messages: Message<unknown>[]) => {
+    await storage.saveMinionChat(chat);
+    for (const m of messages) await storage.saveMinionMessage(chat.id, m);
+  };
+
+  // Tokens: `u` a human turn, `S<n>` a finished reply stamped `<n>`, `F<n>` an
+  // errored one, `A<n>` an aborted partial. Every reply ends on a `return`.
+  const scenarios: { label: string; tokens: string[]; resumesAfter: number | undefined }[] = [
+    { label: 'finished tail', tokens: ['u', 'S1', 'u', 'S3'], resumesAfter: 3 },
+    { label: 'failed tail', tokens: ['u', 'S1', 'u', 'F3'], resumesAfter: 1 },
+    { label: 'aborted tail', tokens: ['u', 'S1', 'u', 'A3'], resumesAfter: 1 },
+    { label: 'no finished turn', tokens: ['u', 'F1'], resumesAfter: undefined },
+  ];
+  const providers = [
+    {
+      provider: 'claude-agent' as const,
+      row: { claudeAgentSessionId: 'sess-A' },
+      stamp: (n: string) => ({
+        claudeAgentMessageUuid: `uuid-${n}`,
+        claudeAgentSessionId: 'sess-A',
+      }),
+      anchor: (n: number) => `uuid-${n}`,
+      resumePoint: (chat: Chat) => chat.claudeAgentResumeAt,
+      // Intended difference: with nothing to resume, claude-agent drops the
+      // session and agy forks fresh from it (`null`); both start a new session.
+      fresh: undefined,
+    },
+    {
+      provider: 'agy' as const,
+      row: { agySessionId: 'agy-sess' },
+      stamp: (n: string) => ({ agyMessageId: `step-${n}` }),
+      anchor: (n: number) => `step-${n}`,
+      resumePoint: (chat: Chat) => chat.agyForkFromMessageId,
+      fresh: null,
+    },
+  ];
+
+  it.each(providers)(
+    '$provider: resumes after the last finished turn and adds no closure turn',
+    async ({ provider, row, stamp, anchor, resumePoint, fresh }) => {
+      for (const { label, tokens, resumesAfter } of scenarios) {
+        const minion = minionChat({ id: `minion ${label}`, ...row });
+        await seed(
+          minion,
+          tokens.map((token, i): Message<unknown> => {
+            const at = `2024-01-01T00:0${i}:00Z`;
+            if (token === 'u') return userMsg('go', at);
+            return {
+              id: `msg-${++msgSeq}`,
+              role: 'assistant',
+              ...(token.startsWith('A') ? { incomplete: true } : {}),
+              content: {
+                type: 'text',
+                content: token,
+                modelFamily: provider,
+                stopReason: token.startsWith('F') ? 'error' : 'end_turn',
+                toolCalls: [returnCall],
+              },
+              timestamp: new Date(at),
+              metadata: stamp(token.slice(1)),
+            };
+          })
+        );
+
+        const { chat } = await cloneMinionChatToChat(storage, minion.id);
+        const stored = (await storage.getChat(chat.id))!;
+
+        expect
+          .soft(resumePoint(stored), label)
+          .toBe(resumesAfter === undefined ? fresh : anchor(resumesAfter));
+        expect.soft(await storage.getMessageCount(chat.id), label).toBe(tokens.length);
+      }
+    }
+  );
 });

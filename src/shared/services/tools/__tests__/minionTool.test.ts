@@ -5,7 +5,7 @@
  * Full integration tests would require mocking the entire agentic loop.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import {
   minionTool,
   SAVEPOINT_START,
@@ -21,7 +21,10 @@ import {
   stripNsPrefix,
   findPriorAssistantClaudeAgentUuid,
   applyClaudeAgentRewindOnFailure,
-  applyClaudeAgentRewindOnRollback,
+  planRollbackRewind,
+  getMinionFollowUpLock,
+  type MinionFollowUpLock,
+  savepointAfterTrim,
   resolveRetryStash,
   stripVerifyFeedbackNote,
   hasInjectSpecs,
@@ -91,6 +94,16 @@ async function collectToolResult(gen: ToolExecuteReturn): Promise<ToolResult> {
   while (!result.done) result = await gen.next();
   return result.value;
 }
+
+// The engine's debug logging costs more than most of these tests take
+// otherwise. Drop this spy to see it while debugging a test.
+let quietDebug: ReturnType<typeof vi.spyOn>;
+beforeAll(() => {
+  quietDebug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+});
+afterAll(() => {
+  quietDebug.mockRestore();
+});
 
 describe('minionTool', () => {
   describe('tool definition', () => {
@@ -438,84 +451,65 @@ describe('minionTool', () => {
       }
     });
 
-    it('describes continue tokens only when the option is on', () => {
+    it('describes continue tokens exactly when the option is on, worded for autoRollback and remote endpoints', () => {
       const describeTool = minionTool.description as (o: ToolOptions) => string;
       const schema = minionTool.inputSchema as (o: ToolOptions) => {
         properties: Record<string, { description?: string }>;
       };
-      const off: ToolOptions = { returnMode: 'return-only' };
-      const on: ToolOptions = { ...off, continueTokens: true };
-
-      expect(describeTool(off)).not.toContain('continueToken');
-      expect(schema(off).properties.minionChatId.description).not.toContain('continueToken');
-      expect(schema(off).properties.outputFormat.description).not.toContain('continueToken');
-
-      const desc = describeTool(on);
-      expect(desc).toContain(
-        'Each result carries a continueToken for the chat state right after it, and so does an error from a run that started; an error without one changed nothing, so your last token still holds.'
-      );
-      expect(desc).toContain('"<continueToken>@<minionChatId>"');
-      expect(desc).toContain('settings you changed since stay changed');
-      expect(desc).not.toContain('LLM minion chats only');
-      const chatIdText = schema(on).properties.minionChatId.description;
-      expect(chatIdText).toContain('"<continueToken>@<minionChatId>"');
-      expect(chatIdText).toContain('no action "retry"');
-      expect(schema(on).properties.outputFormat.description).toContain('<continueToken> tag line');
-      expect(schema(on).properties.outputFormat.description).toContain(
-        'minionChatId, continueToken, stopReason'
-      );
-    });
-
-    it('says nothing about continue tokens in any setup with the option off', () => {
-      const describeTool = minionTool.description as (o: ToolOptions) => string;
-      const schema = minionTool.inputSchema as (o: ToolOptions) => {
-        properties: Record<string, { description?: string }>;
-      };
-      for (const off of [
-        {},
-        { continueTokens: false, returnMode: 'enforced' },
-        { autoRollback: true, returnMode: 'no-return' },
-        { remoteEndpoint: 'http://tg.test', remotePassword: 'p' },
-      ] as ToolOptions[]) {
-        expect(describeTool(off)).not.toMatch(/continue ?token/i);
-        expect(describeTool(off)).not.toContain('@<minionChatId>');
-        for (const prop of Object.values(schema(off).properties)) {
-          expect(prop.description ?? '').not.toMatch(/continue ?token/i);
+      // With autoRollback a failed run is dropped on the next call, so only
+      // successes carry a token.
+      const successNote =
+        'Each successful result carries a continueToken for the chat state right after it. Pass';
+      const errorNote =
+        'Each result carries a continueToken for the chat state right after it, and so does an error from a run that started (on claude-agent and agy models: the state before that run; a failed first run has none, so use action "retry"). Any other error without one changed nothing, so your last token still holds.';
+      for (const continueTokens of [false, true]) {
+        for (const autoRollback of [false, true]) {
+          for (const remote of [false, true]) {
+            // 'both' has no outputFormat param; the other modes share one.
+            for (const returnMode of ['both', 'enforced']) {
+              const options: ToolOptions = {
+                returnMode,
+                ...(continueTokens && { continueTokens }),
+                ...(autoRollback && { autoRollback }),
+                ...(remote && { remoteEndpoint: 'http://tg.test', remotePassword: 'p' }),
+              };
+              const label = JSON.stringify(options);
+              const desc = describeTool(options);
+              const props = schema(options).properties;
+              if (!continueTokens) {
+                expect.soft(desc, label).not.toMatch(/continue ?token/i);
+                expect.soft(desc, label).not.toContain('@<minionChatId>');
+                for (const [name, prop] of Object.entries(props)) {
+                  expect
+                    .soft(prop.description ?? '', `${label} ${name}`)
+                    .not.toMatch(/continue ?token/i);
+                }
+                continue;
+              }
+              expect.soft(desc, label).toContain(autoRollback ? successNote : errorNote);
+              expect
+                .soft(desc, label)
+                .not.toContain(autoRollback ? 'error from a run' : successNote);
+              expect.soft(desc, label).toContain('"<continueToken>@<minionChatId>"');
+              expect.soft(desc, label).toContain('settings you changed since stay changed');
+              expect.soft(desc.includes('LLM minion chats only.'), label).toBe(remote);
+              // The param a caller reads when writing the token ref says it too,
+              // since settings are not part of the rolled-back state.
+              const chatIdText = props.minionChatId.description ?? '';
+              expect.soft(chatIdText, label).toContain('"<continueToken>@<minionChatId>"');
+              expect.soft(chatIdText, label).toMatch(/settings[^.]*stay changed/i);
+              // Without action in the schema, there is no retry to warn about.
+              if (autoRollback) expect.soft(chatIdText, label).not.toContain('retry');
+              else expect.soft(chatIdText, label).toContain('no action "retry"');
+              if (returnMode !== 'both') {
+                const formatText = props.outputFormat.description;
+                expect.soft(formatText, label).toContain('<continueToken> tag line');
+                expect.soft(formatText, label).toContain('minionChatId, continueToken, stopReason');
+              }
+            }
+          }
         }
       }
-    });
-
-    it('tells the caller in the minionChatId text that settings changed since stay changed', () => {
-      const schema = minionTool.inputSchema as (o: ToolOptions) => {
-        properties: Record<string, { description?: string }>;
-      };
-      // The tool description says it; the param a caller reads when writing the
-      // token ref should too, since knobs are not part of the rolled-back state.
-      expect(schema({ continueTokens: true }).properties.minionChatId.description).toMatch(
-        /settings[^.]*stay changed/i
-      );
-    });
-
-    it('words the continue token text for autoRollback and remote endpoints', () => {
-      const describeTool = minionTool.description as (o: ToolOptions) => string;
-      const schema = minionTool.inputSchema as (o: ToolOptions) => {
-        properties: Record<string, { description?: string }>;
-      };
-      const auto: ToolOptions = { continueTokens: true, autoRollback: true };
-      // autoRollback drops a failed run on the next call, so errors carry no token.
-      expect(describeTool(auto)).toContain(
-        'Each successful result carries a continueToken for the chat state right after it. Pass'
-      );
-      expect(describeTool(auto)).not.toContain('error from a run');
-      // Without action in the schema, there is no retry to warn about.
-      expect(schema(auto).properties.minionChatId.description).not.toContain('retry');
-      expect(
-        describeTool({
-          continueTokens: true,
-          remoteEndpoint: 'http://tg.test',
-          remotePassword: 'p',
-        })
-      ).toContain('LLM minion chats only.');
     });
 
     it.each([
@@ -1625,254 +1619,403 @@ describe('minionTool', () => {
   });
 });
 
+// The provider-session rewinds below follow one rule on both providers: a
+// rewind lands on the last finished reply the kept history holds that the
+// row's provider stamped. claude-agent resumes at its uuid (in the session
+// stamped with it); agy forks the row's session after its step id.
+type ManagedProvider = 'claude-agent' | 'agy';
+const otherProvider = (provider: ManagedProvider): ManagedProvider =>
+  provider === 'agy' ? 'claude-agent' : 'agy';
+const stampId = (provider: ManagedProvider, id: string) =>
+  provider === 'agy' ? `step-${id}` : `uuid-${id}`;
+const stampFor = (provider: ManagedProvider, id: string): Message<unknown>['metadata'] =>
+  provider === 'agy'
+    ? { agyMessageId: stampId(provider, id) }
+    : { claudeAgentMessageUuid: stampId(provider, id), claudeAgentSessionId: 'sess-1' };
+
 describe('claude-agent SDK rewind on failure', () => {
-  // Minimal message factories — the rewind scan only reads id/role/metadata.
-  const asst = (id: string, uuid?: string, sessionId?: string): Message<unknown> =>
+  // Every savepoint of this history, against the anchors it declares: a
+  // failed run rewinds the session to the last finished stamped reply at or
+  // before the savepoint, or drops the session when there is none.
+  const asst = (
+    id: string,
+    over: { uuid?: string; sessionId?: string; stopReason?: string; incomplete?: true } = {}
+  ): Message<unknown> =>
     ({
       id,
       role: 'assistant',
-      ...(uuid
-        ? {
-            metadata: {
-              claudeAgentMessageUuid: uuid,
-              ...(sessionId ? { claudeAgentSessionId: sessionId } : {}),
-            },
-          }
-        : {}),
-    }) as unknown as Message<unknown>;
-  const user = (id: string): Message<unknown> =>
-    ({ id, role: 'user' }) as unknown as Message<unknown>;
+      content: { type: 'text', content: id, stopReason: over.stopReason },
+      ...(over.incomplete && { incomplete: true }),
+      ...(over.uuid && {
+        metadata: {
+          claudeAgentMessageUuid: over.uuid,
+          ...(over.sessionId && { claudeAgentSessionId: over.sessionId }),
+        },
+      }),
+    }) as Message<unknown>;
+  const user = (id: string, toolResult = false): Message<unknown> => ({
+    id,
+    role: 'user',
+    content: {
+      type: 'text',
+      content: toolResult ? '' : id,
+      ...(toolResult && { toolResults: [{ tool_use_id: 't1' }] as never }),
+    },
+    timestamp: new Date(0),
+  });
+  const messages = [
+    user('u0'),
+    asst('a1', { uuid: 'uuid-1' }),
+    user('r2', true),
+    asst('a3'),
+    user('u4'),
+    asst('a5', { uuid: 'uuid-5', sessionId: 'sess-old' }),
+    user('u6'),
+    asst('a7', { uuid: 'uuid-7', stopReason: 'error' }),
+    user('u8'),
+    asst('a9', { uuid: 'uuid-9', stopReason: 'end_turn', incomplete: true }),
+  ];
+  /** The anchors, latest first: a1 carries no session stamp, a5 names its own. */
+  const anchors = [
+    { index: 5, anchor: { uuid: 'uuid-5', sessionId: 'sess-old' } },
+    { index: 1, anchor: { uuid: 'uuid-1', sessionId: undefined } },
+  ];
+  const anchorAtOrBefore = (index: number) => anchors.find(a => a.index <= index)?.anchor;
 
-  describe('findPriorAssistantClaudeAgentUuid', () => {
-    it('returns undefined on a first turn (savepoint = SAVEPOINT_START)', () => {
-      expect(
-        findPriorAssistantClaudeAgentUuid([asst('msg_a', 'uuid-a')], SAVEPOINT_START)
-      ).toBeUndefined();
-    });
-
-    it('returns undefined when the savepoint id is absent from the messages', () => {
-      expect(
-        findPriorAssistantClaudeAgentUuid([asst('msg_a', 'uuid-a')], 'msg_missing')
-      ).toBeUndefined();
-    });
-
-    it('returns the assistant uuid sitting at the savepoint', () => {
-      expect(
-        findPriorAssistantClaudeAgentUuid([user('msg_u'), asst('msg_a', 'uuid-a')], 'msg_a')
-      ).toEqual({ uuid: 'uuid-a', sessionId: undefined });
-    });
-
-    it('walks back past uuid-less / non-assistant messages to the prior assistant', () => {
-      const messages = [asst('msg_a1', 'uuid-1'), user('msg_u'), asst('msg_a2'), user('msg_tr')];
-      // savepoint is the trailing tool-result message; the scan lands on the
-      // most recent assistant that carries a uuid.
-      expect(findPriorAssistantClaudeAgentUuid(messages, 'msg_tr')).toEqual({
-        uuid: 'uuid-1',
-        sessionId: undefined,
-      });
-    });
-
-    it('returns the stamped owning session alongside the uuid', () => {
-      expect(
-        findPriorAssistantClaudeAgentUuid([asst('msg_a', 'uuid-a', 'sess-old')], 'msg_a')
-      ).toEqual({ uuid: 'uuid-a', sessionId: 'sess-old' });
-    });
+  it('finds the last finished stamped reply at or before the savepoint', () => {
+    for (const [index, { id }] of messages.entries()) {
+      expect
+        .soft(findPriorAssistantClaudeAgentUuid(messages, id), id)
+        .toEqual(anchorAtOrBefore(index));
+    }
+    for (const savepoint of [SAVEPOINT_START, 'msg_missing', undefined]) {
+      expect
+        .soft(findPriorAssistantClaudeAgentUuid(messages, savepoint), savepoint)
+        .toBeUndefined();
+    }
   });
 
-  describe('applyClaudeAgentRewindOnFailure', () => {
-    const makeStorage = () => {
-      const saveMinionChat = vi.fn(() => Promise.resolve());
-      return { storage: { saveMinionChat } as unknown as UnifiedStorage, saveMinionChat };
-    };
-    const makeChat = (over: Partial<MinionChat> = {}): MinionChat =>
-      ({
-        id: 'minion_1',
-        savepoint: 'msg_a',
-        claudeAgentSessionId: 'sess-1',
-        claudeAgentResumeAt: undefined,
-        ...over,
-      }) as unknown as MinionChat;
-
-    it('is a no-op for non-claude-agent minions (fields untouched, no save)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      await applyClaudeAgentRewindOnFailure(
-        storage,
-        chat,
-        false,
-        [asst('msg_a', 'uuid-a')],
-        [],
-        'turn error'
-      );
-      expect(saveMinionChat).not.toHaveBeenCalled();
-      expect(chat.claudeAgentSessionId).toBe('sess-1');
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-    });
-
-    it('rewinds to the prior assistant turn on a non-first-turn failure (session preserved)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat({ savepoint: 'msg_a' });
-      await applyClaudeAgentRewindOnFailure(
-        storage,
-        chat,
-        true,
-        [user('msg_u'), asst('msg_a', 'uuid-a')], // history up to the savepoint
-        [asst('msg_failed', 'uuid-failed')], // the failed turn's new messages
-        'turn error'
-      );
-      expect(chat.claudeAgentResumeAt).toBe('uuid-a');
-      expect(chat.claudeAgentSessionId).toBe('sess-1');
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('repoints the session to the anchor message stamp when present', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat({ savepoint: 'msg_a' });
-      await applyClaudeAgentRewindOnFailure(
-        storage,
-        chat,
-        true,
-        [user('msg_u'), asst('msg_a', 'uuid-a', 'sess-old')],
-        [asst('msg_failed', 'uuid-failed', 'sess-1')],
-        'turn error'
-      );
-      expect(chat.claudeAgentResumeAt).toBe('uuid-a');
-      expect(chat.claudeAgentSessionId).toBe('sess-old');
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('drops the SDK session on a first-turn failure (no prior assistant)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat({ savepoint: SAVEPOINT_START });
-      await applyClaudeAgentRewindOnFailure(
-        storage,
-        chat,
-        true,
-        [],
-        [asst('msg_failed', 'uuid-failed')],
-        'turn error'
-      );
-      expect(chat.claudeAgentSessionId).toBeUndefined();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('drops the SDK session when the prior turn carries no message uuid', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat({ savepoint: 'msg_a' });
-      await applyClaudeAgentRewindOnFailure(
-        storage,
-        chat,
-        true,
-        [asst('msg_a')],
-        [],
-        'abnormal stop'
-      );
-      expect(chat.claudeAgentSessionId).toBeUndefined();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-  });
-
-  describe('applyClaudeAgentRewindOnRollback', () => {
-    const makeStorage = () => {
-      const saveMinionChat = vi.fn(() => Promise.resolve());
-      return { storage: { saveMinionChat } as unknown as UnifiedStorage, saveMinionChat };
-    };
-    const makeChat = (over: Partial<MinionChat> = {}): MinionChat =>
-      ({
-        id: 'minion_1',
-        claudeAgentSessionId: 'sess-1',
-        claudeAgentResumeAt: undefined,
-        ...over,
-      }) as unknown as MinionChat;
-    // A minion conversation: user, assistant(uuid-1), tool-result, assistant(uuid-3), user
-    const convo = (): Message<unknown>[] => [
-      user('m0'),
-      asst('m1', 'uuid-1'),
-      user('m2'),
-      asst('m3', 'uuid-3'),
-      user('m4'),
+  it('rewinds a failed claude-agent run to that reply, and leaves other providers alone', async () => {
+    const savepoints = [
+      ...messages.map((m, index) => [index, m.id] as const),
+      [-1, SAVEPOINT_START] as const,
     ];
+    for (const [index, id] of savepoints) {
+      for (const isClaudeAgent of [true, false]) {
+        const label = `savepoint ${id}, ${isClaudeAgent ? 'claude-agent' : 'another provider'}`;
+        const saveMinionChat = vi.fn(() => Promise.resolve());
+        const chat = {
+          id: 'minion_1',
+          savepoint: id,
+          claudeAgentSessionId: 'sess-1',
+        } as MinionChat;
+        // History up to the savepoint, then the failed run's own messages.
+        await applyClaudeAgentRewindOnFailure(
+          { saveMinionChat } as unknown as UnifiedStorage,
+          chat,
+          isClaudeAgent,
+          messages.slice(0, index + 1),
+          messages.slice(index + 1),
+          'turn error'
+        );
+        const anchor = isClaudeAgent ? anchorAtOrBefore(index) : undefined;
+        expect.soft({ ...chat }, label).toEqual({
+          id: 'minion_1',
+          savepoint: id,
+          // An unstamped anchor keeps the row's session; no anchor drops it.
+          claudeAgentSessionId: isClaudeAgent ? anchor && (anchor.sessionId ?? 'sess-1') : 'sess-1',
+          ...(isClaudeAgent && { claudeAgentResumeAt: anchor?.uuid }),
+        });
+        expect.soft(saveMinionChat, label).toHaveBeenCalledTimes(isClaudeAgent ? 1 : 0);
+      }
+    }
+  });
+});
 
-    it('is a no-op for non-claude-agent minions (no save, fields untouched)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat({ claudeAgentSessionId: undefined });
-      await applyClaudeAgentRewindOnRollback(storage, chat, convo(), 'm2');
-      expect(saveMinionChat).not.toHaveBeenCalled();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
+describe('planRollbackRewind', () => {
+  /**
+   * What a reply means to a rewind. Only an `anchor` (a finished reply the
+   * row's provider stamped) is one. `foreign` is the other provider's,
+   * stamped its way; `unstamped` is the row's own from before stamps.
+   */
+  type Reply = 'anchor' | 'unstamped' | 'foreign' | 'errored' | 'stopped' | 'cancelled' | 'partial';
+  const failures: Partial<Record<Reply, Partial<Message<unknown>>>> = {
+    errored: { content: { type: 'text', content: '', stopReason: 'error' } },
+    stopped: { content: { type: 'text', content: '', stopReason: 'aborted' }, incomplete: true },
+    cancelled: { content: { type: 'text', content: '', stopReason: 'cancelled' } },
+    partial: { content: { type: 'text', content: '', stopReason: 'end_turn' }, incomplete: true },
+  };
+  const user = (id: string): Message<unknown> => ({
+    id,
+    role: 'user',
+    content: { type: 'text', content: `${id} text` },
+    timestamp: new Date(0),
+  });
+  /** user, reply, user, reply, ..., user: reply `k` sits at index 2k + 1. */
+  const conversation = (provider: ManagedProvider, replies: Reply[]) =>
+    replies
+      .flatMap((kind, k): Message<unknown>[] => {
+        const id = `m${2 * k + 1}`;
+        const family = kind === 'foreign' ? otherProvider(provider) : provider;
+        const failure = failures[kind];
+        const reply: Message<unknown> = {
+          id,
+          role: 'assistant',
+          timestamp: new Date(0),
+          ...failure,
+          content: {
+            type: 'text',
+            content: `${id} text`,
+            ...failure?.content,
+            modelFamily: family,
+          },
+          ...(kind !== 'unstamped' && { metadata: stampFor(family, id) }),
+        };
+        return [user(`m${2 * k}`), reply];
+      })
+      .concat(user(`m${2 * replies.length}`));
+  const row = (provider: ManagedProvider): MinionChat =>
+    ({
+      id: 'minion_1',
+      ...(provider === 'agy' ? { agySessionId: 'agy-1' } : { claudeAgentSessionId: 'sess-1' }),
+    }) as MinionChat;
+  /**
+   * The patch a rewind to `stamp` writes, or the fresh-session one with none.
+   * Patches are compared strictly: a clear is a key holding undefined, and a
+   * missing key leaves that field as it was.
+   */
+  const rewoundTo = (provider: ManagedProvider, stamp: string | undefined) =>
+    provider === 'agy'
+      ? {
+          agySessionId: undefined,
+          agyForkFromSessionId: 'agy-1',
+          agyForkFromMessageId: stamp ?? null,
+        }
+      : stamp
+        ? { claudeAgentResumeAt: stamp, claudeAgentSessionId: 'sess-1' }
+        : { claudeAgentResumeAt: undefined, claudeAgentSessionId: undefined };
+  const rewind = (chat: MinionChat, messages: Message<unknown>[], pointId: string) =>
+    planRollbackRewind(chat, planRollback(messages, pointId, false)!);
+
+  it('rewinds every cut to the last anchor it keeps, and agy refuses one that keeps an unstamped reply after it', () => {
+    // An unstamped claude-agent reply is just skipped. agy still holds an
+    // unstamped reply, but no fork can land after it, so a cut keeping one
+    // past the anchor is blocked (and its agy half left out).
+    const histories: Reply[][] = [
+      ['anchor', 'foreign', 'errored', 'stopped', 'cancelled', 'partial', 'anchor'],
+      ['anchor', 'unstamped', 'anchor'],
+    ];
+    for (const provider of ['claude-agent', 'agy'] as const) {
+      for (const replies of histories) {
+        const messages = conversation(provider, replies);
+        const points = [SAVEPOINT_START, ...messages.slice(0, -1).map(m => m.id)];
+        for (const [keptCount, point] of points.entries()) {
+          const keptReplies = replies.slice(0, Math.floor(keptCount / 2));
+          const anchorAt = keptReplies.lastIndexOf('anchor');
+          const blocked =
+            provider === 'agy' && keptReplies.indexOf('unstamped', anchorAt + 1) !== -1;
+          const stamp = anchorAt === -1 ? undefined : stampId(provider, `m${2 * anchorAt + 1}`);
+          const expected = blocked
+            ? { patch: {}, blocked: true }
+            : { patch: rewoundTo(provider, stamp), blocked: false };
+          expect
+            .soft(
+              rewind(row(provider), messages, point),
+              `${provider}, ${replies}, back to ${point}`
+            )
+            .toStrictEqual(expected);
+        }
+      }
+    }
+  });
+
+  it('is empty for a minion with no provider session', () => {
+    const messages = conversation('claude-agent', ['anchor']);
+    expect(rewind({ id: 'minion_1' } as MinionChat, messages, 'm1')).toStrictEqual({
+      patch: {},
+      blocked: false,
     });
+  });
 
-    it('sets resumeAt to the kept assistant tail uuid (session preserved)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      // Roll back to assistant m1: delete from m2 onward, kept tail = m1.
-      await applyClaudeAgentRewindOnRollback(storage, chat, convo(), 'm2');
-      expect(chat.claudeAgentResumeAt).toBe('uuid-1');
-      expect(chat.claudeAgentSessionId).toBe('sess-1');
-      expect(saveMinionChat).toHaveBeenCalledOnce();
+  it('repoints claude-agent to the session stamped on the anchor', () => {
+    const messages = conversation('claude-agent', ['anchor', 'anchor']);
+    messages[1].metadata!.claudeAgentSessionId = 'sess-old';
+    expect(rewind(row('claude-agent'), messages, 'm1').patch).toStrictEqual({
+      claudeAgentResumeAt: 'uuid-m1',
+      claudeAgentSessionId: 'sess-old',
     });
+  });
 
-    it('repoints the session to the kept anchor message stamp when present', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      const messages = [user('m0'), asst('m1', 'uuid-1', 'sess-old'), user('m2')];
-      await applyClaudeAgentRewindOnRollback(storage, chat, messages, 'm2');
-      expect(chat.claudeAgentResumeAt).toBe('uuid-1');
-      expect(chat.claudeAgentSessionId).toBe('sess-old');
-      expect(saveMinionChat).toHaveBeenCalledOnce();
+  it('keeps a pending agy fork source and moves only the fork point', () => {
+    const chat = {
+      id: 'minion_1',
+      agyForkFromSessionId: 'agy-src',
+      agyForkFromMessageId: 'step-m3',
+    } as MinionChat;
+    expect(rewind(chat, conversation('agy', ['anchor', 'anchor']), 'm1').patch).toStrictEqual({
+      agySessionId: undefined,
+      agyForkFromSessionId: 'agy-src',
+      agyForkFromMessageId: 'step-m1',
     });
+  });
 
-    it('walks back past a uuid-less kept tail to the prior assistant uuid', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      // Kept tail m2 is an assistant with no uuid → scan lands on m1's uuid-1.
-      const messages = [user('m0'), asst('m1', 'uuid-1'), asst('m2'), user('m3')];
-      await applyClaudeAgentRewindOnRollback(storage, chat, messages, 'm3');
-      expect(chat.claudeAgentResumeAt).toBe('uuid-1');
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('drops the SDK session when rolling back to the very start', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      // firstDeleted is the first message → nothing kept → no prior assistant.
-      await applyClaudeAgentRewindOnRollback(storage, chat, convo(), 'm0');
-      expect(chat.claudeAgentSessionId).toBeUndefined();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('drops the SDK session when the kept tail has no prior assistant', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      const messages = [user('m0'), user('m1'), asst('m2', 'uuid-2')];
-      await applyClaudeAgentRewindOnRollback(storage, chat, messages, 'm1');
-      expect(chat.claudeAgentSessionId).toBeUndefined();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-      expect(saveMinionChat).toHaveBeenCalledOnce();
-    });
-
-    it('is a no-op when the cutoff message id is absent (no save, fields untouched)', async () => {
-      const { storage, saveMinionChat } = makeStorage();
-      const chat = makeChat();
-      await applyClaudeAgentRewindOnRollback(storage, chat, convo(), 'm_missing');
-      expect(saveMinionChat).not.toHaveBeenCalled();
-      expect(chat.claudeAgentResumeAt).toBeUndefined();
-      expect(chat.claudeAgentSessionId).toBe('sess-1');
+  it('still rewinds the claude-agent half of a row whose agy half is blocked', () => {
+    const chat = { ...row('agy'), claudeAgentSessionId: 'sess-1' } as MinionChat;
+    expect(
+      rewind(chat, conversation('agy', ['anchor', 'unstamped', 'anchor']), 'm4')
+    ).toStrictEqual({
+      patch: { claudeAgentResumeAt: undefined, claudeAgentSessionId: undefined },
+      blocked: true,
     });
   });
 });
 
-describe('planRollback / applyRollback', () => {
-  let storage: UnifiedStorage;
+describe('getMinionFollowUpLock', () => {
+  const user = (id: string): Message<unknown> => ({
+    id,
+    role: 'user',
+    content: { type: 'text', content: `${id} text` },
+    timestamp: new Date(0),
+  });
+  const reply = (
+    id: string,
+    over: Partial<Message<unknown>['content']> = {},
+    metadata?: Message<unknown>['metadata']
+  ): Message<unknown> => ({
+    id,
+    role: 'assistant',
+    content: { type: 'text', content: `${id} text`, ...over },
+    timestamp: new Date(0),
+    ...(metadata && { metadata }),
+  });
+  const chat = (over: Partial<MinionChat> = {}) =>
+    ({ id: 'minion_1', savepoint: 'a1', ...over }) as MinionChat;
+  const done = [user('u1'), reply('a1')];
 
-  beforeEach(async () => {
-    storage = new UnifiedStorage(
+  it('locks claude-agent and agy on a stopped, failed or unanswered tail, or on a run past a savepoint it still has', () => {
+    // What the last run left after a1, and the lock that tail means on its own.
+    const tails: Array<[string, Message<unknown>[], MinionFollowUpLock | undefined]> = [
+      ['nothing', [], undefined],
+      ['an unanswered message', [user('u2')], 'unanswered'],
+      ['a stopped reply', [user('u2'), reply('a2', { stopReason: 'aborted' })], 'stopped'],
+      ['a partial reply', [user('u2'), { ...reply('a2'), incomplete: true }], 'stopped'],
+      ['an errored reply', [user('u2'), reply('a2', { stopReason: 'error' })], 'failed'],
+      // Finished-looking replies the run still failed on (abnormal stop, verify reject).
+      ['a truncated reply', [user('u2'), reply('a2', { stopReason: 'max_tokens' })], undefined],
+      ['a rejected reply', [user('u2'), reply('a2')], undefined],
+      [
+        'a tool result',
+        [
+          user('u2'),
+          reply('a2', { toolCalls: [{ id: 't1' }] as never }),
+          {
+            ...user('r2'),
+            content: { type: 'text', content: '', toolResults: [{ tool_use_id: 't1' }] as never },
+          },
+        ],
+        undefined,
+      ],
+    ];
+    // An overlay rollback that deleted the savepoint rewound the provider
+    // with it; a chat from before savepoints has none. Neither holds a run.
+    const savepoints: Array<[string | undefined, boolean]> = [
+      ['a1', true],
+      [SAVEPOINT_START, true],
+      ['gone', false],
+      [undefined, false],
+    ];
+    for (const apiType of ['claude-agent', 'agy', 'anthropic']) {
+      for (const [savepoint, holdsRuns] of savepoints) {
+        for (const [tailName, tail, tailLock] of tails) {
+          const messages = [...done, ...tail];
+          const pastSavepoint = holdsRuns && (savepoint === SAVEPOINT_START || tail.length > 0);
+          const expected =
+            apiType === 'anthropic'
+              ? undefined
+              : (tailLock ?? (pastSavepoint ? 'failed' : undefined));
+          expect
+            .soft(
+              getMinionFollowUpLock(apiType, chat({ savepoint }), messages),
+              `${apiType}, savepoint ${savepoint}, ${tailName}`
+            )
+            .toBe(expected);
+        }
+      }
+    }
+  });
+
+  it('never locks agy behind a legacy reply its rewind would drop, while claude-agent still locks', () => {
+    // A legacy (unstamped) agy reply the retry would drop from agy: let it append.
+    const legacy = [user('u1'), reply('a1', { modelFamily: 'agy' }), user('u2')];
+    const agyChat = chat({ agySessionId: 'agy-1' });
+    expect(getMinionFollowUpLock('agy', agyChat, legacy)).toBeUndefined();
+    // claude-agent runs that minion now: its own rewind still works.
+    expect(getMinionFollowUpLock('claude-agent', agyChat, legacy)).toBe('unanswered');
+    expect(
+      getMinionFollowUpLock('claude-agent', agyChat, [
+        ...legacy,
+        reply('a2', { stopReason: 'max_tokens' }),
+      ])
+    ).toBe('failed');
+    legacy[1].metadata = { agyMessageId: 'step-1' };
+    expect(getMinionFollowUpLock('agy', agyChat, legacy)).toBe('unanswered');
+  });
+});
+
+describe('savepointAfterTrim', () => {
+  const message = (
+    id: string,
+    role: 'user' | 'assistant',
+    over: Partial<Message<unknown>> = {}
+  ): Message<unknown> => ({
+    id,
+    role,
+    content: { type: 'text', content: id },
+    timestamp: new Date(0),
+    ...over,
+  });
+  /** Each message, and whether a run can end on it: a finished reply or a tool result. */
+  const history: Array<[Message<unknown>, boolean]> = [
+    [message('u1', 'user'), false],
+    [
+      message('a1', 'assistant', {
+        content: { type: 'text', content: 'a1', toolCalls: [{ id: 't1' }] } as never,
+      }),
+      true,
+    ],
+    [
+      message('r1', 'user', {
+        content: { type: 'text', content: '', toolResults: [{ tool_use_id: 't1' }] } as never,
+      }),
+      true,
+    ],
+    [message('a2', 'assistant'), true],
+    [message('u2', 'user'), false],
+    [message('a3', 'assistant', { incomplete: true }), false],
+    [message('u3', 'user'), false],
+    [
+      message('a4', 'assistant', { content: { type: 'text', content: 'a4', stopReason: 'error' } }),
+      false,
+    ],
+  ];
+
+  it('lands on the last kept message a run can end on, whatever the trim keeps', () => {
+    const messages = history.map(([m]) => m);
+    for (let keptCount = 0; keptCount <= messages.length + 1; keptCount++) {
+      const runEnd = history.slice(0, keptCount).findLast(([, endsRun]) => endsRun);
+      expect
+        .soft(savepointAfterTrim(messages, keptCount), `first ${keptCount} kept`)
+        .toBe(runEnd?.[0].id ?? SAVEPOINT_START);
+    }
+  });
+});
+
+describe('planRollback / applyRollback', () => {
+  const newStorage = () =>
+    new UnifiedStorage(
       createMockAdapter(),
       createMockEncryptionService() as unknown as EncryptionCore
     );
-  });
 
   const turn = (
     id: string,
@@ -1896,8 +2039,29 @@ describe('planRollback / applyRollback', () => {
     turn('u3', 'user', 4),
     turn('a3', 'assistant', 5, { inputTokens: 30, outputTokens: 12, messageCost: 0.03 }),
   ];
+  /** The history as `provider` stores it: its replies carry its stamp. */
+  const historyOn = (provider: ManagedProvider | 'anthropic') =>
+    history().map(m =>
+      m.role === 'assistant' && provider !== 'anthropic'
+        ? {
+            ...m,
+            content: { ...m.content, modelFamily: provider },
+            metadata: { ...m.metadata, ...stampFor(provider, m.id) },
+          }
+        : m
+    );
+  const sessionOf = (provider: ManagedProvider | 'anthropic') =>
+    provider === 'agy'
+      ? { agySessionId: 'agy-1' }
+      : provider === 'claude-agent'
+        ? { claudeAgentSessionId: 'sess-1' }
+        : {};
 
-  async function seed(over: Partial<MinionChat> = {}) {
+  async function seed(
+    storage: UnifiedStorage,
+    messages: Message<unknown>[],
+    over: Partial<MinionChat> = {}
+  ) {
     const chat: MinionChat = {
       id: 'minion_plan',
       parentChatId: 'parent',
@@ -1911,23 +2075,80 @@ describe('planRollback / applyRollback', () => {
       ...over,
     };
     await storage.saveMinionChat(chat);
-    for (const m of history()) await storage.saveMinionMessage(chat.id, m);
+    for (const m of messages) await storage.saveMinionMessage(chat.id, m);
     return chat;
   }
 
-  it('splits the messages around the point and recovers the first dropped message', () => {
-    const plan = planRollback(history(), 'a2', false)!;
-    expect(plan.pointId).toBe('a2');
-    expect(plan.kept.map(m => m.id)).toEqual(['u1', 'a1', 'u2', 'a2']);
-    expect(plan.dropped.map(m => m.id)).toEqual(['u3', 'a3']);
-    expect(plan.recoveredMessage).toBe('u3 text');
-  });
+  it('rolls back to any point: keeps what precedes it, subtracts what it drops and rewinds the provider to the last kept reply', async () => {
+    for (const provider of ['anthropic', 'claude-agent', 'agy'] as const) {
+      const messages = historyOn(provider);
+      const ids = messages.map(m => m.id);
+      // START keeps nothing, and the last message has nothing after it to drop.
+      for (const [keptCount, point] of [SAVEPOINT_START, ...ids.slice(0, -1)].entries()) {
+        const label = `${provider}, back to ${point}`;
+        const kept = messages.slice(0, keptCount);
+        const plan = planRollback(messages, point, false)!;
+        expect.soft(plan.pointId, label).toBe(point);
+        expect
+          .soft(
+            plan.kept.map(m => m.id),
+            label
+          )
+          .toEqual(ids.slice(0, keptCount));
+        expect
+          .soft(
+            plan.dropped.map(m => m.id),
+            label
+          )
+          .toEqual(ids.slice(keptCount));
+        expect.soft(plan.recoveredMessage, label).toBe(`${ids[keptCount]} text`);
 
-  it('keeps nothing for SAVEPOINT_START', () => {
-    const plan = planRollback(history(), SAVEPOINT_START, false)!;
-    expect(plan.kept).toEqual([]);
-    expect(plan.dropped).toHaveLength(6);
-    expect(plan.recoveredMessage).toBe('u1 text');
+        const storage = newStorage();
+        const chat = await seed(storage, messages, sessionOf(provider));
+        await applyRollback(storage, chat, plan);
+        const stored = await storage.getMinionMessages(chat.id);
+        expect
+          .soft(
+            stored.map(m => m.id),
+            label
+          )
+          .toEqual(ids.slice(0, keptCount));
+        const saved = (await storage.getMinionChat(chat.id))!;
+        const keptSum = (field: 'inputTokens' | 'outputTokens' | 'messageCost') =>
+          kept.reduce((sum, m) => sum + (m.metadata?.[field] ?? 0), 0);
+        expect.soft(saved.savepoint, label).toBe(point);
+        expect.soft(saved.totalInputTokens, label).toBe(keptSum('inputTokens'));
+        expect.soft(saved.totalOutputTokens, label).toBe(keptSum('outputTokens'));
+        expect.soft(saved.totalCost, label).toBeCloseTo(keptSum('messageCost'));
+
+        const anchor = kept.findLast(m => m.role === 'assistant')?.id;
+        const rewound =
+          provider === 'agy'
+            ? {
+                agySessionId: undefined,
+                agyForkFromSessionId: 'agy-1',
+                agyForkFromMessageId: anchor ? `step-${anchor}` : null,
+              }
+            : provider === 'claude-agent'
+              ? {
+                  claudeAgentSessionId: anchor && 'sess-1',
+                  claudeAgentResumeAt: anchor && `uuid-${anchor}`,
+                }
+              : {};
+        expect
+          .soft(
+            {
+              agySessionId: saved.agySessionId,
+              agyForkFromSessionId: saved.agyForkFromSessionId,
+              agyForkFromMessageId: saved.agyForkFromMessageId,
+              claudeAgentSessionId: saved.claudeAgentSessionId,
+              claudeAgentResumeAt: saved.claudeAgentResumeAt,
+            },
+            label
+          )
+          .toEqual(rewound);
+      }
+    }
   });
 
   it('plans nothing for an unknown point or one with nothing after it', () => {
@@ -1945,93 +2166,47 @@ describe('planRollback / applyRollback', () => {
     expect(plan.dropped).not.toBe(messages);
   });
 
-  it('applies: deletes the dropped messages, subtracts their totals and saves the chat', async () => {
-    const chat = await seed();
-    const plan = planRollback(await storage.getMinionMessages(chat.id), 'a2', false)!;
-    await applyRollback(storage, chat, plan);
-
-    expect((await storage.getMinionMessages(chat.id)).map(m => m.id)).toEqual([
-      'u1',
-      'a1',
-      'u2',
-      'a2',
-    ]);
-    const saved = (await storage.getMinionChat(chat.id))!;
-    expect(saved).toMatchObject({ savepoint: 'a2', totalInputTokens: 30, totalOutputTokens: 13 });
-    expect(saved.totalCost).toBeCloseTo(0.03);
-  });
-
-  it('applies to any message id, moving the savepoint there', async () => {
-    const chat = await seed();
-    const plan = planRollback(await storage.getMinionMessages(chat.id), 'a1', false)!;
-    await applyRollback(storage, chat, plan);
-
-    expect((await storage.getMinionMessages(chat.id)).map(m => m.id)).toEqual(['u1', 'a1']);
-    const saved = (await storage.getMinionChat(chat.id))!;
-    expect(saved).toMatchObject({ savepoint: 'a1', totalInputTokens: 10, totalOutputTokens: 5 });
-  });
-
-  it('applies SAVEPOINT_START by deleting every message', async () => {
-    const chat = await seed({ savepoint: SAVEPOINT_START });
-    const plan = planRollback(await storage.getMinionMessages(chat.id), SAVEPOINT_START, false)!;
-    await applyRollback(storage, chat, plan);
-
-    expect(await storage.getMinionMessages(chat.id)).toEqual([]);
-    expect((await storage.getMinionChat(chat.id))?.savepoint).toBe(SAVEPOINT_START);
-  });
-
-  describe('claude-agent session', () => {
-    const stamped = (msgs: Message<unknown>[]) =>
-      msgs.map(m =>
-        m.role === 'assistant'
-          ? {
-              ...m,
-              metadata: {
-                ...m.metadata,
-                claudeAgentMessageUuid: `uuid-${m.id}`,
-                claudeAgentSessionId: 'sess-1',
-              },
-            }
-          : m
-      );
-
-    it('rewinds the session to the kept tail', async () => {
-      const chat = await seed({ claudeAgentSessionId: 'sess-1' });
-      await applyRollback(storage, chat, planRollback(stamped(history()), 'a1', false)!);
-      expect(await storage.getMinionChat(chat.id)).toMatchObject({
-        claudeAgentSessionId: 'sess-1',
-        claudeAgentResumeAt: 'uuid-a1',
-      });
-    });
-
-    it('lands on the anchor the failed run already rewound to', async () => {
-      const chat = await seed({ claudeAgentSessionId: 'sess-1' });
-      const messages = stamped(history());
-      // The failed run (u3, a3) rewinds to the savepoint's anchor at once.
+  it.each(['claude-agent', 'agy'] as const)(
+    'rolls a failed %s run back to the savepoint reply',
+    async provider => {
+      // claude-agent rewinds the moment the run fails; agy waits for the
+      // rollback. Both end up on a2.
+      const storage = newStorage();
+      const messages = historyOn(provider);
+      const chat = await seed(storage, messages, sessionOf(provider));
       await applyClaudeAgentRewindOnFailure(
         storage,
         chat,
-        true,
+        provider === 'claude-agent',
         messages.slice(0, 4),
         messages.slice(4),
         'turn error'
       );
-      expect(chat.claudeAgentResumeAt).toBe('uuid-a2');
+      expect((await storage.getMinionChat(chat.id))!).toMatchObject(
+        provider === 'agy'
+          ? { agySessionId: 'agy-1' }
+          : { claudeAgentSessionId: 'sess-1', claudeAgentResumeAt: 'uuid-a2' }
+      );
 
       await applyRollback(storage, chat, planRollback(messages, chat.savepoint!, false)!);
-      expect(await storage.getMinionChat(chat.id)).toMatchObject({
-        claudeAgentSessionId: 'sess-1',
-        claudeAgentResumeAt: 'uuid-a2',
-      });
-    });
+      expect(await storage.getMinionChat(chat.id)).toMatchObject(
+        provider === 'agy'
+          ? { agyForkFromSessionId: 'agy-1', agyForkFromMessageId: 'step-a2' }
+          : { claudeAgentSessionId: 'sess-1', claudeAgentResumeAt: 'uuid-a2' }
+      );
+    }
+  );
 
-    it('drops the session when nothing is kept', async () => {
-      const chat = await seed({ claudeAgentSessionId: 'sess-1', savepoint: SAVEPOINT_START });
-      await applyRollback(storage, chat, planRollback(stamped(history()), SAVEPOINT_START, false)!);
-      const saved = (await storage.getMinionChat(chat.id))!;
-      expect(saved.claudeAgentSessionId).toBeUndefined();
-      expect(saved.claudeAgentResumeAt).toBeUndefined();
+  it('writes the rewind the caller planned', async () => {
+    const storage = newStorage();
+    const messages = historyOn('agy');
+    const chat = await seed(storage, messages, { agySessionId: 'agy-1' });
+    await applyRollback(storage, chat, planRollback(messages, 'a1', false)!, {
+      agySessionId: undefined,
+      agyForkFromSessionId: 'agy-1',
+      agyForkFromMessageId: 'step-planned',
     });
+    expect((await storage.getMinionChat(chat.id))?.agyForkFromMessageId).toBe('step-planned');
   });
 });
 

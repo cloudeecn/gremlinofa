@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMinionChat } from '../../hooks/useMinionChat';
 import { useIsMobile } from '../../hooks/useIsMobile';
@@ -7,6 +7,7 @@ import { formatTokenGroup } from '../../lib/messageFormatters';
 import { showAlert, showDestructiveConfirm } from '../../lib/alerts';
 import MessageList from './MessageList';
 import CloneMinionChatModal from './CloneMinionChatModal';
+import { agyMessageActions } from './messageActions';
 import type { RenderingBlockGroup } from '../../../shared/protocol/types/content';
 import type { MessageAction } from './types';
 
@@ -59,8 +60,16 @@ export default function MinionChatView({
   // ⏪/🔀, matching how ChatView treats claude-agent. Assistant/tool ⏪ rollback
   // stays (it persists the SDK resumeAt server-side).
   const isClaudeAgent = !!minionChat?.claudeAgentSessionId;
-  // agy minions are append-only: agy holds the conversation and can't rewind it.
-  const isAgy = !!minionChat?.agySessionId;
+  // agy minions follow the same rules (the backend forks agy's session at the
+  // kept turn), and also lose ⏪ wherever a kept unstamped agy turn blocks it.
+  // Lineage, not just `agySessionId`: a rolled-back minion waits on a fork.
+  const agySessionId = minionChat?.agySessionId;
+  const agyForkFromSessionId = minionChat?.agyForkFromSessionId;
+  const isAgy = !!(agySessionId || agyForkFromSessionId);
+  const actionsByMessageId = useMemo(
+    () => agyMessageActions({ agySessionId, agyForkFromSessionId }, messages, 'minion'),
+    [agySessionId, agyForkFromSessionId, messages]
+  );
 
   const handleBack = () => {
     if (onClose) {
@@ -113,8 +122,15 @@ export default function MinionChatView({
         'Delete this message from the minion chat?',
         'Delete'
       );
-      if (confirmed) {
+      if (!confirmed) return;
+      try {
         await deleteMessage(messageId);
+      } catch (error) {
+        console.debug('[MinionChatView] delete failed: %o', error);
+        await showAlert(
+          'Delete failed',
+          error instanceof Error ? error.message : 'Could not delete this message.'
+        );
       }
     },
     [deleteMessage]
@@ -128,8 +144,15 @@ export default function MinionChatView({
           'This will delete all messages after this one.',
           'Roll Back'
         );
-        if (confirmed) {
+        if (!confirmed) return;
+        try {
           await rollbackToMessage(messageId);
+        } catch (error) {
+          console.debug('[MinionChatView] rollback failed: %o', error);
+          await showAlert(
+            'Roll back failed',
+            error instanceof Error ? error.message : 'Could not roll back this minion chat.'
+          );
         }
       }
     },
@@ -220,9 +243,12 @@ export default function MinionChatView({
       {/* Message List */}
       <MessageList
         messages={messages}
-        onAction={isRemote || isAgy ? undefined : handleAction}
+        onAction={isRemote || live ? undefined : handleAction}
         actions={MINION_ACTIONS}
-        onDeleteMessage={isClaudeAgent || isRemote || isAgy ? undefined : handleDeleteMessage}
+        actionsByMessageId={actionsByMessageId}
+        onDeleteMessage={
+          isClaudeAgent || isAgy || isRemote || live ? undefined : handleDeleteMessage
+        }
         isLoading={false}
         snapshotLoading={isLoading}
         streamingGroups={NO_STREAMING_GROUPS}

@@ -39,7 +39,7 @@
 import type { Chat, Message, MinionChat } from '../../../protocol/types';
 import type { UnifiedStorage } from '../../../services/storage/unifiedStorage';
 import { generateUniqueId } from '../../../protocol/idGenerator';
-import { computeClaudeAgentRewindKeeping } from '../../lib/claudeAgentRewind';
+import { computeClaudeAgentRewindKeeping } from '../../lib/managedLoopRewind';
 import { shouldForkSession } from '../../lib/claudeAgentSessionSharing';
 import { cloneMinionChatToChat } from '../../cloneMinionChat';
 

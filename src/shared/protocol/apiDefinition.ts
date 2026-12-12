@@ -31,10 +31,14 @@ export function ownsToolLoop(apiType: string): boolean {
   return apiType === 'claude-agent' || apiType === 'agy';
 }
 
-/** Minimal chat projection needed to decide whether `agy` may run a chat. */
+/**
+ * Minimal row projection needed to decide whether `agy` may run a chat or a
+ * minion chat (`Chat` and `MinionChat` both satisfy it).
+ */
 export interface AgyAvailabilityChat {
   agyUnavailable?: boolean;
   agySessionId?: string;
+  /** A pending fork (clone, promotion or rewind) is agy lineage too. */
   agyForkFromSessionId?: string;
 }
 
@@ -71,14 +75,17 @@ export function hasNonAgyHistory(messages: readonly AgyHistoryMessage[]): boolea
 }
 
 /**
- * Whether the agy provider may run this chat.
+ * Whether the agy provider may run this chat or minion chat.
  *
  * `agy` keeps the conversation on its side and only ever receives the latest
  * user message, so it cannot run on:
- * - a mid-history fork marked `agyUnavailable`,
- * - a chat without `agySessionId` or `agyForkFromSessionId` that already has
- *   stored assistant turns,
- * - an `agy` chat that has received assistant turns from another provider.
+ * - a clone marked `agyUnavailable`,
+ * - a row without agy lineage (`agySessionId`, or a pending fork in
+ *   `agyForkFromSessionId`) that already has stored assistant turns,
+ * - an `agy` row that has received assistant turns from another provider.
+ *
+ * A rewound row keeps its lineage in `agyForkFromSessionId` even when it
+ * forks to a fresh session (`agyForkFromMessageId: null`).
  *
  * `messages` is optional so callers with only the `Chat` record keep the
  * static `agyUnavailable` check; callers with the transcript pass `messages`

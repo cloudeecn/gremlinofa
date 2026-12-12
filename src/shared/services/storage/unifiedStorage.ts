@@ -14,6 +14,7 @@ import type {
   Model,
   Project,
 } from '../../protocol/types';
+import { computeAgyCloneLineage, type AgyCloneLineage } from '../../engine/lib/managedLoopRewind';
 import { generateUniqueId } from '../../protocol/idGenerator';
 import type { AdminRecordView } from '../../protocol/methods';
 import { ProtocolError } from '../../protocol/protocolError';
@@ -36,6 +37,44 @@ const CEK_ORACLE_STATIC = 'GREMLIN_OK';
  * real payload lives in plaintext `unencryptedData`.
  */
 const METADATA_SENTINEL = '__METADATA__';
+
+/**
+ * The agy fields of a clone or promotion (see `computeAgyCloneLineage`), every
+ * one set explicitly: `cloneChat` spreads the source row, and a field left out
+ * would carry the source's value over (a stale `agyForkFromMessageId` next to
+ * a fresh fork source forks at the wrong turn). `unavailable` also drops the
+ * agy model; the other kinds keep `inheritedUnavailable`, the source's bar.
+ */
+export function agyCloneFields(
+  lineage: AgyCloneLineage,
+  inheritedUnavailable: boolean | undefined
+): Partial<Chat> {
+  switch (lineage.kind) {
+    case 'none':
+      return {
+        agySessionId: undefined,
+        agyForkFromSessionId: undefined,
+        agyForkFromMessageId: undefined,
+        agyUnavailable: inheritedUnavailable,
+      };
+    case 'fork':
+      return {
+        agySessionId: undefined,
+        agyForkFromSessionId: lineage.agyForkFromSessionId,
+        agyForkFromMessageId: lineage.agyForkFromMessageId,
+        agyUnavailable: inheritedUnavailable,
+      };
+    case 'unavailable':
+      return {
+        agySessionId: undefined,
+        agyForkFromSessionId: undefined,
+        agyForkFromMessageId: undefined,
+        agyUnavailable: true,
+        apiDefinitionId: null,
+        modelId: null,
+      };
+  }
+}
 
 export class UnifiedStorage {
   private adapter: StorageAdapter;
@@ -657,12 +696,19 @@ export class UnifiedStorage {
 
     // Copy messages first to calculate context window
     const messages = await this.getMessages(chatId);
-    const messagesToCopy = upToMessageId
-      ? messages.slice(
-          0,
-          messages.findIndex(m => m.id === upToMessageId)
-        )
-      : messages;
+    let messagesToCopy = messages;
+    if (upToMessageId) {
+      const cut = messages.findIndex(m => m.id === upToMessageId);
+      // A stale id (the message was deleted in another tab) must not turn
+      // into slice(0, -1), a clone missing only the last message.
+      if (cut === -1) {
+        throw new ProtocolError(
+          'INVALID_PARAMS',
+          `cloneChat: no message ${upToMessageId} in chat ${chatId}`
+        );
+      }
+      messagesToCopy = messages.slice(0, cut);
+    }
 
     // Recalculate context window usage from copied messages
     let contextWindowUsage = 0;
@@ -674,27 +720,14 @@ export class UnifiedStorage {
       }
     }
 
-    const agySourceSessionId = sourceChat.agySessionId ?? sourceChat.agyForkFromSessionId;
-    const isTipClone = !upToMessageId || messagesToCopy.length === messages.length;
-    const agyFields: Partial<Chat> = agySourceSessionId
-      ? isTipClone
-        ? {
-            // Tip clone: lazily fork agy's session via ACP `session/fork` on
-            // the clone's first turn instead of copying the live session id.
-            agySessionId: undefined,
-            agyForkFromSessionId: agySourceSessionId,
-          }
-        : {
-            // Mid-history fork: messages were dropped and agy cannot rewind its
-            // session to an earlier turn, so the fork keeps the transcript but
-            // cannot run on agy.
-            agySessionId: undefined,
-            agyForkFromSessionId: undefined,
-            agyUnavailable: true,
-            apiDefinitionId: null,
-            modelId: null,
-          }
-      : {};
+    // Tip or mid-history, the clone forks the source's current agy session
+    // after the last stamped turn it keeps, on its first send. Unstamped
+    // (legacy) agy replies fall back to a whole-session fork at the tip and
+    // bar agy mid-history.
+    const agyFields = agyCloneFields(
+      computeAgyCloneLineage(sourceChat, messages, messagesToCopy.length - 1),
+      sourceChat.agyUnavailable
+    );
 
     // Create new chat with copied totals and recalculated context window
     const newChat: Chat = {
@@ -964,10 +997,14 @@ export class UnifiedStorage {
   }
 
   /**
-   * Delete a minion chat and all its messages
+   * Delete a minion chat, its messages, and the minion chats nested under it:
+   * a minion's own minion calls run with its id as their chat id.
    */
   async deleteMinionChat(id: string): Promise<void> {
-    // Delete all messages in the minion chat
+    for (const nested of await this.getMinionChats(id)) {
+      await this.deleteMinionChat(nested.id);
+    }
+
     await this.adapter.deleteMany(Tables.MESSAGES, { parentId: id });
 
     // Delete the minion chat itself

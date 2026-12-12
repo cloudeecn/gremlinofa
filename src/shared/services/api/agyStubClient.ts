@@ -40,8 +40,4 @@ export class AgyStubClient implements APIClient {
   async getAccountUsage(_apiDefinition: APIDefinition): Promise<AgyUsageSummary> {
     throw new Error(ERR);
   }
-
-  async deleteProviderSession(_sessionId: string): Promise<void> {
-    // Worker mode holds no host agy sessions; best-effort no-op.
-  }
 }

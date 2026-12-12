@@ -26,7 +26,7 @@ import type {
 } from '../protocol/types';
 import { isRemoteMinionChat } from '../protocol/types';
 import { generateUniqueId } from '../protocol/idGenerator';
-import type { UnifiedStorage } from '../services/storage/unifiedStorage';
+import { agyCloneFields, type UnifiedStorage } from '../services/storage/unifiedStorage';
 import { buildMinionTools, findPriorAssistantClaudeAgentUuid } from '../services/tools/minionTool';
 import { personaNamespace } from '../services/agentic/agentSystemPrompt';
 import { ProtocolError } from './GremlinServer';
@@ -34,6 +34,7 @@ import {
   buildToolResultClosureMessage,
   unresolvedTailToolUses,
 } from './lib/closeUnresolvedToolUses';
+import { computeAgyCloneLineage, type AgyCloneLineage } from './lib/managedLoopRewind';
 
 /**
  * Resolve which claude-agent session currently holds `uuid`.
@@ -187,12 +188,9 @@ export async function cloneMinionChatToChat(
     );
   }
 
-  const agySourceSessionId = minionChat.agySessionId;
-  if (agySourceSessionId) {
-    notes.push(
-      'agy session carried over — the clone will fork off it on its first message (requires agy 1.5.23+ in server mode).'
-    );
-  }
+  const agyLineage = computeAgyCloneLineage(minionChat, messages, messages.length - 1);
+  const agyNote = agyLineageNote(agyLineage);
+  if (agyNote) notes.push(agyNote);
 
   // Walk backwards for the last assistant's recorded usage, same as `cloneChat`.
   let contextWindowUsage = 0;
@@ -209,7 +207,7 @@ export async function cloneMinionChatToChat(
   // empty-text user message would become `extractLastUserMessage`'s pick on a
   // bare continue and throw "no user content to send".
   const openToolUses =
-    hasClaudeAgentLineage || agySourceSessionId ? [] : unresolvedTailToolUses(messages);
+    hasClaudeAgentLineage || agyLineage.kind === 'fork' ? [] : unresolvedTailToolUses(messages);
   if (openToolUses.length > 0) {
     notes.push(
       openToolUses.some(b => b.name === 'return')
@@ -228,7 +226,7 @@ export async function cloneMinionChatToChat(
     lastModifiedAt: now,
     apiDefinitionId: minionChat.apiDefinitionId ?? null,
     modelId: minionChat.modelId ?? null,
-    ...(agySourceSessionId ? { agyForkFromSessionId: agySourceSessionId } : {}),
+    ...agyCloneFields(agyLineage, undefined),
     agentConfig,
     clonedFromMinionChatId: minionChat.id,
     clonedFromChatId: minionChat.parentChatId,
@@ -317,6 +315,21 @@ export async function cloneMinionChatToChat(
   }
 
   return { chat: newChat, notes };
+}
+
+/** What the promotion's agy lineage means for the user, or undefined without one. */
+function agyLineageNote(lineage: AgyCloneLineage): string | undefined {
+  if (lineage.kind === 'none') return undefined;
+  if (lineage.kind === 'unavailable') {
+    return 'The agy session could not be carried over, so this clone cannot continue on agy. Pick another model.';
+  }
+  if (lineage.agyForkFromMessageId === null) {
+    return 'No finished agy turn to carry over — the clone opens a fresh agy session on its first message.';
+  }
+  if (lineage.agyForkFromMessageId === undefined) {
+    return 'agy session carried over — the clone forks the whole session on its first message (requires agy 1.5.23+ in server mode).';
+  }
+  return 'agy session carried over — the clone forks it after the last finished turn on its first message (requires agy 1.5.28+ in server mode).';
 }
 
 function closureResultFor(block: ToolUseBlock): { content: string; isError?: boolean } {

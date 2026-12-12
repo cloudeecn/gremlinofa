@@ -81,13 +81,14 @@ vi.mock('../ChatScrubber', () => ({
 }));
 
 vi.mock('../MessageBubble', () => ({
-  default: ({ message, isHidden, getHeight, onAction }: any) => {
+  default: ({ message, isHidden, getHeight, onAction, actions }: any) => {
     bubbleRenders.count++;
     return (
       <div
         data-testid={`message-bubble-${message.id}`}
         data-hidden={isHidden}
         data-cached-height={getHeight(message.id)}
+        data-actions={actions ? [...actions].join(',') : 'all'}
       >
         Message: {message.id}
         <button
@@ -165,41 +166,35 @@ describe('MessageList', () => {
   });
 
   describe('Basic Functionality', () => {
-    it('renders all messages with unique ids and forwards message props to MessageBubble', () => {
-      const messages = [createMessage('msg-1'), createMessage('msg-2'), createMessage('msg-3')];
-
-      render(
+    it('renders every message with its own action set or the list-wide one, and forwards actions', () => {
+      const listWide = new Set(['rollback'] as const);
+      const forkOnly = new Set(['fork'] as const);
+      const view = (actionsByMessageId?: ReadonlyMap<string, ReadonlySet<'fork'>>) => (
         <MessageList
-          messages={messages}
+          messages={[createMessage('msg-1'), createMessage('msg-2'), createMessage('msg-3')]}
           onAction={mockOnAction}
+          actions={listWide}
+          actionsByMessageId={actionsByMessageId}
           isLoading={false}
           streamingGroups={[]}
           currentApiDefId={null}
           currentModelId={null}
         />
       );
+      const bubbleActions = () =>
+        ['msg-1', 'msg-2', 'msg-3'].map(id =>
+          screen.getByTestId(`message-bubble-${id}`).getAttribute('data-actions')
+        );
+      const { rerender } = render(view(new Map([['msg-1', forkOnly]])));
 
-      expect(screen.getByTestId('message-bubble-msg-1')).toHaveTextContent('Message: msg-1');
-      expect(screen.getByTestId('message-bubble-msg-2')).toHaveTextContent('Message: msg-2');
-      expect(screen.getByTestId('message-bubble-msg-3')).toHaveTextContent('Message: msg-3');
-    });
-
-    it('forwards onAction callback from MessageBubble to caller', () => {
-      const messages = [createMessage('msg-1'), createMessage('msg-2')];
-
-      render(
-        <MessageList
-          messages={messages}
-          onAction={mockOnAction}
-          isLoading={false}
-          streamingGroups={[]}
-          currentApiDefId={null}
-          currentModelId={null}
-        />
-      );
+      for (const id of ['msg-1', 'msg-2', 'msg-3']) {
+        expect.soft(screen.getByTestId(`message-bubble-${id}`)).toHaveTextContent(`Message: ${id}`);
+      }
+      expect.soft(bubbleActions(), 'msg-1 overridden').toEqual(['fork', 'rollback', 'rollback']);
+      rerender(view());
+      expect.soft(bubbleActions(), 'no overrides').toEqual(['rollback', 'rollback', 'rollback']);
 
       fireEvent.click(screen.getByTestId('trigger-action-msg-2'));
-
       expect(mockOnAction).toHaveBeenCalledTimes(1);
       expect(mockOnAction).toHaveBeenCalledWith('copy', 'msg-2');
     });
@@ -390,6 +385,33 @@ describe('MessageList', () => {
       );
 
       expect(scrollContainer.scrollTop).not.toBe(scrollContainer.scrollHeight);
+    });
+
+    it('pulls an overscroll back once streaming ends, unless the list is gone by the next frame', () => {
+      vi.useFakeTimers();
+      const list = (isLoading: boolean) => (
+        <MessageList
+          messages={[createMessage('msg-1')]}
+          onAction={mockOnAction}
+          isLoading={isLoading}
+          streamingGroups={isLoading ? createStreamingGroups('Streaming') : []}
+          currentApiDefId={null}
+          currentModelId={null}
+        />
+      );
+      const { container, rerender, unmount } = render(list(true));
+      const scrollContainer = container.querySelector('.overflow-y-auto') as HTMLElement;
+      // Collapsing the live output left the view past the new end
+      setScrollMetrics(scrollContainer, { scrollTop: 900, scrollHeight: 1000, clientHeight: 500 });
+      rerender(list(false));
+      setScrollMetrics(scrollContainer, { scrollTop: 900, scrollHeight: 800 });
+      vi.advanceTimersToNextFrame();
+      expect(scrollContainer.scrollTop).toBe(300);
+
+      rerender(list(true));
+      rerender(list(false));
+      unmount();
+      expect(() => vi.advanceTimersToNextFrame()).not.toThrow();
     });
   });
 

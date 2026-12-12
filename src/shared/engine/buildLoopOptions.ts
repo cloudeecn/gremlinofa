@@ -72,7 +72,7 @@ export async function loadChatLoopContext(
     if (chat.agyUnavailable) {
       throw new ProtocolError(
         'INVALID_PARAMS',
-        'This chat was forked mid-history from an agy conversation, and agy cannot rewind to an earlier message. Pick another model.'
+        'This chat was forked mid-history from an agy conversation whose earlier replies predate per-message forking, so agy cannot branch there. Pick another model.'
       );
     }
     const messages = await storage.getMessages(chatId);
@@ -202,6 +202,7 @@ export async function buildAgenticLoopOptionsForContext(
     claudeAgentForkSession: shouldForkSession(chat),
     agySessionId: chat.agySessionId,
     agyForkFromSessionId: chat.agyForkFromSessionId,
+    agyForkFromMessageId: chat.agyForkFromMessageId,
     signal,
     loopId,
     parentLoopId,

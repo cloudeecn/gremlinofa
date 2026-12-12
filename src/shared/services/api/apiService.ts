@@ -18,6 +18,7 @@ import type {
   APIClient,
   BuiltRequest,
   ProviderMessageInspection,
+  ProviderSessionDeleteOptions,
   StreamChunk,
   StreamResult,
 } from './baseClient';
@@ -296,9 +297,10 @@ export class APIService {
       // Thinking nudge: resolved upstream (buildLoopOptions / minion input).
       // Undefined or "" means no nudge.
       nudgeThinking?: string;
-      // agy — chat session id / lazy fork source session id (server-mode only)
+      // agy — chat session id / pending fork source and fork point (server-mode only)
       agySessionId?: string;
       agyForkFromSessionId?: string;
+      agyForkFromMessageId?: string | null;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown> {
     const client = this.getClient(apiDefinition.apiType);
@@ -355,11 +357,21 @@ export class APIService {
 
   /**
    * GC provider-side session state for a superseded session id (claude-agent
-   * session JSONLs after a forked rewind). No-op for providers without
-   * server-side sessions; never throws (the client swallows failures).
+   * session JSONLs after a forked rewind, agy conversations). No-op for
+   * providers without server-side sessions; never throws (the client
+   * swallows failures). `force` lets agy delete a session a turn still holds.
    */
-  async deleteProviderSession(apiType: APIType, sessionId: string): Promise<void> {
-    await this.getClient(apiType)?.deleteProviderSession?.(sessionId);
+  async deleteProviderSession(
+    apiType: APIType,
+    sessionId: string,
+    options?: ProviderSessionDeleteOptions
+  ): Promise<void> {
+    await this.getClient(apiType)?.deleteProviderSession?.(sessionId, options);
+  }
+
+  /** Whether this mode's client for `apiType` keeps sessions it can delete (worker stubs don't). */
+  holdsProviderSessions(apiType: APIType): boolean {
+    return typeof this.getClient(apiType)?.deleteProviderSession === 'function';
   }
 
   /**

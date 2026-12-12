@@ -9,8 +9,11 @@
  * calls render from the tool bridge, not from agy's own `tool_call` updates.
  * Web search is agy's built-in `search_web`, switched per chat by a pre-tool
  * hook in the workspace.
- * No rewind (agy has no headless rewind, so the app treats agy chats as
- * append-only).
+ * Rewinds fork: agy can't truncate a session, so an edit, rollback or clone
+ * at a message branches the session after the last kept turn (ACP
+ * `session/fork`, see `agySessionPool.ts`). A successful turn reports the
+ * last ACP `messageId` it streamed as `providerExtra.agyMessageId`, the fork
+ * point a later rewind names.
  *
  * How agy is signed in is the host's business: this client never touches
  * credentials.
@@ -34,7 +37,12 @@ import type {
   ToolUseBlock,
 } from '../shared/protocol/types';
 import { decodeAttachmentText, defaultAttachmentFilename } from '../shared/protocol/attachments';
-import type { APIClient, StreamChunk, StreamResult } from '../shared/services/api/baseClient';
+import type {
+  APIClient,
+  ProviderSessionDeleteOptions,
+  StreamChunk,
+  StreamResult,
+} from '../shared/services/api/baseClient';
 import {
   buildSeparateBlockText,
   type InjectedFile,
@@ -745,7 +753,18 @@ export class AgyClient implements APIClient {
     return parseAgyUsage(stdout);
   }
 
-  async deleteProviderSession(sessionId: string): Promise<void> {
+  async deleteProviderSession(
+    sessionId: string,
+    options: ProviderSessionDeleteOptions = {}
+  ): Promise<void> {
+    // Safety net for the engine's reference scan racing a new user of the
+    // session: a stray session on disk beats a live chat losing its history.
+    // A forced delete comes from deleting the chat that runs (or just stopped)
+    // the turn, so that turn is killed with it.
+    if (!options.force && this.pool.isBusy(sessionId)) {
+      console.debug('[agy] not deleting session %s: a turn is using it', sessionId);
+      return;
+    }
     const binary = this.pool.binaryFor(sessionId) ?? this.lastBinary;
     await this.pool.discardSession(sessionId);
     try {
@@ -917,6 +936,7 @@ export class AgyClient implements APIClient {
         },
         {
           forkFromSessionId: options.agySessionId ? undefined : options.agyForkFromSessionId,
+          forkFromMessageId: options.agySessionId ? undefined : options.agyForkFromMessageId,
           signal,
         }
       );
@@ -930,6 +950,36 @@ export class AgyClient implements APIClient {
       this.pool.release(session);
       return failed(message);
     };
+
+    // Before any gate can fail: the chat row must adopt a session this turn
+    // created or forked, aborted or not, or that session is orphaned. The
+    // loop drops this generator on abort without resuming it, so the abort
+    // listener hands a session parked here back to the pool, and so does a
+    // consumer closing the generator here.
+    let parked = true;
+    const releaseParked = () => {
+      if (!parked) return;
+      parked = false;
+      this.pool.release(session);
+    };
+    if (signal.aborted) releaseParked();
+    else signal.addEventListener('abort', releaseParked, { once: true });
+    let resumed = false;
+    try {
+      yield { type: 'agy_session', sessionId };
+      resumed = true;
+    } finally {
+      signal.removeEventListener('abort', releaseParked);
+      if (!resumed) {
+        signal.removeEventListener('abort', abortTools);
+        releaseParked();
+      }
+    }
+    if (!parked) {
+      signal.removeEventListener('abort', abortTools);
+      return failed('agy: the turn was aborted before its prompt was sent');
+    }
+
     if (initialPrompt.some(block => block.type === 'image') && !session.acceptsImages) {
       return releaseAndFail('agy: this agy version does not accept image attachments');
     }
@@ -971,10 +1021,6 @@ export class AgyClient implements APIClient {
         stopState.report = report;
       },
     });
-
-    // Before any model output: the chat row must learn its session id even if
-    // this turn is aborted, or the chat could never reach its agy history again.
-    yield { type: 'agy_session', sessionId };
 
     let settled = false;
     acp.onSessionUpdate = (updateSessionId, update) => {
@@ -1071,6 +1117,8 @@ export class AgyClient implements APIClient {
       }),
     });
     let modelRequests = 0;
+    // Last ACP `messageId` of the turn: the step a later rewind forks after.
+    let lastMessageId: string | undefined;
     let open: 'thinking' | 'content' | null = null;
     let contextWindowUsage: number | undefined;
     let contextWindow: number | undefined;
@@ -1135,6 +1183,14 @@ export class AgyClient implements APIClient {
           continue;
         }
         const { update } = event;
+        if (
+          (update.sessionUpdate === 'agent_message_chunk' ||
+            update.sessionUpdate === 'agent_thought_chunk') &&
+          typeof update.messageId === 'string' &&
+          update.messageId
+        ) {
+          lastMessageId = update.messageId;
+        }
         const chunkText = update.content?.text;
         if (update.sessionUpdate === 'agent_message_chunk' && chunkText) {
           yield* switchTo('content');
@@ -1353,6 +1409,11 @@ export class AgyClient implements APIClient {
       return failed(detail ? `agy: ${detail}` : 'agy: agent execution terminated due to an error');
     }
 
+    // agy keeps the prompt of a cancelled turn but drops its reply, so only a
+    // finished turn's id is a fork point.
+    if (lastMessageId && response && response.stopReason !== 'cancelled') {
+      providerExtra.agyMessageId = lastMessageId;
+    }
     const usage = response?.usage ?? {};
     const thoughtTokens = usage.thoughtTokens ?? 0;
     const agyBaseId = agyModelId.replace(EFFORT_SUFFIX, '');

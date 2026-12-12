@@ -7,6 +7,7 @@ import { UnifiedStorage, CekOracleMismatchError, CEK_ORACLE_KEY } from '../unifi
 import { CachedStorageAdapter } from '../adapters/CachedStorageAdapter';
 import type { StorageAdapter } from '../StorageAdapter';
 import type { EncryptionCore } from '../../encryption/encryptionCore';
+import type { Chat, Message, MinionChat } from '../../../protocol/types';
 import {
   createMockAdapter,
   createMockEncryptionService,
@@ -16,6 +17,53 @@ import {
   createTestMessage,
   createTestProject,
 } from './testUtils';
+
+/**
+ * Rows in a Map, no call recording: the clone table below writes hundreds of
+ * rows, and mock bookkeeping would cost more than the code under test. Holds
+ * only what chats and messages need: get, save, and parent-scoped queries in
+ * timestamp order.
+ */
+function createRowStore(): StorageAdapter {
+  type Row = { encryptedData: string; timestamp?: string; parentId?: string };
+  const tables = new Map<string, Map<string, Row>>();
+  const tableOf = (name: string) => {
+    let rows = tables.get(name);
+    if (!rows) tables.set(name, (rows = new Map()));
+    return rows;
+  };
+  const unsupported = () => Promise.reject(new Error('not supported by the row store'));
+  return {
+    initialize: async () => {},
+    async get(table, id) {
+      const row = tableOf(table).get(id);
+      return row ? { encryptedData: row.encryptedData } : null;
+    },
+    async save(table, id, encryptedData, metadata) {
+      tableOf(table).set(id, { encryptedData, ...metadata });
+    },
+    async query(table, filters) {
+      return [...tableOf(table).values()]
+        .filter(row => filters?.parentId === undefined || row.parentId === filters.parentId)
+        .sort((a, b) => (a.timestamp ?? '').localeCompare(b.timestamp ?? ''))
+        .map(row => ({ encryptedData: row.encryptedData }));
+    },
+    delete: unsupported,
+    deleteMany: unsupported,
+    count: unsupported,
+    clearAll: unsupported,
+    exportPaginated: unsupported,
+    batchSave: unsupported,
+    batchGet: unsupported,
+    getStorageQuota: unsupported,
+  };
+}
+
+const plainEncryption = {
+  encrypt: async (json: string) => json,
+  encryptWithCompression: async (json: string) => json,
+  decryptWithDecompression: async (stored: string) => stored,
+} as unknown as EncryptionCore;
 
 describe('UnifiedStorage', () => {
   let adapter: ReturnType<typeof createMockAdapter>;
@@ -425,15 +473,52 @@ describe('UnifiedStorage', () => {
       });
     });
 
-    it('should delete chat and cascade to messages', async () => {
-      const chat = createTestChat();
-      await storage.saveChat(chat);
+    it('deletes the chat, its messages, and every minion chat under it, nested ones included', async () => {
+      const minionChat = (id: string, parentChatId: string): MinionChat => ({
+        id,
+        parentChatId,
+        projectId: 'test-project-1',
+        createdAt: new Date(),
+        lastModifiedAt: new Date(),
+      });
+      await storage.saveChat(createTestChat({ id: 'doomed' }));
+      await storage.saveChat(createTestChat({ id: 'kept' }));
+      await storage.saveMessage('doomed', createTestMessage({ id: 'msg-doomed' }));
+      // A minion's own minion calls name it as their parent: m1a under m1, m1a1 under m1a
+      const parents: Record<string, string> = {
+        m1: 'doomed',
+        m1a: 'm1',
+        m1a1: 'm1a',
+        m2: 'doomed',
+        k1: 'kept',
+      };
+      for (const [id, parent] of Object.entries(parents)) {
+        await storage.saveMinionChat(minionChat(id, parent));
+        await storage.saveMinionMessage(id, createTestMessage({ id: `msg-${id}` }));
+      }
 
-      await storage.deleteChat(chat.id);
+      await storage.deleteChat('doomed');
 
-      expect(adapter.delete).toHaveBeenCalledWith('chats', chat.id);
-      expect(adapter.deleteMany).toHaveBeenCalledWith('messages', {
-        parentId: chat.id,
+      expect(await storage.getChat('doomed')).toBeNull();
+      expect(await storage.getMessages('doomed')).toEqual([]);
+      expect(await storage.getChat('kept')).not.toBeNull();
+      const left = Object.fromEntries(
+        await Promise.all(
+          Object.keys(parents).map(async id => [
+            id,
+            {
+              row: (await storage.getMinionChat(id)) !== null,
+              messages: (await storage.getMinionMessages(id)).length,
+            },
+          ])
+        )
+      );
+      expect(left).toEqual({
+        m1: { row: false, messages: 0 },
+        m1a: { row: false, messages: 0 },
+        m1a1: { row: false, messages: 0 },
+        m2: { row: false, messages: 0 },
+        k1: { row: true, messages: 1 },
       });
     });
 
@@ -447,137 +532,199 @@ describe('UnifiedStorage', () => {
       expect(result?.projectId).toBe('project-2');
     });
 
-    it('should clone chat to different project', async () => {
-      const chat = createTestChat();
-      const message = createTestMessage();
-      await storage.saveChat(chat);
-      await storage.saveMessage(chat.id, message);
+    describe('cloneChat', () => {
+      // Transcript tokens: `u` a human turn, `S<n>` a finished agy reply
+      // stamped `step-<n>`, `L` a finished agy reply from before stamping,
+      // `F<n>` an errored agy reply stamped `step-<n>`, `A` an aborted agy
+      // partial, `X` a finished reply from another provider.
+      const transcripts: Record<string, string[]> = {
+        stamped: ['u', 'S1', 'u', 'S3'],
+        legacy: ['u', 'L', 'u', 'L'],
+        'stamped, then legacy': ['u', 'S1', 'u', 'L'],
+        'failed and foreign turns': ['u', 'L', 'u', 'S3', 'u', 'F5', 'u', 'A', 'u', 'X'],
+      };
+      const agyModel = { apiDefinitionId: 'api_agy', modelId: 'gemini-3.8-flash-low' };
+      const sourceStates: Record<string, Partial<Chat>> = {
+        'live agy session': { ...agyModel, agySessionId: 'agy-live' },
+        'fork pending at a turn': {
+          ...agyModel,
+          agyForkFromSessionId: 'agy-root',
+          agyForkFromMessageId: 'step-1',
+        },
+        'fresh fork pending': {
+          ...agyModel,
+          agyForkFromSessionId: 'agy-root',
+          agyForkFromMessageId: null,
+        },
+        'no agy lineage, stale fork point': {
+          apiDefinitionId: 'api_x',
+          modelId: 'gpt-x',
+          agyForkFromMessageId: 'step-1',
+        },
+        'clone barred from agy': {
+          apiDefinitionId: 'api_x',
+          modelId: 'gpt-x',
+          agyUnavailable: true,
+        },
+      };
+      const LINEAGE_KEYS = [
+        'agySessionId',
+        'agyForkFromSessionId',
+        'agyForkFromMessageId',
+        'agyUnavailable',
+        'apiDefinitionId',
+        'modelId',
+      ] as const;
+      const lineageOf = (chat: Chat) =>
+        Object.fromEntries(LINEAGE_KEYS.filter(key => key in chat).map(key => [key, chat[key]]));
 
-      const cloned = await storage.cloneChat(chat.id, 'project-2');
+      /**
+       * The rule: a clone forks the source's current agy session (the live one,
+       * or a pending fork's source) after the last finished stamp it keeps, or
+       * opens a fresh session (`null`) when it keeps none. A finished unstamped
+       * reply after that stamp can't be forked past: at the tip the clone forks
+       * the whole session (a pending fork keeps its point as it stands), and
+       * mid-history it loses agy and the agy model.
+       */
+      const expectedLineage = (source: Chat, tokens: string[], kept: number) => {
+        const model = { apiDefinitionId: source.apiDefinitionId, modelId: source.modelId };
+        const bar = source.agyUnavailable ? { agyUnavailable: true } : {};
+        const current = source.agySessionId ?? source.agyForkFromSessionId;
+        if (!current) return { ...model, ...bar };
+        const keptTokens = tokens.slice(0, kept);
+        const anchor = keptTokens.findLastIndex(token => token.startsWith('S'));
+        if (!keptTokens.slice(anchor + 1).includes('L')) {
+          const forkPoint = anchor < 0 ? null : `step-${keptTokens[anchor].slice(1)}`;
+          return {
+            ...model,
+            ...bar,
+            agyForkFromSessionId: current,
+            agyForkFromMessageId: forkPoint,
+          };
+        }
+        if (kept < tokens.length) {
+          return { agyUnavailable: true, apiDefinitionId: null, modelId: null };
+        }
+        const pendingPoint = source.agySessionId ? undefined : source.agyForkFromMessageId;
+        return {
+          ...model,
+          ...bar,
+          agyForkFromSessionId: current,
+          ...(pendingPoint === undefined ? {} : { agyForkFromMessageId: pendingPoint }),
+        };
+      };
 
-      expect(cloned).not.toBeNull();
-      expect(cloned?.id).not.toBe(chat.id);
-      expect(cloned?.projectId).toBe('project-2');
-      expect(cloned?.name).toContain('Test Chat');
-    });
+      const messageFor = (chatId: string, token: string, index: number): Message<unknown> => {
+        const id = `${chatId}-m${index}`;
+        const timestamp = new Date(Date.UTC(2024, 0, 1, 0, index));
+        const text = `${token}#${index}`;
+        if (token === 'u') {
+          return { id, timestamp, role: 'user', content: { type: 'text', content: text } };
+        }
+        return {
+          id,
+          timestamp,
+          role: 'assistant',
+          ...(token === 'A' ? { incomplete: true } : {}),
+          content: {
+            type: 'text',
+            content: text,
+            modelFamily: token === 'X' ? 'anthropic' : 'agy',
+            stopReason: token.startsWith('F') ? 'error' : token === 'A' ? undefined : 'end_turn',
+          },
+          metadata: {
+            ...(/\d/.test(token) ? { agyMessageId: `step-${token.slice(1)}` } : {}),
+            contextWindowUsage: 100 + index,
+          },
+        };
+      };
 
-    it('should clone chat up to specific message', async () => {
-      const chat = createTestChat({ messageCount: 3 });
-      const msg1 = createTestMessage({
-        id: 'msg-1',
-        timestamp: new Date('2024-01-01'),
-        content: { type: 'text', content: 'First message' },
+      it('refuses a cut at a message the chat does not have, and saves no clone', async () => {
+        const store = new UnifiedStorage(createRowStore(), plainEncryption);
+        await store.saveChat(createTestChat({ id: 'source', projectId: 'project-1' }));
+        for (const [index, token] of ['u', 'S1', 'u', 'S3'].entries()) {
+          await store.saveMessage('source', messageFor('source', token, index));
+        }
+
+        // Deleted in another tab, say: before the fix this cloned all but the last message
+        await expect(store.cloneChat('source', 'project-2', 'source-m9')).rejects.toMatchObject({
+          code: 'INVALID_PARAMS',
+          message: 'cloneChat: no message source-m9 in chat source',
+        });
+        expect(await store.getChats('project-2')).toEqual([]);
       });
-      const msg2 = createTestMessage({
-        id: 'msg-2',
-        timestamp: new Date('2024-01-02'),
-        content: { type: 'text', content: 'Second message' },
+
+      it('copies the messages before the cut and derives the agy lineage by the rule, for every source state and cut', async () => {
+        // Which turns anchor or block doesn't depend on where the current
+        // session comes from, so the long transcript runs on the live session
+        // only; without agy lineage the transcript can't matter at all.
+        const transcriptsFor = (fields: Partial<Chat>) =>
+          fields.agySessionId
+            ? Object.keys(transcripts)
+            : fields.agyForkFromSessionId
+              ? ['stamped', 'legacy', 'stamped, then legacy']
+              : ['stamped, then legacy'];
+        // Keyed by case label, compared once: a mismatch names every case it hits
+        const observed: Record<string, unknown> = {};
+        const expected: Record<string, unknown> = {};
+        let seeded = 0;
+        for (const [stateLabel, fields] of Object.entries(sourceStates)) {
+          for (const transcriptLabel of transcriptsFor(fields)) {
+            const tokens = transcripts[transcriptLabel];
+            const store = new UnifiedStorage(createRowStore(), plainEncryption);
+            const source = createTestChat({ id: `source-${++seeded}`, name: 'Source', ...fields });
+            await store.saveChat(source);
+            const messages = tokens.map((token, i) => messageFor(source.id, token, i));
+            for (const message of messages) await store.saveMessage(source.id, message);
+            const storedSource = (await store.getChat(source.id))!;
+
+            for (let kept = 0; kept <= tokens.length; kept++) {
+              const upTo = kept < tokens.length ? messages[kept].id : undefined;
+              const label = `${stateLabel} / ${transcriptLabel} / ${upTo ? `cut before #${kept}` : 'tip'}`;
+              const returned = (await store.cloneChat(source.id, 'project-2', upTo))!;
+              const clone = (await store.getChat(returned.id))!;
+              const copied = await store.getMessages(clone.id);
+              const lineage = expectedLineage(storedSource, tokens, kept);
+              const lastAssistant = tokens.slice(0, kept).findLastIndex(token => token !== 'u');
+
+              observed[label] = {
+                lineage: lineageOf(clone),
+                returnedLineage: lineageOf(returned),
+                isNew: returned.id !== source.id,
+                projectId: clone.projectId,
+                name: clone.name,
+                isForked: clone.isForked,
+                forkedFromChatId: clone.forkedFromChatId,
+                forkedFromMessageId: clone.forkedFromMessageId,
+                messageCount: clone.messageCount,
+                contextWindowUsage: clone.contextWindowUsage,
+                copied: copied.map(m => m.content.content),
+                copiesHaveNewIds: copied.every(m => !m.id.startsWith('source-')),
+                forkedAtLastCopy: clone.forkedAtMessageId === copied.at(-1)?.id,
+              };
+              expected[label] = {
+                lineage,
+                returnedLineage: lineage,
+                isNew: true,
+                projectId: 'project-2',
+                name: 'Source',
+                isForked: true,
+                forkedFromChatId: source.id,
+                forkedFromMessageId: upTo,
+                messageCount: kept,
+                contextWindowUsage: lastAssistant < 0 ? 0 : 100 + lastAssistant,
+                copied: messages.slice(0, kept).map(m => m.content.content),
+                copiesHaveNewIds: true,
+                forkedAtLastCopy: true,
+              };
+            }
+            const sourceLabel = `${stateLabel} / ${transcriptLabel} / source row`;
+            observed[sourceLabel] = lineageOf((await store.getChat(source.id))!);
+            expected[sourceLabel] = lineageOf(storedSource);
+          }
+        }
+        expect(observed).toEqual(expected);
       });
-      const msg3 = createTestMessage({
-        id: 'msg-3',
-        timestamp: new Date('2024-01-03'),
-        content: { type: 'text', content: 'Third message' },
-      });
-
-      await storage.saveChat(chat);
-      await storage.saveMessage(chat.id, msg1);
-      await storage.saveMessage(chat.id, msg2);
-      await storage.saveMessage(chat.id, msg3);
-
-      // Clone up to (but not including) msg-2, so should only copy msg-1
-      const cloned = await storage.cloneChat(chat.id, 'project-2', 'msg-2');
-
-      expect(cloned).not.toBeNull();
-      const messages = await storage.getMessages(cloned!.id);
-      // Should have exactly 1 message (msg-1 only, with new ID but same content)
-      expect(messages.length).toBe(1);
-      expect(messages[0].content.content).toBe('First message');
-      // The fork counts its own messages, not the source's
-      expect(cloned!.messageCount).toBe(1);
-    });
-
-    it('tip-cloning an agy chat preserves the model and sets agyForkFromSessionId', async () => {
-      const chat = createTestChat({
-        agySessionId: 'agy-sess',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash-low',
-      });
-      await storage.saveChat(chat);
-      await storage.saveMessage(chat.id, createTestMessage());
-
-      const cloned = await storage.cloneChat(chat.id, chat.projectId);
-
-      expect(cloned).toMatchObject({
-        agyForkFromSessionId: 'agy-sess',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash-low',
-      });
-      expect(cloned!.agySessionId).toBeUndefined();
-      expect(cloned!.agyUnavailable).toBeUndefined();
-      const stored = await storage.getChat(cloned!.id);
-      expect(stored!.agySessionId).toBeUndefined();
-      expect(stored!.agyForkFromSessionId).toBe('agy-sess');
-      expect(stored!.agyUnavailable).toBeUndefined();
-      // The source keeps its session.
-      expect((await storage.getChat(chat.id))!.agySessionId).toBe('agy-sess');
-    });
-
-    it('tip-cloning an un-sent lazy-forked agy chat forwards agyForkFromSessionId', async () => {
-      const chat = createTestChat({
-        id: 'lazy-clone',
-        agyForkFromSessionId: 'agy-root',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash',
-      });
-      await storage.saveChat(chat);
-      await storage.saveMessage(chat.id, createTestMessage());
-
-      const again = await storage.cloneChat(chat.id, chat.projectId);
-
-      expect(again).toMatchObject({
-        agyForkFromSessionId: 'agy-root',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash',
-      });
-      expect(again!.agySessionId).toBeUndefined();
-      expect(again!.agyUnavailable).toBeUndefined();
-    });
-
-    it('mid-history forking an agy chat drops the session/model and sets agyUnavailable', async () => {
-      const chat = createTestChat({
-        id: 'agy-mid-fork',
-        agySessionId: 'agy-sess',
-        apiDefinitionId: 'api_agy',
-        modelId: 'gemini-3.8-flash-low',
-      });
-      await storage.saveChat(chat);
-      await storage.saveMessage(
-        chat.id,
-        createTestMessage({ id: 'msg-1', timestamp: new Date('2024-01-01') })
-      );
-      await storage.saveMessage(
-        chat.id,
-        createTestMessage({ id: 'msg-2', timestamp: new Date('2024-01-02') })
-      );
-
-      const forked = await storage.cloneChat(chat.id, chat.projectId, 'msg-2');
-
-      expect(forked).toMatchObject({ agyUnavailable: true, apiDefinitionId: null, modelId: null });
-      expect(forked!.agySessionId).toBeUndefined();
-      expect(forked!.agyForkFromSessionId).toBeUndefined();
-      const stored = await storage.getChat(forked!.id);
-      expect(stored!.agyUnavailable).toBe(true);
-      expect(stored!.agySessionId).toBeUndefined();
-      expect(stored!.agyForkFromSessionId).toBeUndefined();
-      // The source keeps its session.
-      expect((await storage.getChat(chat.id))!.agySessionId).toBe('agy-sess');
-    });
-
-    it('keeps the bar on a clone of a clone, and the model on a non-agy chat', async () => {
-      const barred = createTestChat({ id: 'barred', agyUnavailable: true, modelId: 'gpt-x' });
-      await storage.saveChat(barred);
-      const again = await storage.cloneChat(barred.id, barred.projectId);
-      expect(again).toMatchObject({ agyUnavailable: true, modelId: 'gpt-x' });
     });
   });
 
@@ -660,108 +807,110 @@ describe('UnifiedStorage', () => {
       await expect(storage.patchProject('nope', { name: 'x' })).rejects.toThrow(/not found/);
     });
 
-    it('concurrent disjoint patches on the same chat do not lose each other', async () => {
-      // Fire both without awaiting between — the per-record lock must serialize
-      // the read-merge-write so neither field is dropped. Without it this is a
-      // classic lost-update (last write wins on the whole row).
-      await Promise.all([
-        storage.patchChat('test-chat-1', { name: 'Renamed' }),
-        storage.patchChat('test-chat-1', { summary: 'A summary' }),
-      ]);
+    describe.each([
+      ['the adapter alone', (inner: StorageAdapter): StorageAdapter => inner],
+      [
+        'CachedStorageAdapter',
+        (inner: StorageAdapter): StorageAdapter => new CachedStorageAdapter(inner),
+      ],
+    ])('read-modify-writes over %s', (_stackLabel, wrap) => {
+      let inner: ReturnType<typeof createMockAdapter>;
+      let stacked: UnifiedStorage;
 
-      const reloaded = await storage.getChat('test-chat-1');
-      expect(reloaded?.name).toBe('Renamed');
-      expect(reloaded?.summary).toBe('A summary');
-    });
-
-    it('concurrent disjoint patches on the same project do not lose each other', async () => {
-      await Promise.all([
-        storage.patchProject('test-project-1', { systemPrompt: 'edited' }),
-        storage.patchProject('test-project-1', {}, { touch: true }),
-      ]);
-
-      const reloaded = await storage.getProject('test-project-1');
-      expect(reloaded?.systemPrompt).toBe('edited');
-    });
-
-    it('updatePinnedChats shares the project lock, skips no-op writes and drops an empty list', async () => {
-      const lastUsedAt = (await storage.getProject('test-project-1'))!.lastUsedAt;
-      await Promise.all([
-        storage.patchProject('test-project-1', { systemPrompt: 'edited' }),
-        storage.updatePinnedChats('test-project-1', ids => ['c1', ...ids]),
-        storage.updatePinnedChats('test-project-1', ids => ['c2', ...ids]),
-      ]);
-
-      const reloaded = await storage.getProject('test-project-1');
-      expect(reloaded?.systemPrompt).toBe('edited');
-      expect(reloaded?.pinnedChatIds).toEqual(['c2', 'c1']);
-      expect(reloaded?.lastUsedAt).toEqual(lastUsedAt);
-
-      adapter.save.mockClear();
-      const unchanged = await storage.updatePinnedChats('test-project-1', ids => ids);
-      expect(unchanged.pinnedChatIds).toEqual(['c2', 'c1']);
-      expect(adapter.save).not.toHaveBeenCalled();
-
-      const emptied = await storage.updatePinnedChats('test-project-1', () => []);
-      expect(emptied).not.toHaveProperty('pinnedChatIds');
-      expect(await storage.getProject('test-project-1')).not.toHaveProperty('pinnedChatIds');
-
-      await expect(storage.updatePinnedChats('nope', ids => ids)).rejects.toMatchObject({
-        code: 'PROJECT_NOT_FOUND',
-      });
-    });
-
-    it('composes with CachedStorageAdapter — invalidation + lock prevent stale-read clobber', async () => {
-      const cachedStorage = new UnifiedStorage(
-        new CachedStorageAdapter(createMockAdapter() as unknown as StorageAdapter),
-        mockEncryption as unknown as EncryptionCore
-      );
-      await cachedStorage.initialize();
-      await cachedStorage.saveProject(createTestProject());
-      await cachedStorage.saveChat(createTestChat({ name: 'Original' }));
-      // Prime the get-cache so a stale cached read would be observable if the
-      // patch didn't read fresh under the lock.
-      await cachedStorage.getChat('test-chat-1');
-
-      await Promise.all([
-        cachedStorage.patchChat('test-chat-1', { name: 'Renamed' }),
-        cachedStorage.patchChat('test-chat-1', { summary: 'S' }),
-      ]);
-
-      const reloaded = await cachedStorage.getChat('test-chat-1');
-      expect(reloaded?.name).toBe('Renamed');
-      expect(reloaded?.summary).toBe('S');
-    });
-
-    it('composes with CachedStorageAdapter — an unlocked read overlapping a pin write leaves no stale row behind', async () => {
-      const inner = createMockAdapter();
-      const cachedStorage = new UnifiedStorage(
-        new CachedStorageAdapter(inner as unknown as StorageAdapter),
-        mockEncryption as unknown as EncryptionCore
-      );
-      await cachedStorage.initialize();
-      await cachedStorage.saveProject(createTestProject());
-
-      // A slow backend: the read sees the row as it was when the request went
-      // out, and its answer arrives after the pin was written
-      const readNow = inner.get.getMockImplementation()!;
-      let answerRead!: () => void;
-      const readAnswered = new Promise<void>(resolve => {
-        answerRead = resolve;
-      });
-      inner.get.mockImplementationOnce(async (table: string, id: string) => {
-        const row = await readNow(table, id);
-        await readAnswered;
-        return row;
+      beforeEach(async () => {
+        inner = createMockAdapter();
+        stacked = new UnifiedStorage(
+          wrap(inner as unknown as StorageAdapter),
+          mockEncryption as unknown as EncryptionCore
+        );
+        await stacked.initialize();
+        await stacked.saveProject(createTestProject());
+        await stacked.saveChat(createTestChat({ name: 'Original' }));
       });
 
-      const unlockedRead = cachedStorage.getProject('test-project-1');
-      await cachedStorage.updatePinnedChats('test-project-1', ids => ['A', ...ids]);
-      answerRead();
-      expect((await unlockedRead)?.pinnedChatIds).toBeUndefined();
+      it('keeps every concurrent patch and pin, past a cached read and a slow unlocked one', async () => {
+        // A slow backend: the read sees the row as it was when the request went
+        // out, and its answer arrives after the pin was written
+        const readNow = inner.get.getMockImplementation()!;
+        let answerRead!: () => void;
+        const readAnswered = new Promise<void>(resolve => {
+          answerRead = resolve;
+        });
+        let slowReads = 0;
+        inner.get.mockImplementationOnce(async (table: string, id: string) => {
+          slowReads++;
+          const row = await readNow(table, id);
+          await readAnswered;
+          return row;
+        });
+        const unlockedRead = stacked.getProject('test-project-1');
+        await stacked.updatePinnedChats('test-project-1', ids => ['A', ...ids]);
+        answerRead();
+        expect((await unlockedRead)?.pinnedChatIds).toBeUndefined();
+        expect(slowReads, 'the unlocked read reached the backend').toBe(1);
+        await stacked.updatePinnedChats('test-project-1', ids => ['B', ...ids]);
+        expect((await stacked.getProject('test-project-1'))?.pinnedChatIds).toEqual(['B', 'A']);
 
-      await cachedStorage.updatePinnedChats('test-project-1', ids => ['B', ...ids]);
-      expect((await cachedStorage.getProject('test-project-1'))?.pinnedChatIds).toEqual(['B', 'A']);
+        // Pins share the settings lock and leave lastUsedAt at its seeded day,
+        // which no write here has touched yet (a bump would differ by years,
+        // not by a millisecond that may not have passed)
+        const seededLastUsedAt = createTestProject().lastUsedAt;
+        await Promise.all([
+          stacked.patchProject('test-project-1', { temperature: 0.9 }),
+          stacked.updatePinnedChats('test-project-1', ids => ['c1', ...ids]),
+          stacked.updatePinnedChats('test-project-1', ids => ['c2', ...ids]),
+        ]);
+        expect(await stacked.getProject('test-project-1')).toMatchObject({
+          temperature: 0.9,
+          pinnedChatIds: ['c2', 'c1', 'B', 'A'],
+          lastUsedAt: seededLastUsedAt,
+        });
+
+        // Fired without awaiting in between: without the per-record lock the
+        // last whole-row write wins. The read primes the cache, so a patch that
+        // trusted a stale cached row would show too.
+        await stacked.getChat('test-chat-1');
+        await Promise.all([
+          stacked.patchChat('test-chat-1', { name: 'Renamed' }),
+          stacked.patchChat('test-chat-1', { summary: 'A summary' }),
+          stacked.patchProject('test-project-1', { systemPrompt: 'edited' }),
+          stacked.patchProject('test-project-1', {}, { touch: true }),
+        ]);
+        expect(await stacked.getChat('test-chat-1')).toMatchObject({
+          name: 'Renamed',
+          summary: 'A summary',
+        });
+        const touched = (await stacked.getProject('test-project-1'))!;
+        expect(touched).toMatchObject({
+          systemPrompt: 'edited',
+          temperature: 0.9,
+          pinnedChatIds: ['c2', 'c1', 'B', 'A'],
+        });
+        expect(touched.lastUsedAt.getTime()).toBeGreaterThan(seededLastUsedAt.getTime());
+
+        inner.save.mockClear();
+        const unchanged = await stacked.updatePinnedChats('test-project-1', ids => ids);
+        expect(unchanged.pinnedChatIds).toEqual(['c2', 'c1', 'B', 'A']);
+        expect(inner.save).not.toHaveBeenCalled();
+        // mutate gets a copy, so editing it in place is still a change
+        await stacked.updatePinnedChats('test-project-1', ids => {
+          ids.splice(1, 1);
+          return ids;
+        });
+        expect((await stacked.getProject('test-project-1'))?.pinnedChatIds).toEqual([
+          'c2',
+          'B',
+          'A',
+        ]);
+
+        const emptied = await stacked.updatePinnedChats('test-project-1', () => []);
+        expect(emptied).not.toHaveProperty('pinnedChatIds');
+        expect(await stacked.getProject('test-project-1')).not.toHaveProperty('pinnedChatIds');
+
+        await expect(stacked.updatePinnedChats('nope', ids => ids)).rejects.toMatchObject({
+          code: 'PROJECT_NOT_FOUND',
+        });
+      });
     });
   });
 

@@ -641,24 +641,41 @@ export interface Chat {
    */
   claudeAgentProtectedSessionIds?: string[];
   /**
-   * agy (Antigravity CLI) session id. Set as soon as the first agy turn opens
-   * its session. agy owns that conversation and cannot rewind it, so a chat
-   * carrying this is append-only: no edit, rollback or retry. Tip clones and
-   * promoted minions carry `agyForkFromSessionId` instead — see `canUseAgy`.
+   * agy (Antigravity CLI) session id. Set as soon as an agy turn opens its
+   * session. agy can't truncate a session in place, so every rewind (edit,
+   * rollback, retry, clone at a message) unsets this and parks the session in
+   * `agyForkFromSessionId` for the next send to fork. See `canUseAgy` and
+   * `managedLoopRewind.ts`.
    */
   agySessionId?: string;
   /**
-   * Lazy fork source session id set on promoted agy minions and tip-cloned agy
-   * chats. Consumed on the first agy send via ACP `session/fork` and cleared
-   * once the new `agySessionId` arrives.
+   * Pending fork source: the session the next agy send forks through ACP
+   * `session/fork`, read only while `agySessionId` is unset. Written by tip
+   * clones, promoted minions and agy rewinds; consumed (cleared together with
+   * `agyForkFromMessageId`) once the new `agySessionId` arrives, after which
+   * the source is retired unless another record still names it.
    */
   agyForkFromSessionId?: string;
   /**
-   * Set on a chat mid-history forked out of an agy conversation (where earlier
-   * messages were dropped and ACP `session/fork` cannot rewind to the cut
-   * point). The clone has the transcript but agy never saw that truncated
-   * state, so the agy provider is off limits; any other provider continues
-   * from the stored messages.
+   * Where the pending fork of `agyForkFromSessionId` branches:
+   * - string: after the turn stamped with this `MessageMetadata.agyMessageId`
+   *   (per-turn fork, agy 1.5.28+). The id is valid only against
+   *   `agyForkFromSessionId`.
+   * - null: before the first turn. The next send opens a fresh session
+   *   (`session/new`) and `agyForkFromSessionId` is retired like any fork
+   *   source.
+   * - undefined: the whole session (tip clones and promotions of unstamped
+   *   legacy transcripts).
+   * `null` is a stored value. Clearing the field goes through `unset`, since
+   * the JSON wire drops undefined.
+   */
+  agyForkFromMessageId?: string | null;
+  /**
+   * Set on a chat cloned mid-history out of an agy conversation whose cut
+   * can't be expressed as a per-turn fork: complete agy turns from before agy
+   * turns were stamped sit after the last stamped one. agy never saw that
+   * truncated state, so the agy provider is off limits; any other provider
+   * continues from the stored messages.
    */
   agyUnavailable?: boolean;
 }
@@ -823,6 +840,15 @@ export interface MessageMetadata {
    * field existed; the client's send-time fallback resolves those.
    */
   claudeAgentSessionId?: string;
+  /**
+   * agy ACP `messageId` of the last message or thought chunk of the turn (a
+   * positional `step-N`). Stamped only on successful agy turns, never on
+   * aborted partials, failed turns or refusals. The id names a fork point in
+   * the owning row's current session (`agySessionId ?? agyForkFromSessionId`)
+   * and means nothing against any other session; a rewind writes it to
+   * `agyForkFromMessageId`.
+   */
+  agyMessageId?: string;
 }
 
 export interface Message<T> {
@@ -838,7 +864,9 @@ export interface Message<T> {
    * partial output for display only. Chats whose last message is `incomplete`
    * are locked from continuation until the user resolves the tail (delete
    * the message or roll back to a checkpoint). Enforced via
-   * `assertChatNotLockedByIncompleteTail()`.
+   * `assertChatNotLockedByIncompleteTail()`. Chats on providers that own the
+   * tool loop (claude-agent, agy) are also refused a plain follow-up after a
+   * stopped, failed or unanswered tail (`getManagedLoopFollowUpLock`).
    */
   incomplete?: boolean;
 }
@@ -1551,6 +1579,13 @@ export interface MinionChat {
   claudeAgentProtectedSessionIds?: string[];
   /** agy session id. Set on the first agy turn; see `Chat.agySessionId`. */
   agySessionId?: string;
+  /** Pending agy fork source; see `Chat.agyForkFromSessionId`. */
+  agyForkFromSessionId?: string;
+  /**
+   * Fork point of `agyForkFromSessionId`: string = after that turn, null =
+   * fresh session, undefined = whole session. See `Chat.agyForkFromMessageId`.
+   */
+  agyForkFromMessageId?: string | null;
   /**
    * Verify-hook rejection reason awaiting delivery (verifyFeedback tool option).
    * Appended to the next true-retry message so the model gets a corrective

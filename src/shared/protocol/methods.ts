@@ -182,6 +182,18 @@ export interface RunLoopParams {
    */
   injection?: CarriedInjection;
   /**
+   * `send` / `resend`: this send replaces an edited message. The client
+   * already truncated the chat and wrote the provider rewind, so the
+   * managed-loop follow-up guard (`CHAT_UNANSWERED_TAIL`) is skipped. Without
+   * it, a send on a claude-agent / agy chat whose tail was stopped, failed or
+   * got no reply is refused.
+   *
+   * `continue` and `retry` need no flag: on an unanswered human tail they
+   * first rewind the provider session to before that message (so it is sent
+   * once), and on a stopped or failed tail they are refused.
+   */
+  afterEdit?: boolean;
+  /**
    * Anchor message id for `retry`. The anchor and everything before it are
    * kept; messages strictly after the anchor are deleted from storage before
    * the loop runs.
@@ -400,9 +412,12 @@ export interface GremlinMethods {
     result: { ok: true };
     streams: never;
   };
-  /** Single-message delete used by minion chat trimming. */
+  /**
+   * Single-message delete used by minion chat trimming. With `minionChatId`
+   * it is refused (`CHAT_BUSY`) while that minion chat may be running.
+   */
   deleteSingleMessage: {
-    params: { messageId: string };
+    params: { messageId: string; minionChatId?: string };
     result: { ok: true };
     streams: never;
   };
@@ -893,7 +908,10 @@ export interface GremlinMethods {
    * Start a new agentic loop on a chat. Returns the freshly minted `loopId`
    * one-shot, then streams `LoopEvent`s until the loop terminates with a
    * `stream_end` envelope. Rejects with `CHAT_INCOMPLETE_TAIL` if the chat's
-   * tail message is `incomplete`.
+   * tail message is `incomplete`, and with `CHAT_UNANSWERED_TAIL` on a
+   * claude-agent / agy chat whose last turn was stopped, failed or got no
+   * reply: for a plain `send` / `resend`, and for `continue` / `retry` on a
+   * stopped or failed tail (see `RunLoopParams.afterEdit`).
    *
    * Note: this stream-style runLoop is kept for the chat-view send path which
    * consumes events directly through `GremlinSession`. For the project-view
@@ -911,7 +929,8 @@ export interface GremlinMethods {
    * spawns a background driver that runs the agentic loop and broadcasts
    * `LoopEvent`s to any `attachChat` subscribers. Returns the `loopId`
    * immediately. Rejects synchronously with `CHAT_BUSY` /
-   * `CHAT_INCOMPLETE_TAIL` if the pre-flight checks fail.
+   * `CHAT_INCOMPLETE_TAIL` / `CHAT_UNANSWERED_TAIL` if the pre-flight checks
+   * fail.
    *
    * This is the "project view starts a chat" entry point: ProjectView calls
    * `startLoop` and then navigates; ChatView mounts and calls `attachChat`,

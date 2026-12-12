@@ -26,7 +26,7 @@ import {
   parseAgyUsage,
   resolveAgyModelId,
 } from '../agyClient';
-import { AgySessionPool } from '../agySessionPool';
+import { AgySessionPool, agyVersionAtLeast } from '../agySessionPool';
 import { AGY_EAGER_TOOL_META, AGY_HOOK_TOKEN_ENV, AGY_HOOK_URL_ENV } from '../agyMcpEndpoint';
 import type { AgyChild } from '../agyAcpProcess';
 import { ClientSideToolRegistry } from '../../shared/services/tools/clientSideTools';
@@ -135,6 +135,7 @@ class FakeAgy extends EventEmitter implements AgyChild {
 const SID = 'sess-1';
 const INIT_RESULT = {
   protocolVersion: 1,
+  agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
   agentCapabilities: {
     promptCapabilities: { image: true, audio: false, embeddedContext: true },
     sessionCapabilities: { resume: {}, close: {}, fork: {} },
@@ -148,24 +149,27 @@ function scripted(
   opts: {
     newSessionId?: () => string;
     promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
+    /** Replaces `INIT_RESULT.agentInfo`; `null` drops it. */
+    agentInfo?: Record<string, unknown> | null;
+    sessionCapabilities?: Record<string, unknown>;
   } = {}
 ): Handler {
   return (request, agy) => {
     switch (request.method) {
-      case 'initialize':
-        agy.reply(
-          request,
-          opts.promptCapabilities
-            ? {
-                ...INIT_RESULT,
-                agentCapabilities: {
-                  ...INIT_RESULT.agentCapabilities,
-                  promptCapabilities: opts.promptCapabilities,
-                },
-              }
-            : INIT_RESULT
-        );
+      case 'initialize': {
+        const { agentInfo: defaultAgentInfo, ...initRest } = INIT_RESULT;
+        const agentInfo = opts.agentInfo === undefined ? defaultAgentInfo : opts.agentInfo;
+        agy.reply(request, {
+          ...initRest,
+          ...(agentInfo ? { agentInfo } : {}),
+          agentCapabilities: {
+            ...INIT_RESULT.agentCapabilities,
+            ...(opts.promptCapabilities ? { promptCapabilities: opts.promptCapabilities } : {}),
+            ...(opts.sessionCapabilities ? { sessionCapabilities: opts.sessionCapabilities } : {}),
+          },
+        });
         break;
+      }
       case 'session/new':
         agy.reply(request, { sessionId: opts.newSessionId ? opts.newSessionId() : SID });
         break;
@@ -343,42 +347,56 @@ function makeHarness(
   return { client, children, dir };
 }
 
-async function runTurn(
+interface TurnOptions {
+  text?: string;
+  sessionId?: string;
+  forkFromSessionId?: string;
+  forkFromMessageId?: string | null;
+  systemPrompt?: string;
+  signal?: AbortSignal;
+  apiDef?: APIDefinition;
+  model?: string;
+  enableReasoning?: boolean;
+  effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+  message?: Message<unknown>;
+  enabledTools?: string[];
+  toolContext?: ToolContext;
+  webSearch?: boolean;
+}
+
+function startTurn(
   client: AgyClient,
-  opts: {
-    text?: string;
-    sessionId?: string;
-    forkFromSessionId?: string;
-    systemPrompt?: string;
-    signal?: AbortSignal;
-    apiDef?: APIDefinition;
-    model?: string;
-    enableReasoning?: boolean;
-    effort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
-    message?: Message<unknown>;
-    enabledTools?: string[];
-    toolContext?: ToolContext;
-    webSearch?: boolean;
-  } = {}
-): Promise<{ chunks: StreamChunk[]; result: StreamResult<unknown> }> {
-  const stream = client.sendMessageStream(
+  opts: TurnOptions = {}
+): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown> {
+  const options: Parameters<AgyClient['sendMessageStream']>[3] & {
+    agyForkFromMessageId?: string | null;
+  } = {
+    maxTokens: 0,
+    enableReasoning: opts.enableReasoning ?? true,
+    reasoningBudgetTokens: 0,
+    signal: opts.signal ?? new AbortController().signal,
+    systemPrompt: opts.systemPrompt,
+    agySessionId: opts.sessionId,
+    agyForkFromSessionId: opts.forkFromSessionId,
+    agyForkFromMessageId: opts.forkFromMessageId,
+    reasoningEffort: opts.effort,
+    enabledTools: opts.enabledTools,
+    toolContext: opts.toolContext,
+    webSearchEnabled: opts.webSearch,
+  };
+  return client.sendMessageStream(
     [opts.message ?? userMessage(opts.text ?? 'hello')],
     opts.model ?? 'model-a',
     opts.apiDef ?? makeApiDef(),
-    {
-      maxTokens: 0,
-      enableReasoning: opts.enableReasoning ?? true,
-      reasoningBudgetTokens: 0,
-      signal: opts.signal ?? new AbortController().signal,
-      systemPrompt: opts.systemPrompt,
-      agySessionId: opts.sessionId,
-      agyForkFromSessionId: opts.forkFromSessionId,
-      reasoningEffort: opts.effort,
-      enabledTools: opts.enabledTools,
-      toolContext: opts.toolContext,
-      webSearchEnabled: opts.webSearch,
-    }
+    options
   );
+}
+
+async function runTurn(
+  client: AgyClient,
+  opts: TurnOptions = {}
+): Promise<{ chunks: StreamChunk[]; result: StreamResult<unknown> }> {
+  const stream = startTurn(client, opts);
   const chunks: StreamChunk[] = [];
   let next = await stream.next();
   while (!next.done) {
@@ -683,12 +701,6 @@ describe('AgyClient', () => {
     ]);
   });
 
-  it('omits the system prompt meta when there is nothing to append', async () => {
-    const { client, children } = makeHarness(scripted(simpleReply));
-    await runTurn(client);
-    expect(children[0].find('session/new')!.params).not.toHaveProperty('_meta');
-  });
-
   it('wraps thinking and text in start/end pairs, splits usage, and reports contextWindow and servedModel', async () => {
     const { client } = makeHarness(
       scripted((request, agy) => {
@@ -807,14 +819,6 @@ describe('AgyClient', () => {
     });
   });
 
-  it('resumes a stored session in a new process when none is live', async () => {
-    const { client, children } = makeHarness(scripted(simpleReply));
-    const { chunks } = await runTurn(client, { sessionId: 'stored-session' });
-    expect(children[0].methods()).toContain('session/resume');
-    expect(children[0].methods()).not.toContain('session/new');
-    expect(chunks[0]).toEqual({ type: 'agy_session', sessionId: 'stored-session' });
-  });
-
   it('closes an idle process with session/close after the timeout and resumes on the next turn', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const { client, children } = makeHarness(scripted(simpleReply), { idleTimeoutMs: 5000 });
@@ -854,47 +858,206 @@ describe('AgyClient', () => {
     expect(children[0].killed).toBe(false);
   });
 
-  it('forks a session via ACP session/fork and emits the forked sessionId', async () => {
-    const { client, children } = makeHarness(
-      scripted(simpleReply, { newSessionId: () => 'forked-99' })
+  it('opens each kind of session with its ACP request and reports the session first', async () => {
+    let opened = 0;
+    const { client, children, dir } = makeHarness(
+      scripted(simpleReply, { newSessionId: () => `opened-${++opened}` })
     );
-    const { chunks, result } = await runTurn(client, {
-      forkFromSessionId: 'source-1',
-      systemPrompt: 'Forked prompt',
-      model: 'flash',
-      effort: 'low',
-    });
-    expect(result.error).toBeUndefined();
-    expect(children[0].methods()).toEqual([
-      'initialize',
-      'session/fork',
-      'session/set_model',
-      'session/prompt',
-    ]);
-    expect(children[0].find('session/fork')!.params).toMatchObject({
-      sessionId: 'source-1',
-      mcpServers: [],
-      _meta: { antigravity: { systemPrompt: { append: 'Forked prompt' } } },
-    });
-    expect(children[0].find('session/set_model')!.params).toEqual({
-      sessionId: 'forked-99',
-      modelId: 'flash-low',
-    });
-    expect(chunks[0]).toEqual({ type: 'agy_session', sessionId: 'forked-99' });
+    // Ids are unique per case, so every case opens its own process.
+    let caseIndex = 0;
+    const REQUESTS: Record<string, (n: number) => TurnOptions> = {
+      'a new chat': () => ({}),
+      'a stored session': n => ({ sessionId: `stored-${n}` }),
+      'a whole-session fork': n => ({ forkFromSessionId: `source-${n}` }),
+      'a fork after a turn': n => ({
+        forkFromSessionId: `source-${n}`,
+        forkFromMessageId: 'step-3',
+      }),
+      'a fresh-session rewind': n => ({
+        forkFromSessionId: `source-${n}`,
+        forkFromMessageId: null,
+      }),
+      'a live session with stale fork fields': n => ({
+        sessionId: `stored-${n}`,
+        forkFromSessionId: `source-${n}`,
+        forkFromMessageId: 'step-3',
+      }),
+    };
+
+    for (const [requestLabel, requestFor] of Object.entries(REQUESTS)) {
+      for (const systemPrompt of [undefined, 'Be terse.']) {
+        const request = requestFor(++caseIndex);
+        const openedBefore = opened;
+        const { chunks, result } = await runTurn(client, { ...request, systemPrompt });
+        const agy = children.at(-1)!;
+
+        // A live session id wins over fork fields; a fork needs a source and a
+        // fork point other than "fresh session" (null).
+        const method = request.sessionId
+          ? 'session/resume'
+          : request.forkFromSessionId && request.forkFromMessageId !== null
+            ? 'session/fork'
+            : 'session/new';
+        const sessionId = request.sessionId ?? `opened-${openedBefore + 1}`;
+        const meta = {
+          ...(systemPrompt ? { antigravity: { systemPrompt: { append: systemPrompt } } } : {}),
+          ...(method === 'session/fork' && request.forkFromMessageId
+            ? { jetbrains: { air: { fork: { messageId: request.forkFromMessageId } } } }
+            : {}),
+        };
+        expect
+          .soft(
+            {
+              processes: children.length,
+              methods: agy.methods(),
+              open: agy.find(method)?.params,
+              model: agy.find('session/set_model')?.params,
+              first: chunks[0],
+              error: result.error,
+              text: result.textContent,
+            },
+            `${requestLabel}${systemPrompt ? ' with a system prompt' : ''}`
+          )
+          .toEqual({
+            processes: caseIndex,
+            methods: ['initialize', method, 'session/set_model', 'session/prompt'],
+            open: {
+              cwd: path.join(dir, 'workspace'),
+              mcpServers: [],
+              ...(method === 'session/resume' ? { sessionId: request.sessionId } : {}),
+              ...(method === 'session/fork' ? { sessionId: request.forkFromSessionId } : {}),
+              ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
+            },
+            model: { sessionId, modelId: 'model-a' },
+            first: { type: 'agy_session', sessionId },
+            error: undefined,
+            text: 'hi',
+          });
+      }
+    }
   });
 
-  it('rejects session/fork with a clear error when agy does not advertise fork capability', async () => {
-    const { client, children } = makeHarness((request, agy) => {
-      if (request.method === 'initialize') {
-        agy.reply(request, { protocolVersion: 1, agentCapabilities: {} });
-      } else {
-        scripted(simpleReply)(request, agy);
+  it('forks at a message only on agy 1.5.28 or newer, and whole sessions on any agy that forks', async () => {
+    // 1.5.28 and 1.5.27 pin the gate's minimum; agyVersionAtLeast's own table
+    // covers how versions compare.
+    const AGENTS: {
+      label: string;
+      agentInfo: Record<string, unknown> | null;
+      canFork?: false;
+      /** The version the refusal names; undefined when a per-turn fork works. */
+      tooOld?: string;
+    }[] = [
+      { label: 'agy 1.5.28', agentInfo: { name: 'Antigravity ACP Server', version: '1.5.28' } },
+      { label: 'agy 1.5.27', agentInfo: { version: '1.5.27' }, tooOld: '1.5.27' },
+      { label: 'agy without agentInfo', agentInfo: null, tooOld: 'unknown' },
+      { label: 'agy without session/fork', agentInfo: { version: '1.5.22' }, canFork: false },
+    ];
+    let agent = AGENTS[0];
+    let forked = 0;
+    const { client, children } = makeHarness((request, agy) =>
+      scripted(simpleReply, {
+        agentInfo: agent.agentInfo,
+        sessionCapabilities: agent.canFork === false ? { resume: {}, close: {} } : undefined,
+        newSessionId: () => `forked-${++forked}`,
+      })(request, agy)
+    );
+
+    let caseIndex = 0;
+    for (agent of AGENTS) {
+      for (const forkFromMessageId of ['step-3', undefined]) {
+        const source = `source-${++caseIndex}`;
+        const { chunks, result } = await runTurn(client, {
+          forkFromSessionId: source,
+          forkFromMessageId,
+        });
+        const agy = children.at(-1)!;
+        const refusal =
+          agent.canFork === false
+            ? 'agy: agy 1.5.23 or newer is required to fork an agy session (ACP session/fork is not supported)'
+            : forkFromMessageId && agent.tooOld
+              ? `agy: agy 1.5.28 or newer is required to roll back or fork an agy chat at a message (found ${agent.tooOld}). Run \`agy update\`.`
+              : undefined;
+        expect
+          .soft(
+            {
+              error: result.error?.message,
+              // A refused fork reports no session, and nothing else either.
+              first: chunks[0],
+              forkedFrom: agy.find('session/fork')?.params.sessionId,
+              killed: agy.killed,
+            },
+            `${agent.label}, ${forkFromMessageId ? 'fork at a message' : 'whole-session fork'}`
+          )
+          .toEqual(
+            refusal
+              ? { error: refusal, first: undefined, forkedFrom: undefined, killed: true }
+              : {
+                  error: undefined,
+                  first: { type: 'agy_session', sessionId: `forked-${forked}` },
+                  forkedFrom: source,
+                  killed: false,
+                }
+          );
       }
+    }
+  });
+
+  it('maps an unknown fork message id to a clear error', async () => {
+    const { client } = makeHarness((request, agy) => {
+      if (request.method === 'session/fork') agy.fail(request, -32602, 'message not found');
+      else scripted(simpleReply)(request, agy);
     });
-    const { chunks, result } = await runTurn(client, { forkFromSessionId: 'source-1' });
-    expect(chunks).toEqual([]);
-    expect(result.error?.message).toMatch(/1\.5\.23/);
-    expect(children[0].killed).toBe(true);
+    const { result } = await runTurn(client, {
+      forkFromSessionId: 'source-1',
+      forkFromMessageId: 'step-7',
+    });
+    expect(result.error?.message).toBe(
+      'agy: agy has no message step-7 in session source-1 to fork at: message not found'
+    );
+  });
+
+  it('waits for a cancelling fork source to settle before forking it, leaving its process alone', async () => {
+    const controller = new AbortController();
+    const cancelReceived = createDeferred<() => void>();
+    let pendingPrompt: RpcRequest | undefined;
+    const { client, children } = makeHarness((request, agy) => {
+      if (request.method === 'session/cancel') {
+        cancelReceived.resolve(() => agy.reply(pendingPrompt!, { stopReason: 'cancelled' }));
+        return;
+      }
+      scripted(
+        (prompt, self) => {
+          if (pendingPrompt) return simpleReply(prompt, self);
+          pendingPrompt = prompt;
+          self.update(SID, {
+            sessionUpdate: 'agent_message_chunk',
+            messageId: 'step-1',
+            content: { type: 'text', text: 'partial' },
+          });
+          setImmediate(() => controller.abort());
+        },
+        { newSessionId: () => (children.length === 1 ? SID : 'forked-1') }
+      )(request, agy);
+    });
+
+    const stopped = runTurn(client, { signal: controller.signal });
+    const releaseCancel = await cancelReceived.promise;
+
+    const forkTurn = runTurn(client, { forkFromSessionId: SID, forkFromMessageId: 'step-0' });
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(children).toHaveLength(1);
+
+    releaseCancel();
+    const [first, forked] = await Promise.all([stopped, forkTurn]);
+    expect(first.result.stopReason).toBe('cancelled');
+    expect(forked.result.error).toBeUndefined();
+    expect(children).toHaveLength(2);
+    expect(children[1].find('session/fork')!.params).toMatchObject({
+      sessionId: SID,
+      _meta: { jetbrains: { air: { fork: { messageId: 'step-0' } } } },
+    });
+    expect(children[0].killed).toBe(false);
   });
 
   it('never evicts a busy session at maxProcesses', async () => {
@@ -1016,6 +1179,7 @@ describe('AgyClient', () => {
         pendingPrompt = prompt;
         self.update(SID, {
           sessionUpdate: 'agent_message_chunk',
+          messageId: 'step-1',
           content: { type: 'text', text: 'partial' },
         });
         setImmediate(() => controller.abort());
@@ -1026,6 +1190,8 @@ describe('AgyClient', () => {
     expect(children[0].find('session/cancel')!.params).toEqual({ sessionId: SID });
     expect(result.stopReason).toBe('cancelled');
     expect(result.textContent).toBe('partial');
+    // agy dropped the partial reply, so its step is no fork point.
+    expect(result.providerExtra).toBeUndefined();
     expect(children[0].killed).toBe(false);
 
     const second = await runTurn(client, { sessionId: SID });
@@ -1076,29 +1242,106 @@ describe('AgyClient', () => {
     });
   });
 
-  it('reports a refusal as an error', async () => {
-    const { client } = makeHarness(
-      scripted((request, agy) => agy.reply(request, { stopReason: 'refusal' }))
-    );
-    const { result } = await runTurn(client);
-    expect(result.error?.message).toMatch(/refused the turn/);
-  });
+  it('reports how each turn ended on one process, stamping only a finished turn', async () => {
+    const chunk = (messageId: string, text: string) => ({
+      sessionUpdate: 'agent_message_chunk',
+      messageId,
+      content: { type: 'text', text },
+    });
+    const thought = (messageId: string, text: string) => ({
+      sessionUpdate: 'agent_thought_chunk',
+      messageId,
+      content: { type: 'text', text },
+    });
+    // Each id rule gets the last word in one script, so breaking it changes the stamp.
+    const ENDINGS: Record<string, { script: Handler; expected: Record<string, unknown> }> = {
+      'finished, ids streamed': {
+        script: (request, agy) => {
+          agy.update(SID, thought('step-1', 'hmm'));
+          agy.update(SID, chunk('step-2', 'calling'));
+          // A chunk with no text still names its step.
+          agy.update(SID, chunk('step-4', ''));
+          // Only message and thought chunks name a fork point; an empty id names none.
+          agy.update(SID, { sessionUpdate: 'tool_call', toolCallId: 't1', messageId: 'step-9' });
+          agy.update(SID, { sessionUpdate: 'agent_message_chunk', messageId: '', content: {} });
+          agy.reply(request, { stopReason: 'end_turn' });
+        },
+        expected: { text: 'calling', providerExtra: { agyMessageId: 'step-4' } },
+      },
+      'finished on a thought': {
+        script: (request, agy) => {
+          agy.update(SID, chunk('step-1', 'calling'));
+          agy.update(SID, thought('step-2', 'done'));
+          agy.reply(request, { stopReason: 'end_turn' });
+        },
+        expected: { text: 'calling', providerExtra: { agyMessageId: 'step-2' } },
+      },
+      'finished, no ids streamed': {
+        script: simpleReply,
+        expected: { text: 'hi', providerExtra: undefined },
+      },
+      refused: {
+        script: (request, agy) => {
+          agy.update(SID, chunk('step-1', 'no'));
+          agy.reply(request, { stopReason: 'refusal' });
+        },
+        expected: {
+          error: expect.stringMatching(/refused the turn/),
+          text: 'no',
+          providerExtra: undefined,
+        },
+      },
+      'failed with a JSON-RPC error': {
+        script: (request, agy) => {
+          agy.update(SID, chunk('step-1', 'half'));
+          agy.fail(request, -32603, 'RESOURCE_EXHAUSTED (code 429): quota');
+        },
+        expected: {
+          error: 'agy: RESOURCE_EXHAUSTED (code 429): quota',
+          text: 'half',
+          providerExtra: undefined,
+        },
+      },
+      // agy keeps a cancelled turn's prompt but drops its reply.
+      'cancelled by agy': {
+        script: (request, agy) => {
+          agy.update(SID, chunk('step-1', 'partial'));
+          agy.reply(request, { stopReason: 'cancelled' });
+        },
+        expected: { stopReason: 'cancelled', text: 'partial', providerExtra: undefined },
+      },
+    };
+    let script: Handler = simpleReply;
+    const { client, children } = makeHarness(scripted((request, agy) => script(request, agy)));
+    const unclosed = (chunks: StreamChunk[], block: 'content' | 'thinking') =>
+      chunks.filter(c => c.type === `${block}.start`).length -
+      chunks.filter(c => c.type === `${block}.end`).length;
 
-  it('reports a JSON-RPC prompt error and keeps the partial text', async () => {
-    const { client, children } = makeHarness(
-      scripted((request, agy) => {
-        agy.update(SID, {
-          sessionUpdate: 'agent_message_chunk',
-          content: { type: 'text', text: 'half' },
+    for (const [label, ending] of Object.entries(ENDINGS)) {
+      script = ending.script;
+      const { chunks, result } = await runTurn(client, {
+        sessionId: children.length > 0 ? SID : undefined,
+      });
+      expect
+        .soft(
+          {
+            error: result.error?.message,
+            stopReason: result.stopReason,
+            text: result.textContent,
+            providerExtra: result.providerExtra,
+            unclosedBlocks: unclosed(chunks, 'content') + unclosed(chunks, 'thinking'),
+          },
+          label
+        )
+        .toEqual({
+          error: undefined,
+          stopReason: ending.expected.error ? undefined : 'end_turn',
+          unclosedBlocks: 0,
+          ...ending.expected,
         });
-        agy.fail(request, -32603, 'RESOURCE_EXHAUSTED (code 429): quota');
-      })
-    );
-    const { chunks, result } = await runTurn(client);
-    expect(result.error?.message).toBe('agy: RESOURCE_EXHAUSTED (code 429): quota');
-    expect(result.textContent).toBe('half');
-    expect(chunks.at(-1)).toEqual({ type: 'content.end' });
+    }
     // A failed turn doesn't cost the process.
+    expect(children).toHaveLength(1);
     expect(children[0].killed).toBe(false);
   });
 
@@ -1401,6 +1644,7 @@ describe('AgyClient', () => {
         });
         agy.update(SID, {
           sessionUpdate: 'agent_message_chunk',
+          messageId: 'step-1',
           content: { type: 'text', text: 'partial reply' },
         });
         await postHookEvent(agy, {
@@ -1416,6 +1660,7 @@ describe('AgyClient', () => {
     expect(result.error?.message).toBe('agy: QUOTA_EXHAUSTED: try again later');
     expect(result.textContent).toBe('partial reply');
     expect(result.thinkingContent).toBe('thinking...');
+    expect(result.providerExtra).toBeUndefined();
   });
 
   it('ignores Stop hook ERROR when ACP reports stopReason cancelled', async () => {
@@ -1480,28 +1725,109 @@ describe('AgyClient', () => {
     expect(typeof summary.fetchedAt).toBe('number');
   });
 
-  it('deleteProviderSession closes any live process and cleans up on disk, swallowing errors', async () => {
-    const deleted: [string, string][] = [];
-    const { client, children } = makeHarness(scripted(simpleReply), {
-      deleteSession: async (binary, sessionId) => {
-        deleted.push([binary, sessionId]);
-        if (sessionId === 'fail-me') throw new Error('disk busy');
-      },
+  it('hands the session back when the turn is aborted at its agy_session chunk', async () => {
+    const { client, children } = makeHarness(scripted(simpleReply));
+    const controller = new AbortController();
+    const abandoned = startTurn(client, { signal: controller.signal });
+    expect((await abandoned.next()).value).toEqual({ type: 'agy_session', sessionId: SID });
+    // The loop stops pulling here once the signal fires.
+    controller.abort();
+
+    const next = await runTurn(client, { sessionId: SID });
+    expect(next.result.textContent).toBe('hi');
+    expect(children).toHaveLength(1);
+    expect(children[0].methods().filter(method => method === 'session/prompt')).toHaveLength(1);
+
+    const resumed = await abandoned.next();
+    expect(resumed.done).toBe(true);
+    expect((resumed.value as StreamResult<unknown>).error?.message).toMatch(
+      /aborted before its prompt was sent/
+    );
+
+    // Already aborted on open: reported, released, never prompted.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const late = await runTurn(client, { sessionId: SID, signal: preAborted.signal });
+    expect(late.chunks).toEqual([{ type: 'agy_session', sessionId: SID }]);
+    expect(late.result.error?.message).toMatch(/aborted before its prompt was sent/);
+    expect((await runTurn(client, { sessionId: SID })).result.textContent).toBe('hi');
+    expect(children).toHaveLength(1);
+
+    // A consumer that closes the generator there (its own write failed)
+    // hands the session back too, with no abort.
+    const closed = startTurn(client, { sessionId: SID });
+    expect((await closed.next()).value).toEqual({ type: 'agy_session', sessionId: SID });
+    await closed.return(undefined as never);
+    expect((await runTurn(client, { sessionId: SID })).result.textContent).toBe('hi');
+    expect(children).toHaveLength(1);
+  });
+
+  it('deleteProviderSession spares a busy session unless forced, and cleans up best-effort', async () => {
+    const deleted: string[] = [];
+    const releases: Array<() => void> = [];
+    let prompted = createDeferred();
+    let seq = 0;
+    const { client, children } = makeHarness(
+      scripted(
+        (request, agy) => {
+          releases.push(() => simpleReply(request, agy));
+          prompted.resolve();
+        },
+        { newSessionId: () => `sess-${++seq}` }
+      ),
+      {
+        deleteSession: async (binary, sessionId) => {
+          deleted.push(`${binary} ${sessionId}`);
+          if (sessionId === 'fail-me') throw new Error('disk busy');
+        },
+      }
+    );
+    const apiDef = makeApiDef({ binaryPath: '/opt/agy' });
+    /** Start a turn and wait until agy holds its prompt. */
+    const holdTurn = async () => {
+      prompted = createDeferred();
+      const turn = runTurn(client, { apiDef });
+      await prompted.promise;
+      return { turn };
+    };
+    const afterDelete = async (sessionId: string, agy: FakeAgy, force?: boolean) => {
+      deleted.length = 0;
+      await client.deleteProviderSession(sessionId, force ? { force } : undefined);
+      return {
+        deleted: [...deleted],
+        closed: agy.find('session/close')?.params,
+        killed: agy.killed,
+      };
+    };
+
+    const first = await holdTurn();
+    expect.soft(await afterDelete('sess-1', children[0]), 'busy session').toEqual({
+      deleted: [],
+      closed: undefined,
+      killed: false,
     });
-    await runTurn(client, { apiDef: makeApiDef({ binaryPath: '/opt/agy' }) });
-    expect(children[0].killed).toBe(false);
 
-    await client.deleteProviderSession(SID);
-    expect(children[0].find('session/close')?.params).toEqual({ sessionId: SID });
-    expect(children[0].killed).toBe(true);
-    expect(deleted).toEqual([['/opt/agy', SID]]);
+    releases.shift()!();
+    expect((await first.turn).result.textContent).toBe('hi');
+    expect.soft(await afterDelete('sess-1', children[0]), 'idle session').toEqual({
+      deleted: ['/opt/agy sess-1'],
+      closed: { sessionId: 'sess-1' },
+      killed: true,
+    });
 
-    // Best-effort: errors from CLI cleanup do not throw.
-    await expect(client.deleteProviderSession('fail-me')).resolves.toBeUndefined();
-    expect(deleted).toEqual([
-      ['/opt/agy', SID],
-      ['/opt/agy', 'fail-me'],
-    ]);
+    // A forced delete comes from deleting the chat that runs the turn.
+    const second = await holdTurn();
+    expect.soft(await afterDelete('sess-2', children[1], true), 'busy session, forced').toEqual({
+      deleted: ['/opt/agy sess-2'],
+      closed: undefined,
+      killed: true,
+    });
+    expect((await second.turn).result.error).toBeDefined();
+
+    // No live process: the binary of the last turn, and a failed cleanup is swallowed.
+    expect.soft(await afterDelete('fail-me', children[1]), 'unknown session').toMatchObject({
+      deleted: ['/opt/agy fail-me'],
+    });
   });
 
   it('default deleteSession runs `conversations clean --yes` and swallows non-zero exit and missing binary', async () => {
@@ -1614,6 +1940,8 @@ describe('AgyClient', () => {
     const failed = await runTurn(client, { message });
     expect(failed.result.error?.message).toMatch(/does not accept image attachments/);
     expect(children[0].find('session/prompt')).toBeUndefined();
+    // The new session is reported before the gate, so the chat adopts it.
+    expect(failed.chunks).toEqual([{ type: 'agy_session', sessionId: SID }]);
 
     // The session went back to the pool: a text turn reuses the process.
     const { result } = await runTurn(client, { sessionId: SID });
@@ -1917,6 +2245,39 @@ describe('AgyClient', () => {
     await runTurn(client);
     client.dispose();
     expect(children[0].killed).toBe(true);
+  });
+});
+
+describe('agyVersionAtLeast', () => {
+  it('compares the leading x.y.z numerically and treats anything else as too old', () => {
+    const MIN = [1, 5, 28] as const;
+    // Every part one below and one above the minimum, a lower part outgrowing
+    // the minimum's, and multi-digit parts that a string compare would misorder.
+    const releases = [
+      [1, 5, 28],
+      [0, 5, 28],
+      [2, 5, 28],
+      [1, 4, 28],
+      [1, 6, 28],
+      [1, 5, 27],
+      [1, 5, 29],
+      [1, 4, 99],
+      [0, 9, 30],
+      [1, 5, 100],
+      [1, 10, 0],
+      [10, 0, 0],
+    ];
+    const score = ([major, minor, patch]: readonly number[]) =>
+      major * 1_000_000 + minor * 1_000 + patch;
+    for (const release of releases) {
+      const atLeast = score(release) >= score(MIN);
+      for (const version of [release.join('.'), `${release.join('.')}-rc.1`]) {
+        expect.soft(agyVersionAtLeast(version, MIN), version).toBe(atLeast);
+      }
+    }
+    for (const version of ['1.5', '', 'dev', 'v1.5.29', undefined, 15, null]) {
+      expect.soft(agyVersionAtLeast(version, MIN), String(version)).toBe(false);
+    }
   });
 });
 

@@ -164,13 +164,24 @@ export class GremlinSession {
    * the chat pubsub. The chat-view's active `attach()` subscription picks
    * up the live events. Resolves once the loop has been *started* — not
    * once it ends. Loop completion is signaled via the `loop_ended` event.
+   *
+   * `afterEdit` marks the send that replaces an edited message, after the
+   * caller truncated the chat (see `RunLoopParams.afterEdit`).
    */
   async send(
     content: string,
     attachments?: MessageAttachment[],
-    injection?: CarriedInjection
+    injection?: CarriedInjection,
+    options?: { afterEdit?: boolean }
   ): Promise<void> {
-    await this.startLoop({ chatId: this.chatId, mode: 'send', content, attachments, injection });
+    await this.startLoop({
+      chatId: this.chatId,
+      mode: 'send',
+      content,
+      attachments,
+      injection,
+      ...(options?.afterEdit ? { afterEdit: true } : {}),
+    });
   }
 
   /**

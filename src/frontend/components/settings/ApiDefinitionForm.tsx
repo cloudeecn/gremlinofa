@@ -214,12 +214,12 @@ function AgyFields({
     <>
       <div className="mb-4 rounded-lg border border-gray-200 bg-gray-50 p-3 text-xs text-gray-600">
         No API key. Runs the <code className="rounded bg-gray-100 px-1">agy</code> CLI on the server
-        host with whichever account it is signed in to. Server mode only. Tools, web search, file
-        attachments, and cloning or promoting minions (via{' '}
-        <code className="rounded bg-gray-100 px-1">agy</code> 1.5.23+{' '}
-        <code className="rounded bg-gray-100 px-1">session/fork</code>) work; mid-chat edits and
-        rollbacks remain disabled because <code className="rounded bg-gray-100 px-1">agy</code>{' '}
-        chats are append-only.
+        host with whichever account it is signed in to. Server mode only. Tools, web search and file
+        attachments work. Edits, rollbacks, and cloning or promoting minions fork the{' '}
+        <code className="rounded bg-gray-100 px-1">agy</code> session at a message, which needs{' '}
+        <code className="rounded bg-gray-100 px-1">agy</code> 1.5.28+. Replies stored before the app
+        stamped <code className="rounded bg-gray-100 px-1">agy</code> turns can't be edited or
+        rolled back past.
       </div>
       <label className={LABEL_CLASS}>agy Binary Path (Optional)</label>
       <input

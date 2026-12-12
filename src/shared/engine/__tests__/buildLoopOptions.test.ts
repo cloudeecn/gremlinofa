@@ -101,22 +101,26 @@ const build = (agentConfig?: ChatAgentConfig) => {
   ).then(options => ({ options, createVfsAdapter, getSystemPrompts, readFile }));
 };
 
+/** A settled promise as a plain value, so a table of cases checks synchronously. */
+const settle = <T>(promise: Promise<T>) =>
+  promise.then(
+    value => ({ value }),
+    (error: { code?: string; message?: string }) => ({
+      error: { code: error.code, message: error.message },
+    })
+  );
+
 describe('no chat agent config', () => {
-  it('produces the pre-feature options, project prompt and all', async () => {
-    const { options } = await build();
+  it('produces the pre-feature options, project prompt and all, without reading the VFS', async () => {
+    const { options, readFile } = await build();
     expect(options.systemPrompt).toBe('PROJECT PROMPT\n\nTOOL PROMPT');
     expect(options.enabledTools).toEqual(['memory', 'filesystem']);
     expect(options.namespace).toBeUndefined();
     expect(options.fileLineNumbers).toBeUndefined();
     expect(options.temperature).toBe(0.5);
     expect(options.maxTokens).toBe(2048);
-  });
-
-  it('reads no VFS files at all', async () => {
-    // The `'project'` branch must not touch the VFS: a chat that predates the
-    // feature should not gain a /minions/_global.md dependency. The resolver
-    // is never entered, so not even the adapter gets constructed.
-    const { readFile } = await build();
+    // A chat that predates the feature must not gain a /minions/_global.md
+    // dependency: the resolver is never entered.
     expect(readFile).not.toHaveBeenCalled();
   });
 
@@ -142,45 +146,50 @@ describe('no chat agent config', () => {
 });
 
 describe('systemPromptMode', () => {
-  it("'project' ignores the chat's prompt sources entirely", async () => {
-    const { options } = await build({
-      systemPromptMode: 'project',
-      persona: 'researcher',
-      systemPrompt: 'CHAT PROMPT',
-    });
-    expect(options.systemPrompt).toBe('PROJECT PROMPT\n\nTOOL PROMPT');
-  });
-
-  it('an absent mode defaults to project', async () => {
-    const { options } = await build({ systemPrompt: 'CHAT PROMPT' });
-    expect(options.systemPrompt).toBe('PROJECT PROMPT\n\nTOOL PROMPT');
-  });
-
-  it("'replace' drops the project prompt", async () => {
-    const { options } = await build({
-      systemPromptMode: 'replace',
-      systemPrompt: 'CHAT PROMPT',
-      prePersonaSystemPromptFile: '',
-    });
-    expect(options.systemPrompt).toBe('CHAT PROMPT\n\nTOOL PROMPT');
-  });
-
-  it("'append' keeps the project prompt first", async () => {
-    const { options } = await build({
-      systemPromptMode: 'append',
-      systemPrompt: 'CHAT PROMPT',
-      prePersonaSystemPromptFile: '',
-    });
-    expect(options.systemPrompt).toBe('PROJECT PROMPT\n\nCHAT PROMPT\n\nTOOL PROMPT');
-  });
-
-  it('resolves persona and prompt files from the VFS, tool prompts last', async () => {
-    const { options } = await build({
-      systemPromptMode: 'replace',
-      persona: 'researcher',
-      systemPromptFile: '/prompts/extra.md',
-    });
-    expect(options.systemPrompt).toBe('GLOBAL\n\nPERSONA TEXT\n\nEXTRA FILE\n\nTOOL PROMPT');
+  it('takes the chat layer into the prompt only as its mode says, tool prompts last', async () => {
+    const cases: [label: string, config: ChatAgentConfig, prompt: string][] = [
+      [
+        "'project' ignores the chat's prompt sources",
+        { systemPromptMode: 'project', persona: 'researcher', systemPrompt: 'CHAT PROMPT' },
+        'PROJECT PROMPT\n\nTOOL PROMPT',
+      ],
+      [
+        'an absent mode defaults to project',
+        { systemPrompt: 'CHAT PROMPT' },
+        'PROJECT PROMPT\n\nTOOL PROMPT',
+      ],
+      [
+        "'replace' drops the project prompt",
+        {
+          systemPromptMode: 'replace',
+          systemPrompt: 'CHAT PROMPT',
+          prePersonaSystemPromptFile: '',
+        },
+        'CHAT PROMPT\n\nTOOL PROMPT',
+      ],
+      [
+        "'append' keeps the project prompt first",
+        { systemPromptMode: 'append', systemPrompt: 'CHAT PROMPT', prePersonaSystemPromptFile: '' },
+        'PROJECT PROMPT\n\nCHAT PROMPT\n\nTOOL PROMPT',
+      ],
+      [
+        'persona and prompt files resolve from the VFS',
+        {
+          systemPromptMode: 'replace',
+          persona: 'researcher',
+          systemPromptFile: '/prompts/extra.md',
+        },
+        'GLOBAL\n\nPERSONA TEXT\n\nEXTRA FILE\n\nTOOL PROMPT',
+      ],
+    ];
+    for (const [label, config, prompt] of cases) {
+      const { options, readFile } = await build(config);
+      expect.soft(options.systemPrompt, label).toBe(prompt);
+      // 'project' mode never enters the resolver, so it gains no VFS dependency.
+      if ((config.systemPromptMode ?? 'project') === 'project') {
+        expect.soft(readFile, `${label}: VFS reads`).not.toHaveBeenCalled();
+      }
+    }
   });
 
   it('raises CHAT_AGENT_PROMPT_UNRESOLVED naming the path when a persona is missing', async () => {
@@ -260,27 +269,49 @@ describe('agy', () => {
     timestamp: new Date(1),
   });
 
-  it('advertises the chat tools with their prompts, and threads the session and fork ids', async () => {
+  it('advertises the chat tools and hands the stored session and fork point to the loop as is', async () => {
     const { deps, getSystemPrompts } = makeDeps();
-    const ctx = makeCtx();
-    ctx.apiDef = agyDef;
-    ctx.chat.agySessionId = 'agy-sess';
-    ctx.chat.agyForkFromSessionId = 'agy-parent';
-    const options = await buildAgenticLoopOptionsForContext(
-      deps,
-      ctx,
-      new AbortController().signal,
-      'loop_1'
-    );
-    expect(options.enabledTools).toEqual(['memory', 'filesystem']);
+    // A rewind parks the session as a fork source with a turn id, or null for
+    // a fresh session; clones and promotions leave the fork point undefined.
+    const rows: Partial<Chat>[] = [
+      { agySessionId: 'agy-sess', agyForkFromSessionId: 'agy-parent' },
+      { agyForkFromSessionId: 'agy-parent', agyForkFromMessageId: 'step-3' },
+      { agyForkFromSessionId: 'agy-parent', agyForkFromMessageId: null },
+      {},
+    ];
+    for (const row of rows) {
+      const ctx = makeCtx();
+      ctx.apiDef = agyDef;
+      Object.assign(ctx.chat, row);
+      const options = await buildAgenticLoopOptionsForContext(
+        deps,
+        ctx,
+        new AbortController().signal,
+        'loop_1'
+      );
+      const label = JSON.stringify(row);
+      expect.soft(options.enabledTools, label).toEqual(['memory', 'filesystem']);
+      expect
+        .soft(
+          {
+            agySessionId: options.agySessionId,
+            agyForkFromSessionId: options.agyForkFromSessionId,
+            agyForkFromMessageId: options.agyForkFromMessageId,
+          },
+          label
+        )
+        .toStrictEqual({
+          agySessionId: row.agySessionId,
+          agyForkFromSessionId: row.agyForkFromSessionId,
+          agyForkFromMessageId: row.agyForkFromMessageId,
+        });
+    }
     expect(getSystemPrompts).toHaveBeenCalledWith(
       'agy',
       ['memory', 'filesystem'],
       expect.anything(),
       {}
     );
-    expect(options.agySessionId).toBe('agy-sess');
-    expect(options.agyForkFromSessionId).toBe('agy-parent');
   });
 
   const storageFor = (chat: Partial<Chat>, def: APIDefinition, messages: Message<unknown>[] = []) =>
@@ -292,70 +323,139 @@ describe('agy', () => {
       getMessages: async () => messages,
     }) as unknown as UnifiedStorage;
 
-  it('refuses to run agy on a chat forked mid-history from an agy conversation', async () => {
-    await expect(
-      loadChatLoopContext(storageFor({ agyUnavailable: true }, agyDef), 'c1')
-    ).rejects.toMatchObject({ code: 'INVALID_PARAMS', message: expect.stringMatching(/agy/) });
-  });
-
-  it('lets a mid-history fork run on any other provider, and agy run its own chats', async () => {
-    await expect(
-      loadChatLoopContext(storageFor({ agyUnavailable: true }, apiDef), 'c1')
-    ).resolves.toMatchObject({ apiDef });
-    await expect(
-      loadChatLoopContext(
-        storageFor({ agySessionId: 'agy-sess' }, agyDef, [userMessage, assistantMessage('agy')]),
-        'c1'
-      )
-    ).resolves.toMatchObject({ apiDef: agyDef });
-  });
-
-  it('allows a brand-new agy chat even when its first user message is already stored', async () => {
-    await expect(loadChatLoopContext(storageFor({}, agyDef, []), 'c1')).resolves.toMatchObject({
-      apiDef: agyDef,
-    });
-    await expect(
-      loadChatLoopContext(storageFor({}, agyDef, [userMessage]), 'c1')
-    ).resolves.toMatchObject({ apiDef: agyDef });
-  });
-
-  it('allows a lazy-forked agy chat carrying agyForkFromSessionId', async () => {
-    await expect(
-      loadChatLoopContext(
-        storageFor({ agyForkFromSessionId: 'agy-parent' }, agyDef, [
-          userMessage,
-          assistantMessage('agy'),
-        ]),
-        'c1'
-      )
-    ).resolves.toMatchObject({ apiDef: agyDef });
-  });
-
-  it('refuses starting agy on a chat with prior non-agy assistant messages', async () => {
-    await expect(
-      loadChatLoopContext(
-        storageFor({}, agyDef, [userMessage, assistantMessage('anthropic')]),
-        'c1'
-      )
-    ).rejects.toMatchObject({
-      code: 'INVALID_PARAMS',
-      message: expect.stringMatching(/another provider/),
-    });
-  });
-
-  it('refuses switching back to agy after another provider replied on an agy chat', async () => {
+  it('runs agy only on chats whose stored replies agy itself holds', async () => {
+    const agyHistory = [userMessage, assistantMessage('agy')];
     const mixed = [userMessage, assistantMessage('agy'), userMessage, assistantMessage('chatgpt')];
-    await expect(
-      loadChatLoopContext(storageFor({ agySessionId: 'agy-sess' }, agyDef, mixed), 'c1')
-    ).rejects.toMatchObject({
-      code: 'INVALID_PARAMS',
-      message: expect.stringMatching(/switching back to agy/),
-    });
-    await expect(
-      loadChatLoopContext(storageFor({ agyForkFromSessionId: 'agy-parent' }, agyDef, mixed), 'c1')
-    ).rejects.toMatchObject({
-      code: 'INVALID_PARAMS',
-      message: expect.stringMatching(/switching back to agy/),
-    });
+    const cases: [
+      label: string,
+      chat: Partial<Chat>,
+      def: APIDefinition,
+      messages: Message<unknown>[],
+      refusal?: RegExp,
+    ][] = [
+      ['a brand-new chat', {}, agyDef, []],
+      ['a new chat whose first message is stored', {}, agyDef, [userMessage]],
+      ['its own live session', { agySessionId: 'agy-sess' }, agyDef, agyHistory],
+      ['a pending fork', { agyForkFromSessionId: 'agy-parent' }, agyDef, agyHistory],
+      [
+        'a clone cut behind a pre-stamp reply',
+        { agyUnavailable: true },
+        agyDef,
+        [],
+        /predate per-message forking/,
+      ],
+      ['that clone on another provider', { agyUnavailable: true }, apiDef, []],
+      [
+        'a chat another provider answered',
+        {},
+        agyDef,
+        [userMessage, assistantMessage('anthropic')],
+        /another provider, and agy cannot continue/,
+      ],
+      [
+        'back to agy after another provider (live session)',
+        { agySessionId: 'agy-sess' },
+        agyDef,
+        mixed,
+        /switching back to agy/,
+      ],
+      [
+        'back to agy after another provider (pending fork)',
+        { agyForkFromSessionId: 'agy-parent' },
+        agyDef,
+        mixed,
+        /switching back to agy/,
+      ],
+    ];
+    for (const [label, chat, def, messages, refusal] of cases) {
+      const outcome = await settle(loadChatLoopContext(storageFor(chat, def, messages), 'c1'));
+      expect
+        .soft(outcome, label)
+        .toMatchObject(
+          refusal
+            ? { error: { code: 'INVALID_PARAMS', message: expect.stringMatching(refusal) } }
+            : { value: { apiDef: def } }
+        );
+    }
+  });
+});
+
+describe('loading and wiring', () => {
+  it('names the missing record when a chat does not resolve to a runnable context', async () => {
+    type Records = {
+      chat: Partial<Chat> | null;
+      project: Project | null;
+      def: APIDefinition | null;
+      model: Model | null;
+    };
+    const resolvable: Records = { chat: {}, project, def: apiDef, model };
+    const storageWith = (records: Records) =>
+      ({
+        getChat: async () => records.chat && { ...makeCtx().chat, ...records.chat },
+        getProject: async () => records.project,
+        getAPIDefinition: async (id: string) => records.def && { ...records.def, id },
+        getModel: async (_defId: string, id: string) => records.model && { ...records.model, id },
+        getMessages: async () => [],
+      }) as unknown as UnifiedStorage;
+    const cases: [label: string, records: Partial<Records>, code: string, message: RegExp][] = [
+      ['no chat', { chat: null }, 'CHAT_NOT_FOUND', /chat c1 not found/],
+      ['no project', { project: null }, 'INTERNAL_ERROR', /project p1 not found for chat c1/],
+      [
+        'no API definition on chat or project',
+        { project: { ...project, apiDefinitionId: null } },
+        'INVALID_PARAMS',
+        /chat c1 has no apiDefinitionId/,
+      ],
+      ['API definition gone', { def: null }, 'INVALID_PARAMS', /API definition api_1 not found/],
+      [
+        'no model on chat or project',
+        { project: { ...project, modelId: null } },
+        'INVALID_PARAMS',
+        /chat c1 has no modelId/,
+      ],
+      [
+        'model gone',
+        { model: null },
+        'INVALID_PARAMS',
+        /model m1 not found in API definition api_1/,
+      ],
+    ];
+    for (const [label, records, code, message] of cases) {
+      const outcome = await settle(
+        loadChatLoopContext(storageWith({ ...resolvable, ...records }), 'c1')
+      );
+      expect
+        .soft(outcome, label)
+        .toMatchObject({ error: { code, message: expect.stringMatching(message) } });
+    }
+    const chatOverrides = await settle(
+      loadChatLoopContext(
+        storageWith({ ...resolvable, chat: { apiDefinitionId: 'api_2', modelId: 'm2' } }),
+        'c1'
+      )
+    );
+    expect
+      .soft(chatOverrides, "the chat's own model wins over the project's")
+      .toMatchObject({ value: { apiDef: { id: 'api_2' }, model: { id: 'm2' }, modelId: 'm2' } });
+  });
+
+  it('builds the VFS adapter for the user of a remote VFS, and refuses without a factory', async () => {
+    const { deps, createVfsAdapter } = makeDeps();
+    const ctx = makeCtx({ systemPromptMode: 'replace', persona: 'researcher' });
+    ctx.project = { ...project, remoteVfsUrl: 'https://vfs.example' };
+    await buildAgenticLoopOptionsForContext(deps, ctx, new AbortController().signal, 'loop_1');
+    expect.soft(createVfsAdapter.mock.calls.map(call => call[2])).toContain('uid');
+
+    const withoutFactory = await settle(
+      buildAgenticLoopOptionsForContext(
+        { ...deps, createVfsAdapter: undefined },
+        makeCtx(),
+        new AbortController().signal,
+        'loop_1'
+      )
+    );
+    expect
+      .soft(withoutFactory, 'no VFS factory')
+      .toMatchObject({ error: { code: 'INTERNAL_ERROR' } });
   });
 });

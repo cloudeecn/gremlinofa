@@ -23,6 +23,7 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -39,6 +40,7 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     // mimo-v2.5 (deprecated 2026-10-21) bills the same. It sits in its own
@@ -62,6 +64,7 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -77,6 +80,7 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -92,6 +96,7 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -107,5 +112,6 @@ export const XIAOMI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
 ];

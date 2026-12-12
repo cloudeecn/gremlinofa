@@ -16,9 +16,29 @@ const GROK_4_3_PRICING = {
   contextWindow: 1000000,
 } satisfies Partial<ModelKnowledge>;
 
+/**
+ * xAI's Responses API round-trips `reasoning.encrypted_content` across turns
+ * (`defaultThinkingKeepTurns: -1`), whereas Chat Completions drops prior-turn
+ * reasoning (`1`). Emit split entries so each API type gets its exact default.
+ */
+function withResponsesCoT(entry: ModelKnowledge): ModelKnowledge[] {
+  return [
+    {
+      ...entry,
+      matches: entry.matches.map(m => ({ ...m, apiType: ['responses_api'] })),
+      defaultThinkingKeepTurns: -1,
+    },
+    {
+      ...entry,
+      matches: entry.matches.map(m => ({ ...m, apiType: ['chatgpt'] })),
+      defaultThinkingKeepTurns: 1,
+    },
+  ];
+}
+
 export const XAI_MODELS: ModelKnowledge[] = [
   // === Grok-4.7 ===
-  {
+  ...withResponsesCoT({
     // Single model, no reasoning/non-reasoning split (unlike 4.20/4.3). Newest
     // Grok, so it carries the `grok-4` catch-all for unknown 4.x ids.
     matches: [
@@ -39,10 +59,10 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], // default high
     webSearchPrice: 0.01,
-  },
+  }),
 
   // === Grok-4.6 ===
-  {
+  ...withResponsesCoT({
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4.6'] },
       { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'grok-4.6' }] },
@@ -57,10 +77,10 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'], // default high
     webSearchPrice: 0.01,
-  },
+  }),
 
   // === Grok-4.5 ===
-  {
+  ...withResponsesCoT({
     matches: [
       // `grok-build-latest` aliases grok-4.5, not grok-build-0.1.
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4.5', 'grok-build-latest'] },
@@ -77,11 +97,11 @@ export const XAI_MODELS: ModelKnowledge[] = [
     // `xhigh` arrived with grok-4.6; this model treats it as `high`.
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,
-  },
+  }),
 
   // === Grok-4.3 ===
   // The one current Grok that can switch reasoning off (`none`); default `low`.
-  {
+  ...withResponsesCoT({
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4.3'] },
       { apiType: ['chatgpt', 'responses_api'], modelIdFuzz: [{ modelIdPrefix: 'grok-4.3' }] },
@@ -90,11 +110,11 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
-  },
+  }),
 
   // === Grok-4.20 series ===
   // Repriced to Grok 4.3's rates (and 2M → 1M context) around 2026-05.
-  {
+  ...withResponsesCoT({
     matches: [
       {
         apiType: ['chatgpt', 'responses_api'],
@@ -105,7 +125,7 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     webSearchPrice: 0.01,
-  },
+  }),
   {
     matches: [
       {
@@ -123,7 +143,7 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'none',
     webSearchPrice: 0.01,
   },
-  {
+  ...withResponsesCoT({
     // Bare and beta aliases (`grok-4.20`, `grok-4.20-0309`, `-beta-latest`)
     // and `grok-4.20-multi-agent-*`, all at the same price.
     matches: [
@@ -133,18 +153,18 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     webSearchPrice: 0.01,
-  },
+  }),
 
   // === Retired 2026-05-15, redirected to grok-4.3 ===
   // Reasoning variants run at effort `low` there, the others at `none`.
-  {
+  ...withResponsesCoT({
     matches: [{ apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4', 'grok-4-0709'] }],
     ...GROK_4_3_PRICING,
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     webSearchPrice: 0.01,
-  },
-  {
+  }),
+  ...withResponsesCoT({
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4-fast-reasoning'] },
       {
@@ -156,7 +176,7 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     webSearchPrice: 0.01,
-  },
+  }),
   {
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4-fast-non-reasoning'] },
@@ -169,7 +189,7 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'none',
     webSearchPrice: 0.01,
   },
-  {
+  ...withResponsesCoT({
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4-1-fast-reasoning'] },
       {
@@ -181,7 +201,7 @@ export const XAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     webSearchPrice: 0.01,
-  },
+  }),
   {
     matches: [
       { apiType: ['chatgpt', 'responses_api'], modelIdExact: ['grok-4-1-fast-non-reasoning'] },
@@ -218,11 +238,12 @@ export const XAI_MODELS: ModelKnowledge[] = [
     contextWindow: 131072,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high'],
+    defaultThinkingKeepTurns: 1,
     webSearchPrice: 0.01,
   },
 
   // === Grok Build ===
-  {
+  ...withResponsesCoT({
     // grok-build-0.1 (public beta 2026-05-29). The old `grok-code-fast-1`
     // slugs are its aliases now.
     matches: [
@@ -240,5 +261,5 @@ export const XAI_MODELS: ModelKnowledge[] = [
     contextWindow: 256000,
     reasoningMode: 'always',
     webSearchPrice: 0.01,
-  },
+  }),
 ];

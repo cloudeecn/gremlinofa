@@ -25,6 +25,7 @@ function glm(
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    ...(extra.reasoningMode !== 'none' ? { defaultThinkingKeepTurns: 1 } : {}),
     supportsTools: true,
     ...extra,
   };

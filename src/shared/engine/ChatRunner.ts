@@ -52,7 +52,7 @@ import {
   type ChatLoopContext,
 } from './buildLoopOptions';
 import { ProtocolError } from './GremlinServer';
-import { LoopRegistry } from './LoopRegistry';
+import { coalesceQueuedMessages, LoopRegistry } from './LoopRegistry';
 import { prepareMessageForWire } from './messageWire';
 import type { ActiveLoop, LoopEvent, LoopId, RunLoopParams } from '../protocol/protocol';
 import type {
@@ -60,6 +60,7 @@ import type {
   Chat,
   Message,
   MessageAttachment,
+  QueuedMessageItem,
   RenderingBlockGroup,
 } from '../protocol/types';
 import {
@@ -334,27 +335,36 @@ export class ChatRunner {
   }
 
   /**
-   * Create + persist a user message. With carried injected files it is built
-   * in the original's mode; `mock-tool-call` also persists the synthetic tool
-   * pairs, which follow the user message in the returned list.
+   * Build a user `Message` record and persist any attachments to storage,
+   * without saving the `Message` itself. Shared by `createAndSaveUserMessage`
+   * (initial send/resend/trailing) and mid-loop injection (where `consumeLoop`'s
+   * `message_created` handler persists the `Message` once).
    */
-  private async createAndSaveUserMessage(
+  private async buildUserMessageWithAttachments(
     ctx: ChatLoopContext,
+    chatForMetadata: Chat,
     messageText: string,
     firstMessageTimestamp: Date | undefined,
     attachments: MessageAttachment[] | undefined,
-    injection?: CarriedInjection
-  ): Promise<[Message<unknown>, ...Message<unknown>[]]> {
-    const chatId = ctx.chat.id;
+    opts?: { injection?: CarriedInjection; injectedMidLoop?: boolean }
+  ): Promise<{
+    userMessage: Message<unknown>;
+    mockFiles?: ReturnType<typeof buildCarriedUserContent>['mockFiles'];
+  }> {
     const messageWithMetadata = generateMessageWithMetadata(
       messageText,
       ctx.project,
-      ctx.chat,
+      chatForMetadata,
       ctx.modelId,
       firstMessageTimestamp
     );
-    const carried = injection
-      ? buildCarriedUserContent(injection, messageText, messageWithMetadata, ctx.apiDef.apiType)
+    const carried = opts?.injection
+      ? buildCarriedUserContent(
+          opts.injection,
+          messageText,
+          messageWithMetadata,
+          ctx.apiDef.apiType
+        )
       : undefined;
 
     const attachmentIds = attachments?.map(att => att.id) ?? [];
@@ -369,6 +379,7 @@ export class ChatRunner {
       content: {
         type: 'text',
         content: carried?.content ?? messageWithMetadata,
+        ...(opts?.injectedMidLoop ? { injectedMidLoop: true } : {}),
         renderingContent: carried
           ? [
               ...(carried.leadingBlocks.length > 0
@@ -395,16 +406,66 @@ export class ChatRunner {
       }
     }
 
+    return { userMessage, mockFiles: carried?.mockFiles };
+  }
+
+  /**
+   * Create + persist a user message. With carried injected files it is built
+   * in the original's mode; `mock-tool-call` also persists the synthetic tool
+   * pairs, which follow the user message in the returned list.
+   */
+  private async createAndSaveUserMessage(
+    ctx: ChatLoopContext,
+    messageText: string,
+    firstMessageTimestamp: Date | undefined,
+    attachments: MessageAttachment[] | undefined,
+    injection?: CarriedInjection
+  ): Promise<[Message<unknown>, ...Message<unknown>[]]> {
+    const chatId = ctx.chat.id;
+    const { userMessage, mockFiles } = await this.buildUserMessageWithAttachments(
+      ctx,
+      ctx.chat,
+      messageText,
+      firstMessageTimestamp,
+      attachments,
+      { injection }
+    );
+
     await this.storage.saveMessage(chatId, userMessage);
 
     const mockPairs: Message<unknown>[] = [];
-    for (const file of carried?.mockFiles ?? []) {
+    for (const file of mockFiles ?? []) {
       for (const message of buildMockToolCallPair(file.entry, file.display)) {
         await this.storage.saveMessage(chatId, message);
         mockPairs.push(message);
       }
     }
     return [userMessage, ...mockPairs];
+  }
+
+  /**
+   * Coalesce drained queued items into a single mid-loop user `Message`
+   * (`injectedMidLoop: true`), applying `generateMessageWithMetadata` once and
+   * persisting attachments. The caller (`agenticLoopGenerator`) yields
+   * `message_created`, and `consumeLoop` persists the `Message` row once.
+   */
+  private async buildCoalescedMidLoopUserMessage(
+    ctx: ChatLoopContext,
+    chatForMetadata: Chat,
+    firstMessageTimestamp: Date | undefined,
+    items: QueuedMessageItem[]
+  ): Promise<Message<unknown> | null> {
+    const { content, attachments } = coalesceQueuedMessages(items);
+    if (!content && attachments.length === 0) return null;
+    const { userMessage } = await this.buildUserMessageWithAttachments(
+      ctx,
+      chatForMetadata,
+      content,
+      firstMessageTimestamp,
+      attachments.length > 0 ? attachments : undefined,
+      { injectedMidLoop: true }
+    );
+    return userMessage;
   }
 
   /**
@@ -431,6 +492,47 @@ export class ChatRunner {
 
     yield { type: 'chat_updated', chat: currentChat };
     yield { type: 'streaming_start' };
+
+    const chatId = ctx.chat.id;
+    const firstMessageTimestamp = context.length > 0 ? context[0].timestamp : undefined;
+    const effectiveLoopId = options.loopId;
+
+    options.consumeMidLoopQueue = async ({ supportsAttachments }) => {
+      if (this.registry.isQueuePaused(chatId)) return null;
+      const queued = this.registry.peekQueue(chatId);
+      if (queued.length === 0) return null;
+      if (!supportsAttachments && queued.some(item => (item.attachments?.length ?? 0) > 0)) {
+        return null;
+      }
+      const drained = this.registry.drainQueue(chatId);
+      if (drained.length === 0) return null;
+      try {
+        return await this.buildCoalescedMidLoopUserMessage(
+          ctx,
+          currentChat,
+          firstMessageTimestamp,
+          drained
+        );
+      } catch (err) {
+        this.registry.requeueFront(chatId, drained);
+        throw err;
+      }
+    };
+
+    options.buildCoalescedMidLoopMessage = async (items: QueuedMessageItem[]) =>
+      this.buildCoalescedMidLoopUserMessage(ctx, currentChat, firstMessageTimestamp, items);
+
+    if (ctx.apiDef.apiType === 'claude-agent') {
+      options.midLoopQueue = {
+        drainAll: () => {
+          if (this.registry.isQueuePaused(chatId)) return [];
+          if (effectiveLoopId && this.registry.isSoftStopRequested(effectiveLoopId)) return [];
+          return this.registry.drainQueue(chatId);
+        },
+        requeueFront: items => this.registry.requeueFront(chatId, items),
+        subscribe: listener => this.registry.subscribeQueueArrival(chatId, listener),
+      };
+    }
 
     try {
       const gen = runAgenticLoop(options, context);

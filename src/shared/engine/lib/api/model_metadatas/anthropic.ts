@@ -14,6 +14,8 @@ const SONNET_4_6 = {
   supportsAdaptiveReasoning: true,
   // `xhigh` arrived with Opus 4.7; 4.6 takes max but not xhigh.
   supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+  defaultThinkingKeepTurns: -1,
+  supportsOfficialMidLoopUserMessage: true,
 } satisfies Partial<ModelKnowledge>;
 
 export const ANTHROPIC_MODELS: ModelKnowledge[] = [
@@ -50,6 +52,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     reasoningMode: 'always', // can't switch thinking off; toggle off → lowest effort
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Fable 5.1 / Mythos 5.1 — cache reads at 0.025x input ($0.25/MTok)
@@ -76,6 +80,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     reasoningMode: 'always', // can't switch thinking off; toggle off → lowest effort
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Fable 5 / Mythos 5 — a distinct model class (adaptive thinking only).
@@ -113,6 +119,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     reasoningMode: 'always', // can't switch thinking off; toggle off → lowest effort
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Opus 5.5 — newest opus; carries the `claude-opus` catch-all in its own
@@ -146,6 +154,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     reasoningMode: 'always', // can't switch thinking off; toggle off → lowest effort
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Opus 5 — needs its own entry now that the `claude-opus` catch-all points
@@ -179,6 +189,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     thinkingOffType: 'disabled',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -200,6 +212,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     supportsAdaptiveReasoning: true,
     onlyAdaptiveReasoning: true,
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -221,6 +235,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     supportsAdaptiveReasoning: true,
     onlyAdaptiveReasoning: true,
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -242,6 +258,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     supportsAdaptiveReasoning: true,
     // `xhigh` arrived with Opus 4.7; 4.6 takes max but not xhigh.
     supportedReasoningEfforts: ['low', 'medium', 'high', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -262,6 +280,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 64000,
     // The one extended-thinking-only model that takes effort, beside budget_tokens.
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Opus 4.0 / 4.1 — legacy $15/$75 tier. Enumerated rather than a bare
@@ -288,6 +308,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 32000,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     // Sonnet 5.5 — newest sonnet, so it carries the `claude-sonnet` catch-all in
@@ -322,6 +344,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Sonnet 5 — adaptive thinking only, on by default; `disabled` switches it
@@ -351,6 +375,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     thinkingOffType: 'disabled',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -399,6 +425,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 64000,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -417,6 +445,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 64000,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -435,6 +465,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 8192,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -453,6 +485,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 8192,
+    reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Haiku 5.5 — newest haiku, carries the `claude-haiku` catch-all. Priced by
@@ -494,6 +528,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     onlyAdaptiveReasoning: true,
     thinkingOffType: 'disabled',
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -512,6 +548,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 64000,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -530,6 +568,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 8192,
+    reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -548,6 +588,8 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 4096,
+    reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -566,5 +608,7 @@ export const ANTHROPIC_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     contextWindow: 200000,
     maxOutputTokens: 4096,
+    reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
 ];

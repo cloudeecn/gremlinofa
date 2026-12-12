@@ -85,7 +85,7 @@ import type {
   CreateVfsAdapter,
   BuildMigrationSourceAdapter,
 } from './backendDeps';
-import { ChatRunner } from './ChatRunner';
+import { ChatRunner, type ChatRunnerResult } from './ChatRunner';
 
 const DEFAULT_CHAT_PAGE_SIZE = 100;
 const MAX_CHAT_PAGE_SIZE = 500;
@@ -109,7 +109,7 @@ function decodeChatListCursor(cursor: ChatListCursor): QueryCursor {
   throw new ProtocolError('INVALID_PARAMS', 'listChats: `before` is not a cursor from a page');
 }
 
-import { LoopRegistry } from './LoopRegistry';
+import { coalesceQueuedMessages, LoopRegistry } from './LoopRegistry';
 import { runExport } from './exportRunner';
 import { clearAllVfsBackends, runImport } from './importRunner';
 import { prepareMessageForWire } from './messageWire';
@@ -411,8 +411,10 @@ export class GremlinServer {
             return [];
           });
         let chats = await listChats();
+        for (const chat of chats) this.registry.clearQueue(chat.id);
         // A stopped agy turn may have saved a freshly forked session.
         if (await this.stopLoopsOfChats(chats.map(chat => chat.id))) chats = await listChats();
+        for (const chat of chats) this.registry.clearQueue(chat.id);
         const agy = await collectAgySessionCandidates(this.storage, chats);
         await this.storage.deleteProject(params.projectId);
         await retireAgySessions(this.agyGcDeps, agy.sessionIds, agy.recordIds, { force: true });
@@ -437,7 +439,12 @@ export class GremlinServer {
           unset: params.unset as (keyof import('../protocol/types').Chat)[] | undefined,
         });
       case 'deleteChat': {
+        // Clear before stopping loops so a naturally completing loop won't
+        // auto-drain into a chat being deleted, then clear again after unwind
+        // in case a managed-loop abort requeued an unconsumed steer.
+        this.registry.clearQueue(params.chatId);
         await this.stopLoopsOfChats([params.chatId]);
+        this.registry.clearQueue(params.chatId);
         const chat = await this.storage.getChat(params.chatId);
         // A missing row still sweeps any minion chats left under its id.
         const agy = await collectAgySessionCandidates(this.storage, [
@@ -667,6 +674,7 @@ export class GremlinServer {
         this._deps = null;
         this.initialized = false;
         this.vfsAdapters.clear();
+        this.registry.clearAllQueues();
         return { ok: true };
       case 'compressAllMessages': {
         const result = await this.storage.compressAllMessages();
@@ -928,6 +936,51 @@ export class GremlinServer {
         return { ok: true };
       }
 
+      // ----- message queue -----
+      case 'enqueueMessage': {
+        const chat = await this.storage.getChat(params.chatId);
+        if (!chat) {
+          throw new ProtocolError('CHAT_NOT_FOUND', `chat ${params.chatId} not found`);
+        }
+        const trimmed = typeof params.content === 'string' ? params.content.trim() : '';
+        const attachments = Array.isArray(params.attachments) ? params.attachments : undefined;
+        if (!trimmed && (!attachments || attachments.length === 0)) {
+          throw new ProtocolError(
+            'INVALID_PARAMS',
+            'enqueueMessage requires non-empty content or at least one attachment'
+          );
+        }
+        const item = this.registry.enqueueMessage(params.chatId, trimmed, attachments);
+        return { item };
+      }
+      case 'updateQueuedMessage': {
+        if (typeof params.content !== 'string') {
+          throw new ProtocolError('INVALID_PARAMS', 'updateQueuedMessage requires string content');
+        }
+        const existing = this.registry
+          .peekQueue(params.chatId)
+          .find(item => item.id === params.itemId);
+        if (!existing) {
+          return { ok: false };
+        }
+        const trimmed = params.content.trim();
+        if (!trimmed && (!existing.attachments || existing.attachments.length === 0)) {
+          throw new ProtocolError(
+            'INVALID_PARAMS',
+            'updateQueuedMessage requires non-empty content when item has no attachments'
+          );
+        }
+        return {
+          ok: this.registry.updateQueuedMessage(params.chatId, params.itemId, trimmed),
+        };
+      }
+      case 'removeQueuedMessage':
+        return { ok: this.registry.removeQueuedMessage(params.chatId, params.itemId) };
+      case 'clearMessageQueue':
+        return { ok: this.registry.clearQueue(params.chatId) };
+      case 'resumeMessageQueue':
+        return this.resumeMessageQueue(params.chatId);
+
       // ----- startLoop (fire-and-forget) -----
       case 'startLoop':
         return this.startLoop(params as RunLoopParams);
@@ -985,7 +1038,109 @@ export class GremlinServer {
     const loopId = generateUniqueId('loop');
     const abortController = new AbortController();
     const runner = new ChatRunner(this.deps, this.registry);
-    yield* runner.run(params, abortController, loopId);
+    const gen = runner.run(params, abortController, loopId);
+    let loopStarted = false;
+    let terminalStatus: ChatRunnerResult['status'] = 'error';
+    try {
+      while (true) {
+        const next = await gen.next();
+        if (next.done) {
+          terminalStatus = next.value.status;
+          break;
+        }
+        if (next.value.type === 'loop_started') loopStarted = true;
+        if (next.value.type === 'loop_ended') terminalStatus = next.value.status;
+        yield next.value;
+      }
+    } finally {
+      if (loopStarted) {
+        await this.handlePostLoopQueue(params.chatId, terminalStatus);
+      }
+    }
+  }
+
+  /**
+   * `resumeMessageQueue` one-shot dispatch arm. Validates the chat is idle and
+   * has queued items, unpauses + drains + coalesces them into a `send` loop.
+   * Restores the drained items and pauses the queue if `startLoop` rejects
+   * (e.g. `CHAT_INCOMPLETE_TAIL` / `CHAT_UNANSWERED_TAIL`).
+   */
+  private async resumeMessageQueue(chatId: string): Promise<{ loopId: LoopId }> {
+    if (this.registry.hasRunningLoopForChat(chatId)) {
+      throw new ProtocolError('CHAT_BUSY', `chat ${chatId} already has a running loop`);
+    }
+    const priorSnapshot = this.registry.getQueueSnapshot(chatId);
+    if (priorSnapshot.items.length === 0) {
+      throw new ProtocolError('INVALID_PARAMS', `chat ${chatId} has no queued messages`);
+    }
+    this.registry.unpauseQueue(chatId);
+    const drained = this.registry.drainQueue(chatId);
+    if (drained.length === 0) {
+      throw new ProtocolError('INVALID_PARAMS', `chat ${chatId} has no queued messages`);
+    }
+    const { content, attachments } = coalesceQueuedMessages(drained);
+    try {
+      return await this.startLoop({
+        chatId,
+        mode: 'send',
+        content,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
+    } catch (err) {
+      this.registry.requeueFront(chatId, drained);
+      this.registry.pauseQueue(
+        chatId,
+        priorSnapshot.paused && priorSnapshot.pauseReason ? priorSnapshot.pauseReason : 'error'
+      );
+      throw err;
+    }
+  }
+
+  /**
+   * Post-loop message queue disposition, run after a root loop finishes and
+   * has unregistered from `LoopRegistry`.
+   *
+   * - On `'complete'` with non-paused items: drain, coalesce, and auto-start
+   *   a follow-up `send` loop. On failure, restore items and pause (`'error'`).
+   * - On `'error' | 'aborted' | 'soft_stopped' | 'max_iterations'`: pause the
+   *   queue with `terminalStatus` so items remain editable/clearable/resumable.
+   */
+  private async handlePostLoopQueue(
+    chatId: string,
+    terminalStatus: ChatRunnerResult['status']
+  ): Promise<void> {
+    if (!this.registry.hasQueuedMessages(chatId)) return;
+
+    if (terminalStatus !== 'complete') {
+      this.registry.pauseQueue(chatId, terminalStatus);
+      return;
+    }
+
+    if (this.registry.isQueuePaused(chatId)) return;
+    if (this.registry.hasRunningLoopForChat(chatId)) return;
+
+    const drained = this.registry.drainQueue(chatId);
+    if (drained.length === 0) return;
+
+    const { content, attachments } = coalesceQueuedMessages(drained);
+    if (!content && attachments.length === 0) return;
+
+    try {
+      await this.startLoop({
+        chatId,
+        mode: 'send',
+        content,
+        ...(attachments.length > 0 ? { attachments } : {}),
+      });
+    } catch (err) {
+      console.error(
+        '[GremlinServer] auto-drain follow-up startLoop failed for %s:',
+        chatId,
+        err instanceof Error ? err.message : String(err)
+      );
+      this.registry.requeueFront(chatId, drained);
+      this.registry.pauseQueue(chatId, 'error');
+    }
   }
 
   /**
@@ -1024,16 +1179,24 @@ export class GremlinServer {
     // transition out of the running state.
     void (async () => {
       let ended = false;
+      let terminalStatus: ChatRunnerResult['status'];
       try {
         while (true) {
           const r = await gen.next();
-          if (r.done) break;
-          if (r.value.type === 'loop_ended') ended = true;
+          if (r.done) {
+            terminalStatus = r.value.status;
+            break;
+          }
+          if (r.value.type === 'loop_ended') {
+            ended = true;
+            terminalStatus = r.value.status;
+          }
           this.registry.broadcastChatEvent(params.chatId, r.value);
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error('[GremlinServer.startLoop] background loop error:', message);
+        terminalStatus = 'error';
         if (!ended) {
           this.registry.broadcastChatEvent(params.chatId, {
             type: 'loop_ended',
@@ -1043,6 +1206,8 @@ export class GremlinServer {
           });
         }
       }
+
+      await this.handlePostLoopQueue(params.chatId, terminalStatus);
     })();
 
     return { loopId };
@@ -1174,6 +1339,7 @@ export class GremlinServer {
       const runningLoop = this.registry.list().find(loop => loop.chatId === chatId);
       const pending = this.registry.getPendingToolResults(chatId);
       const streamingGroups = this.registry.getStreamingGroups(chatId);
+      const queueSnapshot = this.registry.getQueueSnapshot(chatId);
       const queuedBeforeRead = queue.splice(0);
 
       // Replay running-loop state. The chat-pubsub subscription set up
@@ -1241,6 +1407,13 @@ export class GremlinServer {
       // before any drained live event.
       yield { type: 'lock_state_changed', locked: isChatLockedByIncompleteTail(messages) };
 
+      // Authoritative message queue snapshot read synchronously alongside the
+      // running loop / replay caches above. Any earlier `queue_updated` is
+      // already reflected here (and skipped from `queuedBeforeRead`), while
+      // mutations after the read sit in `queue` and stream live after
+      // `snapshot_complete`.
+      yield { type: 'queue_updated', ...queueSnapshot };
+
       // Marker so the frontend knows the snapshot phase is done — used to
       // fire `onMessagesLoaded` and clear any "loading" placeholders.
       yield { type: 'snapshot_complete' };
@@ -1249,9 +1422,16 @@ export class GremlinServer {
       // `snapshot_complete` like any live event: during a reconnect replay
       // `useChat` matches `message_created` by position, and a queued copy of
       // a message storage already returned would be appended twice. Their
-      // deltas are already in the snapshots, so they are dropped.
+      // deltas (and pre-read queue snapshots) are already folded into the
+      // snapshot above, so they are dropped.
       for (const event of queuedBeforeRead) {
-        if (event.type === 'streaming_delta' || event.type === 'tool_groups_delta') continue;
+        if (
+          event.type === 'streaming_delta' ||
+          event.type === 'tool_groups_delta' ||
+          event.type === 'queue_updated'
+        ) {
+          continue;
+        }
         yield event;
       }
 

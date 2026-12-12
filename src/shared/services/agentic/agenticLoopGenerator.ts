@@ -19,6 +19,12 @@ import {
   shouldPrependPrefill,
 } from '../../engine/lib/apiHelpers';
 import { calculateCost, isCostUnreliable } from '../../engine/lib/api/modelMetadata';
+import {
+  modeSupportsAttachments,
+  resolveMidLoopUserMessageMode,
+} from '../../engine/lib/midLoopUserMessage';
+import { coalesceQueuedMessages } from '../../engine/LoopRegistry';
+import type { MidLoopQueueBridge } from '../api/baseClient';
 import { StreamingContentAssembler } from '../streaming/StreamingContentAssembler';
 import { executeClientSideTool, type ClientSideToolRegistry } from '../tools/clientSideTools';
 import type { BackendDeps } from '../../engine/backendDeps';
@@ -31,6 +37,7 @@ import type {
   Message,
   MessageAttachment,
   Model,
+  QueuedMessageItem,
   RenderingBlockGroup,
   StreamingGroupsOp,
   ToolContext,
@@ -172,6 +179,9 @@ export interface AgenticLoopOptions {
   // `pruneThinkingBeforeApiCall` flag is on (and a value is set); the
   // minion tool can override per call.
   pruneThinkingKeepTurns?: number;
+  // Raw boolean mirror of the project/chat `pruneThinkingBeforeApiCall` toggle
+  // (used by mid-loop user message mode resolution alongside `thinkingKeepTurns`).
+  pruneThinkingBeforeApiCall?: boolean;
 
   // OpenAI/Responses reasoning
   reasoningEffort?: ReasoningEffort;
@@ -214,6 +224,30 @@ export interface AgenticLoopOptions {
 
   // Soft stop: checked at tool boundaries, returns soft_stopped when true
   shouldStop?: () => boolean;
+
+  /**
+   * Stateless HTTP mid-loop queue consumer. Invoked after tool execution
+   * (and after soft-stop/break checks) when the resolved mid-loop mode is
+   * supported. Returns a coalesced `Message` (attachments already saved,
+   * `injectedMidLoop: true`, NOT yet saved via `storage.saveMessage` since
+   * the loop yields `message_created`) or `null` if nothing should be drained.
+   */
+  consumeMidLoopQueue?: (opts: {
+    supportsAttachments: boolean;
+  }) => Promise<Message<unknown> | null>;
+
+  /**
+   * Builds a coalesced mid-loop user `Message` (`injectedMidLoop: true`,
+   * attachments saved) from items already consumed by a managed-loop provider
+   * (`claude-agent` `mid_loop_user_consumed`).
+   */
+  buildCoalescedMidLoopMessage?: (items: QueuedMessageItem[]) => Promise<Message<unknown> | null>;
+
+  /**
+   * Managed-loop mid-turn queue bridge forwarded to `StreamOptions` for
+   * `claude-agent` `stream-input`.
+   */
+  midLoopQueue?: MidLoopQueueBridge;
 
   // DUMMY System: active hook file name (loaded from /hooks/<name>.js on VFS)
   activeHook?: string;
@@ -1600,6 +1634,7 @@ export function buildStreamOptions(options: AgenticLoopOptions, call: StreamCall
     // bridge dispatches our internal tools through `executeClientSideTool`
     // using this same context. Ignored by every other client.
     toolContext: call.toolContext,
+    ...(options.midLoopQueue ? { midLoopQueue: options.midLoopQueue } : {}),
   };
 }
 
@@ -1678,6 +1713,18 @@ export async function* runAgenticLoop(
 
   const mandateCoT = apiDef.advancedSettings?.mandateCoT === true;
   const treatEmptyOutputAsError = apiDef.advancedSettings?.treatEmptyOutputAsError === true;
+
+  // Resolve mid-loop user message strategy once for this run. `loadChatLoopContext`
+  // overlays fresh model metadata onto cached models so `model` carries current
+  // `defaultThinkingKeepTurns` and `supportsOfficialMidLoopUserMessage`.
+  const midLoopMode = resolveMidLoopUserMessageMode({
+    apiDef,
+    model,
+    enableReasoning: options.enableReasoning,
+    configuredThinkingKeepTurns: options.thinkingKeepTurns,
+    pruneThinkingBeforeApiCall:
+      options.pruneThinkingBeforeApiCall ?? options.pruneThinkingKeepTurns !== undefined,
+  });
 
   // Opaque cache-routing key for this run. Providers map it to
   // `prompt_cache_key` (OpenAI) or `metadata.user_id` (Anthropic).
@@ -1773,6 +1820,22 @@ export async function* runAgenticLoop(
         for (const msg of options.pendingTrailingContext) {
           messages.push(msg);
           yield { type: 'message_created', message: msg };
+        }
+      }
+
+      if (
+        !options.signal.aborted &&
+        !options.shouldStop?.() &&
+        !ownsToolLoop(apiDef.apiType) &&
+        midLoopMode !== 'not-supported' &&
+        options.consumeMidLoopQueue
+      ) {
+        const injected = await options.consumeMidLoopQueue({
+          supportsAttachments: modeSupportsAttachments(midLoopMode, apiDef.apiType),
+        });
+        if (injected) {
+          messages.push(injected);
+          yield { type: 'message_created', message: injected };
         }
       }
     }
@@ -1883,18 +1946,21 @@ export async function* runAgenticLoop(
         });
 
         // Create assembler for streaming
-        const assembler = new StreamingContentAssembler({
-          getToolIcon: (toolName: string) => options.deps.toolRegistry.get(toolName)?.iconInput,
-          // Renders claude-agent's bridged `tool_result` chunks with the same
-          // icon + pre-rendered output the loop applies to other providers.
-          getToolResultMeta: (toolName: string, content: string, isError: boolean) => {
-            const tool = options.deps.toolRegistry.get(toolName);
-            return {
-              icon: isError ? '❌' : (tool?.iconOutput ?? '✅'),
-              renderedContent: tool?.renderOutput?.(content, isError) ?? content,
-            };
-          },
-        });
+        const createAssembler = () =>
+          new StreamingContentAssembler({
+            getToolIcon: (toolName: string) => options.deps.toolRegistry.get(toolName)?.iconInput,
+            // Renders claude-agent's bridged `tool_result` chunks with the same
+            // icon + pre-rendered output the loop applies to other providers.
+            getToolResultMeta: (toolName: string, content: string, isError: boolean) => {
+              const tool = options.deps.toolRegistry.get(toolName);
+              return {
+                icon: isError ? '❌' : (tool?.iconOutput ?? '✅'),
+                renderedContent: tool?.renderOutput?.(content, isError) ?? content,
+              };
+            },
+          });
+        let assembler = createAssembler();
+        let didMidLoopSplit = false;
         // Track for the abort path so a hard-abort mid-stream can finalize
         // whatever the model produced into an `incomplete` partial message.
         inFlightAssembler = assembler;
@@ -1936,6 +2002,60 @@ export async function* runAgenticLoop(
                 ...(consumedForkFromSessionId ? { consumedForkFromSessionId } : {}),
               };
             }
+            options.signal.throwIfAborted();
+            streamNext = await stream.next();
+            continue;
+          }
+
+          if (chunk.type === 'mid_loop_user_consumed') {
+            didMidLoopSplit = true;
+            yield { type: 'streaming_end' };
+
+            const segmentGroups = assembler.finalize();
+            if (segmentGroups.length > 0) {
+              populateToolRenderFields(segmentGroups, options.deps.toolRegistry);
+              const segmentText = extractTextFromGroups(segmentGroups);
+              // Mid-turn segment before `result`: intentionally omit
+              // `claudeAgentMessageUuid` / `claudeAgentSessionId` so rollback
+              // never anchors on a half-open tool_use.
+              const segmentAssistantMsg: Message<unknown> = {
+                id: generateUniqueId('msg_assistant'),
+                role: 'assistant',
+                content: {
+                  type: 'text',
+                  content: segmentText,
+                  modelFamily: apiDef.apiType,
+                  fullContent: undefined,
+                  renderingContent: segmentGroups,
+                  stopReason: 'tool_use',
+                },
+                timestamp: new Date(),
+                metadata: {
+                  model: model.id,
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  messageCost: 0,
+                  contextWindow: model.contextWindow || 0,
+                  contextWindowUsage: 0,
+                },
+              };
+              messages.push(segmentAssistantMsg);
+              yield { type: 'message_created', message: segmentAssistantMsg };
+            }
+
+            const injectedUserMsg = options.buildCoalescedMidLoopMessage
+              ? await options.buildCoalescedMidLoopMessage(chunk.items)
+              : buildFallbackMidLoopUserMessage(chunk.items);
+            if (injectedUserMsg) {
+              messages.push(injectedUserMsg);
+              yield { type: 'message_created', message: injectedUserMsg };
+            }
+
+            assembler = createAssembler();
+            inFlightAssembler = assembler;
+            isFirstContentChunk = false;
+            yield { type: 'streaming_start' };
+
             options.signal.throwIfAborted();
             streamNext = await stream.next();
             continue;
@@ -2057,6 +2177,14 @@ export async function* runAgenticLoop(
           iterTokens,
           options.deps.toolRegistry
         );
+        // When a managed-loop turn split mid-stream (`mid_loop_user_consumed`),
+        // `result.textContent` spans the whole SDK turn; restrict this final
+        // bubble's plain-text `content` to only the post-split segment.
+        if (didMidLoopSplit && !result.error && assistantMessage.content.renderingContent) {
+          assistantMessage.content.content = extractTextFromGroups(
+            assistantMessage.content.renderingContent
+          );
+        }
 
         if (assistantMessage.metadata) {
           assistantMessage.metadata.contextWindow =
@@ -2364,6 +2492,25 @@ export async function* runAgenticLoop(
         yield { type: 'message_created', message: stopMsg };
       }
 
+      // Mid-loop user message injection (stateless HTTP providers).
+      // Runs after tool execution, breakLoop, and soft-stop checks so soft stop
+      // always takes precedence over draining the queue. Re-check abort first
+      // so a hard-abort never drains queued items.
+      options.signal.throwIfAborted();
+      if (
+        !ownsToolLoop(apiDef.apiType) &&
+        midLoopMode !== 'not-supported' &&
+        options.consumeMidLoopQueue
+      ) {
+        const injected = await options.consumeMidLoopQueue({
+          supportsAttachments: modeSupportsAttachments(midLoopMode, apiDef.apiType),
+        });
+        if (injected) {
+          messages.push(injected);
+          yield { type: 'message_created', message: injected };
+        }
+      }
+
       // Continue loop with updated context
     }
 
@@ -2455,6 +2602,31 @@ function extractTextFromGroups(groups: RenderingBlockGroup[]): string {
     }
   }
   return text;
+}
+
+/**
+ * Fallback coalesced user message builder for standalone `runAgenticLoop`
+ * callers that don't supply `buildCoalescedMidLoopMessage` (e.g. unit tests).
+ */
+function buildFallbackMidLoopUserMessage(items: QueuedMessageItem[]): Message<unknown> | null {
+  const { content, attachments } = coalesceQueuedMessages(items);
+  if (!content && attachments.length === 0) return null;
+  const attachmentIds = attachments.map(att => att.id);
+  return {
+    id: generateUniqueId('msg_user'),
+    role: 'user',
+    content: {
+      type: 'text',
+      content,
+      injectedMidLoop: true,
+      renderingContent: [{ category: 'text', blocks: [{ type: 'text', text: content }] }],
+      ...(attachmentIds.length > 0 && {
+        attachmentIds,
+        originalAttachmentCount: attachmentIds.length,
+      }),
+    },
+    timestamp: new Date(),
+  };
 }
 
 // ============================================================================

@@ -216,4 +216,97 @@ describe('ChatInput', () => {
     render(<ChatInput {...props()} />);
     expect(textarea()).toHaveClass('max-h-[120px]', 'md:max-h-[40dvh]');
   });
+
+  it('shows both Queue and Stop buttons while running, and Enter queues instead of blocking', () => {
+    const onQueue = vi.fn();
+    const onRequestSoftStop = vi.fn();
+    const onSend = vi.fn();
+    const { rerender } = render(
+      <ChatInput
+        {...props({
+          value: '',
+          sendDisabled: true,
+          onSend,
+          onQueue,
+          onRequestSoftStop,
+          queueModeHint: 'next-turn',
+        })}
+      />
+    );
+
+    const queueButton = screen.getByRole('button', { name: 'Queue message' });
+    const stopButton = screen.getByRole('button', { name: 'Stop after current step' });
+    expect(queueButton).toBeDisabled();
+    expect(queueButton).toHaveAttribute('title', 'Queue for next turn (Enter)');
+    expect(stopButton).toBeEnabled();
+    expect(textarea()).toHaveClass('pr-22');
+
+    // Empty Enter does not queue
+    pressEnter();
+    expect(onQueue).not.toHaveBeenCalled();
+
+    // With text, both click and Enter call onQueue; Stop still works
+    rerender(
+      <ChatInput
+        {...props({
+          value: 'follow up',
+          sendDisabled: true,
+          onSend,
+          onQueue,
+          onRequestSoftStop,
+          queueModeHint: 'after-reply',
+        })}
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Queue message' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Queue message' })).toHaveAttribute(
+      'title',
+      'Queue for after reply (Enter)'
+    );
+    pressEnter();
+    fireEvent.click(screen.getByRole('button', { name: 'Queue message' }));
+    expect(onQueue).toHaveBeenCalledTimes(2);
+    expect(onSend).not.toHaveBeenCalled();
+
+    fireEvent.click(stopButton);
+    expect(onRequestSoftStop).toHaveBeenCalledTimes(1);
+  });
+
+  it('queues attachment-only messages while running and supports paused idle queue mode', () => {
+    const onQueue = vi.fn();
+    const { rerender } = render(
+      <ChatInput
+        {...props({
+          value: '',
+          attachments: [attachment],
+          sendDisabled: true,
+          onQueue,
+          onRequestSoftStop: vi.fn(),
+        })}
+      />
+    );
+    expect(screen.getByRole('button', { name: 'Queue message' })).toBeEnabled();
+    pressEnter();
+    expect(onQueue).toHaveBeenCalledTimes(1);
+
+    // Idle + paused queue: Queue replaces Send, no Stop button
+    rerender(
+      <ChatInput
+        {...props({
+          value: 'queued while paused',
+          sendDisabled: false,
+          onQueue,
+          queueModeHint: 'paused',
+        })}
+      />
+    );
+    expect(screen.queryByRole('button', { name: 'Send message' })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Stop after current step' })
+    ).not.toBeInTheDocument();
+    const queueBtn = screen.getByRole('button', { name: 'Queue message' });
+    expect(queueBtn).toHaveAttribute('title', 'Add to paused queue (Enter)');
+    pressEnter();
+    expect(onQueue).toHaveBeenCalledTimes(2);
+  });
 });

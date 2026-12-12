@@ -1,6 +1,10 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
 import { gremlinClient } from '../../client';
 import { showDestructiveConfirm } from '../../lib/alerts';
+import {
+  formatThinkingKeepTurnsInherited,
+  getKnownDefaultThinkingKeepTurns,
+} from '../../lib/thinkingKeepTurnsHint';
 import { useOverlay } from '../../hooks/useOverlay';
 import { useToolInventory } from '../../hooks/useToolInventory';
 import ReasoningEffortSelect from '../project/ReasoningEffortSelect';
@@ -47,6 +51,11 @@ export default function ChatSettingsPanel({
   const [isSaving, setIsSaving] = useState(false);
   const [saveStatus, setSaveStatus] = useState('');
   const [isPickingPrePersona, setIsPickingPrePersona] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(
+    () =>
+      chat.agentConfig?.thinkingKeepTurns !== undefined ||
+      chat.agentConfig?.pruneThinkingBeforeApiCall !== undefined
+  );
   const availableTools = useToolInventory();
 
   // Persona auto-fills the namespace only until the namespace is touched,
@@ -66,6 +75,10 @@ export default function ChatSettingsPanel({
 
   const adapter = useMemo(() => gremlinClient.getVfsAdapter(chat.projectId), [chat.projectId]);
   const effectiveApiDef = apiDefinitions.find(d => d.id === currentApiDefId);
+  const knownDefaultKeepTurns = useMemo(
+    () => getKnownDefaultThinkingKeepTurns(effectiveApiDef, currentModelId),
+    [effectiveApiDef, currentModelId]
+  );
   const isClaudeAgent = effectiveApiDef?.apiType === 'claude-agent';
   const ignoredNote = isClaudeAgent
     ? 'Ignored by Claude Agent.'
@@ -544,52 +557,6 @@ export default function ChatSettingsPanel({
             </InheritableField>
 
             <InheritableField
-              label="Thinking keep turns"
-              hint="-1 keeps everything; 0 or more keeps that many turns."
-              inheritedValue={project.thinkingKeepTurns ?? 'model default'}
-              isOverridden={draft.thinkingKeepTurns !== undefined}
-              note={ignoredNote}
-              onToggle={override =>
-                patch({
-                  thinkingKeepTurns: override ? String(project.thinkingKeepTurns ?? -1) : undefined,
-                })
-              }
-            >
-              <input
-                type="number"
-                min="-1"
-                value={draft.thinkingKeepTurns ?? ''}
-                aria-label="Thinking keep turns"
-                onChange={e => patch({ thinkingKeepTurns: e.target.value })}
-                className="w-full rounded-lg border border-gray-300 px-3 py-2 text-base focus:border-blue-500 focus:outline-none"
-              />
-            </InheritableField>
-
-            <InheritableField
-              label="Prune thinking before the API call"
-              inheritedValue={project.pruneThinkingBeforeApiCall ? 'on' : 'off'}
-              isOverridden={draft.pruneThinkingBeforeApiCall !== undefined}
-              note={ignoredNote}
-              onToggle={override =>
-                patch({
-                  pruneThinkingBeforeApiCall: override
-                    ? !!project.pruneThinkingBeforeApiCall
-                    : undefined,
-                })
-              }
-            >
-              <label className="flex items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={draft.pruneThinkingBeforeApiCall ?? false}
-                  onChange={e => patch({ pruneThinkingBeforeApiCall: e.target.checked })}
-                  className="h-5 w-5 rounded text-blue-600"
-                />
-                <span>Strip older thinking blocks locally</span>
-              </label>
-            </InheritableField>
-
-            <InheritableField
               label="Verbosity"
               inheritedValue={project.verbosity ?? '(default)'}
               isOverridden={draft.hasVerbosity}
@@ -608,6 +575,76 @@ export default function ChatSettingsPanel({
                 <option value="high">High</option>
               </select>
             </InheritableField>
+          </section>
+
+          {/* ---- Advanced ------------------------------------------------- */}
+          <section className="overflow-hidden rounded-lg border border-gray-200 bg-white">
+            <button
+              type="button"
+              onClick={() => setShowAdvanced(prev => !prev)}
+              aria-expanded={showAdvanced}
+              className="flex w-full items-center justify-between bg-gray-50 px-4 py-3 text-left transition-colors hover:bg-gray-100"
+            >
+              <span className="text-sm font-semibold text-gray-900">Advanced</span>
+              <span aria-hidden="true" className="text-gray-600">
+                {showAdvanced ? '▼' : '▶'}
+              </span>
+            </button>
+
+            {showAdvanced && (
+              <div className="p-4 pt-2">
+                <InheritableField
+                  label="Thinking keep turns"
+                  hint="-1 keeps all turns; 0 or more keeps that many turns. Also governs Default mid-loop message injection fallback."
+                  inheritedValue={
+                    project.thinkingKeepTurns ??
+                    formatThinkingKeepTurnsInherited(knownDefaultKeepTurns)
+                  }
+                  isOverridden={draft.thinkingKeepTurns !== undefined}
+                  note={ignoredNote}
+                  onToggle={override =>
+                    patch({
+                      thinkingKeepTurns: override
+                        ? String(project.thinkingKeepTurns ?? knownDefaultKeepTurns ?? -1)
+                        : undefined,
+                    })
+                  }
+                >
+                  <input
+                    type="number"
+                    min="-1"
+                    value={draft.thinkingKeepTurns ?? ''}
+                    aria-label="Thinking keep turns"
+                    onChange={e => patch({ thinkingKeepTurns: e.target.value })}
+                    className="w-full rounded-lg border border-gray-300 px-3 py-2 text-base focus:border-blue-500 focus:outline-none"
+                  />
+                </InheritableField>
+
+                <InheritableField
+                  label="Prune thinking before the API call"
+                  inheritedValue={project.pruneThinkingBeforeApiCall ? 'on' : 'off'}
+                  isOverridden={draft.pruneThinkingBeforeApiCall !== undefined}
+                  note={ignoredNote}
+                  onToggle={override =>
+                    patch({
+                      pruneThinkingBeforeApiCall: override
+                        ? !!project.pruneThinkingBeforeApiCall
+                        : undefined,
+                    })
+                  }
+                >
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={draft.pruneThinkingBeforeApiCall ?? false}
+                      onChange={e => patch({ pruneThinkingBeforeApiCall: e.target.checked })}
+                      className="h-5 w-5 rounded text-blue-600"
+                    />
+                    <span>Strip older thinking blocks locally</span>
+                  </label>
+                </InheritableField>
+              </div>
+            )}
           </section>
         </div>
       </div>

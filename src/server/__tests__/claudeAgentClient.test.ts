@@ -3622,3 +3622,400 @@ describe('inspectProviderMessage', () => {
     ).resolves.toBeUndefined();
   });
 });
+
+describe('ClaudeAgentClient stream-input mid-loop steering', () => {
+  interface MockQueueBridge {
+    bridge: import('../../shared/services/api/baseClient').MidLoopQueueBridge;
+    enqueue: (
+      content: string,
+      attachments?: import('../../shared/protocol/types').MessageAttachment[]
+    ) => void;
+    peek: () => import('../../shared/protocol/types').QueuedMessageItem[];
+    listenerCount: () => number;
+  }
+
+  function makeQueueBridge(): MockQueueBridge {
+    let items: import('../../shared/protocol/types').QueuedMessageItem[] = [];
+    const listeners = new Set<() => void>();
+    let seq = 0;
+    return {
+      bridge: {
+        drainAll: () => {
+          const drained = items.slice();
+          items = [];
+          return drained;
+        },
+        requeueFront: restored => {
+          items.unshift(...restored);
+        },
+        subscribe: fn => {
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+      },
+      enqueue: (content, attachments) => {
+        items.push({
+          id: `qmsg_${++seq}`,
+          content,
+          ...(attachments ? { attachments } : {}),
+          createdAt: seq * 1000,
+        });
+        for (const fn of Array.from(listeners)) fn();
+      },
+      peek: () => items.slice(),
+      listenerCount: () => listeners.size,
+    };
+  }
+
+  /** Deferred promise helper for step-by-step mock SDK orchestration. */
+  function deferred<T = void>() {
+    let resolve!: (val: T) => void;
+    const promise = new Promise<T>(r => {
+      resolve = r;
+    });
+    return { promise, resolve };
+  }
+
+  it('flushes queued items only while a tool is active, emits mid_loop_user_consumed on command_lifecycle started, and leaves post-tool items untouched', async () => {
+    const q = makeQueueBridge();
+    const receivedInputs: Array<Record<string, unknown>> = [];
+    const steerArrived = deferred<Record<string, unknown>>();
+    const inputClosed = deferred<void>();
+    const toolGate = deferred<void>();
+
+    const fakeQuery = vi.fn((params: { prompt: unknown }) => {
+      const prompt = params.prompt as AsyncIterable<Record<string, unknown>>;
+      // Pump stdin concurrently just like the real SDK's streamInput transport.
+      void (async () => {
+        for await (const msg of prompt) {
+          receivedInputs.push(msg);
+          if (receivedInputs.length === 2) {
+            steerArrived.resolve(msg);
+          }
+        }
+        inputClosed.resolve();
+      })();
+
+      return (async function* () {
+        yield { type: 'system' as const, subtype: 'init' as const, session_id: 'sess-steer' };
+
+        // Start a tool call (activeToolUseIds becomes {'tu_1'}).
+        yield {
+          type: 'assistant' as const,
+          uuid: 'asst-1',
+          session_id: 'sess-steer',
+          message: {
+            content: [
+              { type: 'text', text: 'Running tool...' },
+              { type: 'tool_use', id: 'tu_1', name: 'mcp__gremlin__memory', input: { path: '/' } },
+            ],
+          },
+        };
+
+        // Enqueue while tool is active — client should flush immediately with priority: 'next'.
+        q.enqueue('Switch to TypeScript', [
+          {
+            id: 'att_1',
+            type: 'image',
+            mimeType: 'image/png',
+            data: 'iVBORw0KGgo=',
+            filename: 'spec.png',
+            size: 8,
+          },
+        ]);
+        const steerMsg = await steerArrived.promise;
+        const steerUuid = steerMsg.uuid as string;
+
+        // Tool finishes -> activeToolUseIds empties.
+        yield {
+          type: 'user' as const,
+          session_id: 'sess-steer',
+          parent_tool_use_id: null,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' }],
+          },
+        };
+
+        // CLI accepts and folds the steer -> command_lifecycle: started.
+        yield {
+          type: 'command_lifecycle',
+          command_uuid: steerUuid,
+          state: 'queued',
+        };
+        yield {
+          type: 'command_lifecycle',
+          command_uuid: steerUuid,
+          state: 'started',
+        };
+
+        // Enqueue a late message while Claude generates final text (no active tools!).
+        // Must NOT be flushed into stdin; must remain in queue for post-loop auto-drain.
+        q.enqueue('After-reply follow-up');
+        await toolGate.promise;
+
+        yield {
+          type: 'assistant' as const,
+          uuid: 'asst-2',
+          session_id: 'sess-steer',
+          message: {
+            content: [{ type: 'text', text: 'Switched to TypeScript!' }],
+          },
+        };
+        yield {
+          type: 'result' as const,
+          subtype: 'success' as const,
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 20, output_tokens: 10 },
+        };
+      })() as never;
+    });
+
+    const client = new ClaudeAgentClient(makeDeps(), {
+      query: fakeQuery as never,
+      sessionDir: () => '/tmp',
+      generateSessionId: () => 'sess-steer',
+    });
+
+    toolGate.resolve();
+    const chunks: StreamChunk[] = [];
+    const gen = client.sendMessageStream(
+      [userMessage('Initial prompt')],
+      'claude-opus-4-6',
+      makeApiDef(),
+      { signal: new AbortController().signal, midLoopQueue: q.bridge }
+    );
+    let step = await gen.next();
+    while (!step.done) {
+      chunks.push(step.value);
+      step = await gen.next();
+    }
+    await inputClosed.promise;
+
+    // Initial prompt + 1 mid-loop steer pushed to stdin (late message was NOT pushed).
+    expect(receivedInputs).toHaveLength(2);
+    expect(typeof receivedInputs[0].uuid).toBe('string');
+    expect(receivedInputs[1]).toMatchObject({
+      type: 'user',
+      priority: 'next',
+      parent_tool_use_id: null,
+      message: {
+        role: 'user',
+        content: [
+          expect.objectContaining({ type: 'image' }),
+          { type: 'text', text: 'Switch to TypeScript' },
+        ],
+      },
+    });
+
+    // mid_loop_user_consumed emitted when command_lifecycle started arrived.
+    const consumed = chunks.filter(
+      (c): c is Extract<StreamChunk, { type: 'mid_loop_user_consumed' }> =>
+        c.type === 'mid_loop_user_consumed'
+    );
+    expect(consumed).toHaveLength(1);
+    expect(consumed[0].items.map(i => i.content)).toEqual(['Switch to TypeScript']);
+
+    // Late message stayed cleanly in the queue and listener unsubscribed on close.
+    expect(q.peek().map(i => i.content)).toEqual(['After-reply follow-up']);
+    expect(q.listenerCount()).toBe(0);
+  });
+
+  it('requeues unconsumed in-flight steers in chronological order when the turn aborts before command_lifecycle started', async () => {
+    const q = makeQueueBridge();
+    const receivedInputs: Array<Record<string, unknown>> = [];
+    const secondSteerPushed = deferred<void>();
+    const abortCtrl = new AbortController();
+
+    const fakeQuery = vi.fn((params: { prompt: unknown }) => {
+      const prompt = params.prompt as AsyncIterable<Record<string, unknown>>;
+      void (async () => {
+        for await (const msg of prompt) {
+          receivedInputs.push(msg);
+          if (receivedInputs.length === 3) {
+            secondSteerPushed.resolve();
+          }
+        }
+      })();
+
+      return (async function* () {
+        yield { type: 'system' as const, subtype: 'init' as const, session_id: 'sess-abort' };
+        // Start a tool via partial stream content_block_start.
+        yield {
+          type: 'stream_event' as const,
+          uuid: 'se-1',
+          event: {
+            type: 'content_block_start',
+            index: 0,
+            content_block: {
+              type: 'tool_use',
+              id: 'tu_abort',
+              name: 'mcp__gremlin__memory',
+              input: {},
+            },
+          },
+        };
+        q.enqueue('Steer batch 1');
+        q.enqueue('Steer batch 2');
+        await secondSteerPushed.promise;
+
+        // Abort before any command_lifecycle: started fires; also add a 3rd item later.
+        abortCtrl.abort();
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      })() as never;
+    });
+
+    const client = new ClaudeAgentClient(makeDeps(), {
+      query: fakeQuery as never,
+      sessionDir: () => '/tmp',
+      generateSessionId: () => 'sess-abort',
+    });
+
+    const gen = client.sendMessageStream([userMessage('Go')], 'claude-opus-4-6', makeApiDef(), {
+      signal: abortCtrl.signal,
+      midLoopQueue: q.bridge,
+    });
+    await expect(
+      (async () => {
+        let s = await gen.next();
+        while (!s.done) s = await gen.next();
+      })()
+    ).rejects.toThrow(/aborted/);
+
+    // Both unconsumed pushes were restored in original chronological order.
+    expect(q.peek().map(i => i.content)).toEqual(['Steer batch 1', 'Steer batch 2']);
+    expect(q.listenerCount()).toBe(0);
+  });
+
+  it('keeps one-shot prompt and never subscribes to midLoopQueue when midLoopUserMessageMode is not-supported', async () => {
+    const q = makeQueueBridge();
+    q.enqueue('Queued before turn');
+    const promptSink: { value?: unknown } = {};
+    const fakeQuery = makeFakeQuery({ text: 'Done' }, {}, promptSink);
+
+    const client = new ClaudeAgentClient(makeDeps(), {
+      query: fakeQuery as never,
+      sessionDir: () => '/tmp',
+      generateSessionId: () => 'sess-optout',
+    });
+
+    const gen = client.sendMessageStream(
+      [userMessage('Plain prompt')],
+      'claude-opus-4-6',
+      makeApiDef({ advancedSettings: { midLoopUserMessageMode: 'not-supported' } }),
+      { signal: new AbortController().signal, midLoopQueue: q.bridge }
+    );
+    let step = await gen.next();
+    while (!step.done) step = await gen.next();
+
+    // Plain string prompt (one-shot) — NOT an AsyncMessageQueue.
+    expect(promptSink.value).toBe('Plain prompt');
+    expect(q.peek().map(i => i.content)).toEqual(['Queued before turn']);
+    expect(q.listenerCount()).toBe(0);
+  });
+
+  it('flushes pre-queued items when a tool starts and accepts nested system:command_lifecycle frames', async () => {
+    const q = makeQueueBridge();
+    // Queued BEFORE any tool starts — must NOT flush during initial thinking, only once tool_use starts.
+    q.enqueue('Pre-queued A');
+    q.enqueue('Pre-queued B');
+    const receivedInputs: Array<Record<string, unknown>> = [];
+    const steerArrived = deferred<Record<string, unknown>>();
+    const inputClosed = deferred<void>();
+
+    const fakeQuery = vi.fn((params: { prompt: unknown }) => {
+      const prompt = params.prompt as AsyncIterable<Record<string, unknown>>;
+      void (async () => {
+        for await (const msg of prompt) {
+          receivedInputs.push(msg);
+          if (receivedInputs.length === 2) steerArrived.resolve(msg);
+        }
+        inputClosed.resolve();
+      })();
+
+      return (async function* () {
+        yield { type: 'system' as const, subtype: 'init' as const, session_id: 'sess-preq' };
+        // Thinking only — still no active tool, so pre-queued items stay in queue.
+        yield {
+          type: 'assistant' as const,
+          uuid: 'asst-think',
+          session_id: 'sess-preq',
+          message: { content: [{ type: 'thinking', thinking: 'hmm' }] },
+        };
+        expect(q.peek()).toHaveLength(2);
+
+        // Tool call starts -> immediate flush of both pre-queued items coalesced into one steer.
+        yield {
+          type: 'assistant' as const,
+          uuid: 'asst-tool',
+          session_id: 'sess-preq',
+          message: {
+            content: [{ type: 'tool_use', id: 'tu_pre', name: 'mcp__gremlin__memory', input: {} }],
+          },
+        };
+        const steerMsg = await steerArrived.promise;
+        yield {
+          type: 'user' as const,
+          session_id: 'sess-preq',
+          parent_tool_use_id: null,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool_result', tool_use_id: 'tu_pre', content: 'done' }],
+          },
+        };
+        yield {
+          type: 'system',
+          subtype: 'command_lifecycle',
+          command_uuid: steerMsg.uuid,
+          state: 'started',
+        };
+        yield {
+          type: 'assistant' as const,
+          uuid: 'asst-final',
+          session_id: 'sess-preq',
+          message: { content: [{ type: 'text', text: 'Handled both!' }] },
+        };
+        yield {
+          type: 'result' as const,
+          subtype: 'success' as const,
+          stop_reason: 'end_turn',
+          usage: { input_tokens: 15, output_tokens: 5 },
+        };
+      })() as never;
+    });
+
+    const client = new ClaudeAgentClient(makeDeps(), {
+      query: fakeQuery as never,
+      sessionDir: () => '/tmp',
+      generateSessionId: () => 'sess-preq',
+    });
+
+    const chunks: StreamChunk[] = [];
+    const gen = client.sendMessageStream([userMessage('Start')], 'claude-opus-4-6', makeApiDef(), {
+      signal: new AbortController().signal,
+      midLoopQueue: q.bridge,
+    });
+    let step = await gen.next();
+    while (!step.done) {
+      chunks.push(step.value);
+      step = await gen.next();
+    }
+    await inputClosed.promise;
+
+    expect(receivedInputs).toHaveLength(2);
+    expect(receivedInputs[1]).toMatchObject({
+      priority: 'next',
+      message: {
+        role: 'user',
+        content: [{ type: 'text', text: 'Pre-queued A\n\nPre-queued B' }],
+      },
+    });
+    const consumed = chunks.filter(
+      (c): c is Extract<StreamChunk, { type: 'mid_loop_user_consumed' }> =>
+        c.type === 'mid_loop_user_consumed'
+    );
+    expect(consumed).toHaveLength(1);
+    expect(consumed[0].items.map(i => i.content)).toEqual(['Pre-queued A', 'Pre-queued B']);
+    expect(q.peek()).toEqual([]);
+  });
+});

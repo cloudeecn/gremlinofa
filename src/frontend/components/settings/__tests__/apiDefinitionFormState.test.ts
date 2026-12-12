@@ -5,6 +5,7 @@ import {
   EMPTY_API_DEFINITION_FORM,
   apiDefinitionToForm,
   buildAdvancedSettings,
+  effectiveMidLoopUserMessageMode,
   effectiveReasoningDialect,
   formToApiDefinition,
   typeSpecificAdvancedFields,
@@ -95,6 +96,7 @@ describe('buildAdvancedSettings', () => {
       enableCacheDiagnostics: false,
       useStreamAccumulator: false,
       flexTierSupported: false,
+      midLoopUserMessageModes: ['default', 'not-supported'],
     });
     expect(buildAdvancedSettings({ ...everyFlagOn, apiType: 'agy' })).toEqual({
       isSubscription: true,
@@ -192,15 +194,83 @@ describe('buildAdvancedSettings', () => {
       reasoningDialect: 'thinking-object' as const,
       reasoningDialectOverride: true,
       flexTierSupported: true,
+      midLoopUserMessageMode: 'append-to-tool-result' as const,
     };
     const form = apiDefinitionToForm(makeDefinition({ advancedSettings }));
     expect(buildAdvancedSettings(form)).toEqual(advancedSettings);
 
-    const agentSettings = { isSubscription: true, treatFallbackAsError: true };
+    const agentSettings = {
+      isSubscription: true,
+      treatFallbackAsError: true,
+      midLoopUserMessageMode: 'stream-input' as const,
+    };
     const agentForm = apiDefinitionToForm(
       makeDefinition({ apiType: 'claude-agent', advancedSettings: agentSettings })
     );
     expect(buildAdvancedSettings(agentForm)).toEqual(agentSettings);
+  });
+
+  it("omits 'default' midLoopUserMessageMode and scrubs modes unsupported by the selected apiType", () => {
+    expect(
+      buildAdvancedSettings({ ...EMPTY_API_DEFINITION_FORM, midLoopUserMessageMode: 'default' })
+    ).toBeUndefined();
+
+    expect(
+      buildAdvancedSettings({
+        ...EMPTY_API_DEFINITION_FORM,
+        apiType: 'anthropic',
+        midLoopUserMessageMode: 'stream-input',
+      })
+    ).toBeUndefined();
+
+    expect(
+      buildAdvancedSettings({
+        ...EMPTY_API_DEFINITION_FORM,
+        apiType: 'google',
+        midLoopUserMessageMode: 'mid-system-message',
+      })
+    ).toBeUndefined();
+
+    expect(
+      buildAdvancedSettings({
+        ...EMPTY_API_DEFINITION_FORM,
+        apiType: 'agy',
+        midLoopUserMessageMode: 'not-supported',
+      })
+    ).toEqual({ midLoopUserMessageMode: 'not-supported' });
+  });
+});
+
+describe('effectiveMidLoopUserMessageMode', () => {
+  it('exposes the exact selectable modes per apiType and scrubs unsupported ones to default', () => {
+    expect(typeSpecificAdvancedFields('claude-agent').midLoopUserMessageModes).toEqual([
+      'default',
+      'stream-input',
+      'not-supported',
+    ]);
+    expect(typeSpecificAdvancedFields('google').midLoopUserMessageModes).not.toContain(
+      'mid-system-message'
+    );
+    expect(typeSpecificAdvancedFields('bedrock').midLoopUserMessageModes).not.toContain(
+      'mid-system-message'
+    );
+    expect(typeSpecificAdvancedFields('anthropic').midLoopUserMessageModes).toContain(
+      'mid-system-message'
+    );
+    expect(
+      effectiveMidLoopUserMessageMode({
+        ...EMPTY_API_DEFINITION_FORM,
+        apiType: 'claude-agent',
+        midLoopUserMessageMode: 'stream-input',
+      })
+    ).toBe('stream-input');
+    expect(
+      effectiveMidLoopUserMessageMode({
+        ...EMPTY_API_DEFINITION_FORM,
+        apiType: 'responses_api',
+        midLoopUserMessageMode: 'stream-input',
+      })
+    ).toBe('default');
   });
 });
 

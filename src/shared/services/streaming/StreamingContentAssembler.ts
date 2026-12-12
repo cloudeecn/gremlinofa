@@ -153,6 +153,7 @@ export class StreamingContentAssembler {
 
       case 'token_usage':
       case 'agy_session':
+      case 'mid_loop_user_consumed':
         // Bookkeeping chunks - not for rendering
         break;
 

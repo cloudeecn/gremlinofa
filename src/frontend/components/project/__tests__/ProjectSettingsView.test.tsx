@@ -620,4 +620,51 @@ describe('ProjectSettingsView form', () => {
       expect.objectContaining({ reasoningSummary: 'omit' })
     );
   });
+
+  it('places Keep Thinking Turns and Prune thinking blocks inside Advanced with dynamic model-default placeholder', async () => {
+    mockLoadedProject = { ...mockProject, modelId: 'claude-opus-4-6', enableReasoning: true };
+    const { rerender } = await renderWithRouter();
+
+    // Not inside Reasoning even when Reasoning is enabled
+    expect(screen.queryByLabelText('Keep Thinking Turns')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText('Prune thinking blocks before API call')
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Budget Tokens')).toBeInTheDocument();
+
+    // Open Advanced
+    fireEvent.click(screen.getByText('Advanced'));
+
+    const keepTurnsInput = screen.getByLabelText('Keep Thinking Turns') as HTMLInputElement;
+    const pruneCheckbox = screen.getByLabelText(
+      'Prune thinking blocks before API call'
+    ) as HTMLInputElement;
+
+    expect(keepTurnsInput.placeholder).toBe('Model default (all turns)');
+    expect(pruneCheckbox).toBeDisabled();
+
+    // Setting 0+ enables pruning
+    fireEvent.change(keepTurnsInput, { target: { value: '2' } });
+    expect(pruneCheckbox).toBeEnabled();
+    fireEvent.click(pruneCheckbox);
+    expect(pruneCheckbox).toBeChecked();
+
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
+    expect(mockUpdateProject).toHaveBeenCalledWith(
+      expect.objectContaining({ thinkingKeepTurns: 2, pruneThinkingBeforeApiCall: true })
+    );
+
+    // Switching to an older thinking model updates the dynamic placeholder to 1 turn
+    mockLoadedProject = { ...mockProject, modelId: 'claude-sonnet-4-5', enableReasoning: false };
+    rerender(
+      <MemoryRouter>
+        <ProjectSettingsView projectId="project-1" />
+      </MemoryRouter>
+    );
+    expect((screen.getByLabelText('Keep Thinking Turns') as HTMLInputElement).placeholder).toBe(
+      'Model default (1 turn)'
+    );
+  });
 });

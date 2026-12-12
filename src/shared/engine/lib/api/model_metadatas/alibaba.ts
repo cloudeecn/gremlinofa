@@ -19,12 +19,17 @@ const QWEN_API_TYPES: ModelKnowledge['matches'][number]['apiType'] = [
   'responses_api',
 ];
 
-const QWEN_COMMON = {
+const QWEN_BASE = {
   contextWindow: 1000000,
   reasoningMode: 'optional',
   reasoningDialect: 'enable-thinking',
-  reasoningHistoryParam: 'preserve_thinking',
+  defaultThinkingKeepTurns: 1,
   supportsTools: true,
+} satisfies Partial<ModelKnowledge>;
+
+const QWEN_COMMON = {
+  ...QWEN_BASE,
+  reasoningHistoryParam: 'preserve_thinking',
 } satisfies Partial<ModelKnowledge>;
 
 export const ALIBABA_MODELS: ModelKnowledge[] = [
@@ -62,6 +67,8 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     ...QWEN_COMMON,
   },
   // Qwen 3.8 Flash. Implicit and explicit cache reads both bill 0.016.
+  // Live-probed (development.md): never keeps earlier-turn reasoning even with
+  // `preserve_thinking`, so it omits `reasoningHistoryParam`.
   {
     matches: [{ apiType: QWEN_API_TYPES, modelIdFuzz: [{ modelIdPrefix: 'qwen3.8-flash' }] }],
     inputPrice: 0.15,
@@ -69,7 +76,7 @@ export const ALIBABA_MODELS: ModelKnowledge[] = [
     outputPrice: 0.47,
     maxOutputTokens: 131072,
     supportedReasoningEfforts: QWEN_3_8_EFFORTS,
-    ...QWEN_COMMON,
+    ...QWEN_BASE,
   },
   // Qwen 3.8 27B (2026-08-17), flat up to 1M. Cache read is the implicit-cache
   // rate; explicit caching ($0.05 read / $0.625 write) not billed.

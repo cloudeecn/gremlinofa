@@ -82,4 +82,14 @@ export type {
   ToolInventoryEntry,
 } from './methods';
 
+export type {
+  ChatQueuePauseReason,
+  ChatQueueState,
+  MidLoopUserMessageMode,
+  QueuedAttachmentSummary,
+  QueuedMessageItem,
+  QueuedMessageSummary,
+  ResolvedMidLoopUserMessageMode,
+} from './types';
+
 export type { ConnectionState, Transport } from './transport';

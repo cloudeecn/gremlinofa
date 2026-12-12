@@ -131,4 +131,13 @@ export interface ChatInputProps {
   softStopRequested?: boolean;
   /** Callback to request soft stop of the agentic loop */
   onRequestSoftStop?: () => void;
+  /**
+   * Queue the composed message instead of starting a loop immediately.
+   * Provided while a loop is running (beside Stop) or while the queue is paused.
+   */
+  onQueue?: () => void;
+  /** True when queuing is blocked (e.g. snapshot replay). */
+  queueDisabled?: boolean;
+  /** Delivery timing hint shown in the Queue button tooltip. */
+  queueModeHint?: 'next-turn' | 'after-reply' | 'paused';
 }

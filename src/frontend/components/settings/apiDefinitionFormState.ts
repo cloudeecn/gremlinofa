@@ -6,8 +6,14 @@
  * which advanced flags get written) are unit-testable without rendering.
  */
 
-import type { APIDefinition, APIType, ReasoningDialect } from '../../../shared/protocol/types';
+import type {
+  APIDefinition,
+  APIType,
+  MidLoopUserMessageMode,
+  ReasoningDialect,
+} from '../../../shared/protocol/types';
 import { usesHostCli } from '../../../shared/protocol/apiDefinition';
+import { selectableMidLoopModes } from '../../../shared/engine/lib/midLoopUserMessage';
 
 export type AdvancedSettings = NonNullable<APIDefinition['advancedSettings']>;
 
@@ -41,6 +47,7 @@ export interface ApiDefinitionFormState {
   enableCacheDiagnostics: boolean;
   useStreamAccumulator: boolean;
   flexTierSupported: boolean;
+  midLoopUserMessageMode: MidLoopUserMessageMode;
 }
 
 export const EMPTY_API_DEFINITION_FORM: ApiDefinitionFormState = {
@@ -71,6 +78,7 @@ export const EMPTY_API_DEFINITION_FORM: ApiDefinitionFormState = {
   enableCacheDiagnostics: false,
   useStreamAccumulator: false,
   flexTierSupported: false,
+  midLoopUserMessageMode: 'default',
 };
 
 /**
@@ -110,6 +118,8 @@ export interface TypeSpecificAdvancedFields {
   enableCacheDiagnostics: boolean;
   useStreamAccumulator: boolean;
   flexTierSupported: boolean;
+  /** Mid-loop injection strategies the type supports (always includes `'default'` and `'not-supported'`). */
+  midLoopUserMessageModes: readonly MidLoopUserMessageMode[];
 }
 
 /**
@@ -144,6 +154,7 @@ export function typeSpecificAdvancedFields(apiType: APIType): TypeSpecificAdvanc
     enableCacheDiagnostics: apiType === 'anthropic' || apiType === 'responses_api',
     useStreamAccumulator: apiType === 'responses_api',
     flexTierSupported: !isChatgptSubscription && !isAgy,
+    midLoopUserMessageModes: selectableMidLoopModes(apiType),
   };
 }
 
@@ -152,6 +163,17 @@ export function effectiveReasoningDialect(form: ApiDefinitionFormState): Reasoni
   return typeSpecificAdvancedFields(form.apiType).reasoningDialects.includes(form.reasoningDialect)
     ? form.reasoningDialect
     : 'openai';
+}
+
+/** The mid-loop mode the form shows and saves: one the type can't use falls back to `'default'`. */
+export function effectiveMidLoopUserMessageMode(
+  form: ApiDefinitionFormState
+): MidLoopUserMessageMode {
+  return typeSpecificAdvancedFields(form.apiType).midLoopUserMessageModes.includes(
+    form.midLoopUserMessageMode
+  )
+    ? form.midLoopUserMessageMode
+    : 'default';
 }
 
 /** Stored dialect for a definition, reading the legacy `deFactoThinking` boolean. */
@@ -191,6 +213,7 @@ export function apiDefinitionToForm(def: APIDefinition): ApiDefinitionFormState 
     enableCacheDiagnostics: advanced?.enableCacheDiagnostics || false,
     useStreamAccumulator: advanced?.useStreamAccumulator || false,
     flexTierSupported: advanced?.flexTierSupported || false,
+    midLoopUserMessageMode: advanced?.midLoopUserMessageMode ?? 'default',
   };
 }
 
@@ -203,6 +226,7 @@ export function apiDefinitionToForm(def: APIDefinition): ApiDefinitionFormState 
 export function buildAdvancedSettings(form: ApiDefinitionFormState): AdvancedSettings | undefined {
   const shown = typeSpecificAdvancedFields(form.apiType);
   const reasoningDialect = effectiveReasoningDialect(form);
+  const midLoopUserMessageMode = effectiveMidLoopUserMessageMode(form);
   const settings: AdvancedSettings = {
     ...(shown.pruneThinking && form.pruneThinking && { pruneThinking: true }),
     ...(shown.pruneEmptyText && form.pruneEmptyText && { pruneEmptyText: true }),
@@ -224,6 +248,7 @@ export function buildAdvancedSettings(form: ApiDefinitionFormState): AdvancedSet
       form.enableCacheDiagnostics && { enableCacheDiagnostics: true }),
     ...(shown.useStreamAccumulator && form.useStreamAccumulator && { useStreamAccumulator: true }),
     ...(shown.flexTierSupported && form.flexTierSupported && { flexTierSupported: true }),
+    ...(midLoopUserMessageMode !== 'default' && { midLoopUserMessageMode }),
   };
   return Object.keys(settings).length > 0 ? settings : undefined;
 }

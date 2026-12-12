@@ -215,7 +215,7 @@ describe('tools', () => {
 });
 
 describe('provider notes', () => {
-  it('marks the knobs Claude Agent ignores, including Verbosity', () => {
+  it('marks the knobs Claude Agent ignores, including Verbosity and Advanced fields', () => {
     render(
       <ChatSettingsPanel
         chat={chat()}
@@ -230,14 +230,19 @@ describe('provider notes', () => {
         onClose={vi.fn()}
       />
     );
-    expect(screen.getAllByText('Ignored by Claude Agent.')).toHaveLength(6);
+    // 4 visible while Advanced is collapsed (Temperature, Max output tokens, Budget tokens, Verbosity)
+    expect(screen.getAllByText('Ignored by Claude Agent.')).toHaveLength(4);
     const verbosityRow = document.querySelector(
       '[role="radiogroup"][aria-label="Verbosity source"]'
     )?.parentElement?.parentElement;
     expect(verbosityRow).toHaveTextContent('Ignored by Claude Agent.');
+
+    // Expanding Advanced reveals Thinking keep turns and Prune thinking
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getAllByText('Ignored by Claude Agent.')).toHaveLength(6);
   });
 
-  it('marks the knobs agy ignores, including Verbosity', () => {
+  it('marks the knobs agy ignores, including Verbosity and Advanced fields', () => {
     render(
       <ChatSettingsPanel
         chat={chat()}
@@ -252,11 +257,14 @@ describe('provider notes', () => {
         onClose={vi.fn()}
       />
     );
-    expect(screen.getAllByText('Ignored by agy.')).toHaveLength(6);
+    expect(screen.getAllByText('Ignored by agy.')).toHaveLength(4);
     const verbosityRow = document.querySelector(
       '[role="radiogroup"][aria-label="Verbosity source"]'
     )?.parentElement?.parentElement;
     expect(verbosityRow).toHaveTextContent('Ignored by agy.');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getAllByText('Ignored by agy.')).toHaveLength(6);
   });
 
   it('omits them for other providers', () => {
@@ -369,5 +377,51 @@ describe('dirty state', () => {
       finishSave();
     });
     expect(screen.getByText('Saved')).toBeTruthy();
+  });
+});
+
+describe('advanced section', () => {
+  it('hides Thinking keep turns and Prune thinking inside collapsible Advanced and shows dynamic model defaults', () => {
+    render(
+      <ChatSettingsPanel
+        chat={chat()}
+        project={project}
+        apiDefinitions={apiDefinitions}
+        currentApiDefId="api_1"
+        currentModelId="claude-opus-4-6"
+        onOpenModelSelector={vi.fn()}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    expect(screen.queryByText('Thinking keep turns')).toBeNull();
+    expect(screen.queryByText('Prune thinking before the API call')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getByText('Thinking keep turns')).toBeTruthy();
+    expect(screen.getByText('Project: model default (all)')).toBeTruthy();
+    expect(screen.getByText('Prune thinking before the API call')).toBeTruthy();
+  });
+
+  it('shows model default (1) for single-turn CoT models and auto-expands when chat overrides exist', () => {
+    const { unmount } = render(
+      <ChatSettingsPanel
+        chat={chat()}
+        project={project}
+        apiDefinitions={apiDefinitions}
+        currentApiDefId="api_1"
+        currentModelId="claude-sonnet-4-5"
+        onOpenModelSelector={vi.fn()}
+        onSave={vi.fn()}
+        onClose={vi.fn()}
+      />
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Advanced' }));
+    expect(screen.getByText('Project: model default (1)')).toBeTruthy();
+    unmount();
+
+    // Auto-expands when the chat already has a thinkingKeepTurns override
+    renderPanel({ thinkingKeepTurns: 3 });
+    expect(fieldByLabel('Thinking keep turns').value).toBe('3');
   });
 });

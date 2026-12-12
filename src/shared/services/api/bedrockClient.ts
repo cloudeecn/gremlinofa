@@ -16,6 +16,7 @@ import {
   type ImageFormat,
   type Message as BedrockMessage,
   type Tool,
+  type ToolResultContentBlock,
   type SystemContentBlock,
   type ToolConfiguration,
   type VideoFormat,
@@ -38,6 +39,7 @@ import type {
   ModelReasoningMode,
   ReasoningEffort,
   ReasoningSummary,
+  ResolvedMidLoopUserMessageMode,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
@@ -61,8 +63,14 @@ import {
   tidyAgnosticMessage,
 } from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../engine/lib/midLoopUserMessage';
 import { mapAnthropicEffort, mapAnthropicThinkingDisplay } from '../../engine/lib/reasoningEffort';
 import type { APIServiceDeps } from './apiService';
+import {
+  frameMidLoopUserText,
+  MID_LOOP_BRIDGE_TEXT,
+  shouldSkipMidLoopInThinkingBoundary,
+} from './midLoopWireHelper';
 import {
   createMapperState,
   mapBedrockStreamEvent,
@@ -479,13 +487,16 @@ function tidyMessages(
   tidyToolNames: Set<string> | undefined,
   pruneThinking: boolean,
   pruneEmptyText: boolean,
-  pruneThinkingKeepTurns: number | undefined
+  pruneThinkingKeepTurns: number | undefined,
+  skipMidLoopUserMessages = false
 ): Message<unknown>[] {
   const checkpointIdx = findCheckpointIndex(messages, checkpointMessageId);
   const projectPruneActive = pruneThinkingKeepTurns !== undefined && pruneThinkingKeepTurns >= 0;
   const effectiveKeep = projectPruneActive ? (pruneThinkingKeepTurns as number) : 1;
   const anyPrune = pruneThinking || pruneEmptyText || projectPruneActive;
-  const thinkingBoundary = anyPrune ? findThinkingBoundaryN(messages, effectiveKeep) : -1;
+  const thinkingBoundary = anyPrune
+    ? findThinkingBoundaryN(messages, effectiveKeep, { skipMidLoopUserMessages })
+    : -1;
 
   if (checkpointIdx === -1 && thinkingBoundary <= 0) return messages;
 
@@ -573,6 +584,129 @@ function tidyMessages(
   }
 
   return result;
+}
+
+function isBedrockToolResultBlock(block: ContentBlock): boolean {
+  return 'toolResult' in block && block.toolResult !== undefined;
+}
+
+/**
+ * Merge two Bedrock user-message block arrays while guaranteeing every
+ * `toolResult` block precedes any non-toolResult blocks.
+ */
+function mergeBedrockUserBlocks(
+  existing: ContentBlock[],
+  incoming: ContentBlock[]
+): ContentBlock[] {
+  const toolResults: ContentBlock[] = [];
+  const other: ContentBlock[] = [];
+  for (const block of existing) {
+    if (isBedrockToolResultBlock(block)) toolResults.push(block);
+    else other.push(block);
+  }
+  for (const block of incoming) {
+    if (isBedrockToolResultBlock(block)) toolResults.push(block);
+    else other.push(block);
+  }
+  return [...toolResults, ...other];
+}
+
+function buildBedrockInjectedFileBlocks(
+  files: InjectedFile[] | undefined,
+  injectionMode: Message<unknown>['content']['injectionMode']
+): ContentBlock[] {
+  if (!files?.length || !injectionMode) return [];
+  const mode = effectiveInjectionMode(injectionMode, 'bedrock');
+  const blocks: ContentBlock[] = [];
+  if (mode === 'as-file') {
+    const encoder = new TextEncoder();
+    for (const file of files) {
+      const sanitizedName = sanitizeBedrockDocumentName(file.path);
+      blocks.push({
+        document: {
+          format: 'txt',
+          name: sanitizedName,
+          source: { bytes: encoder.encode(wrapInjectedFile(file)) },
+        },
+      });
+    }
+  } else if (mode === 'separate-block') {
+    for (const file of files) {
+      blocks.push({ text: buildSeparateBlockText(file) });
+    }
+  }
+  return blocks;
+}
+
+/**
+ * Append a mid-loop user message's framed text (plus image/document/video
+ * blocks) into the last `toolResult.content[]` without mutating stored history.
+ * Audio attachments (unsupported inside `ToolResultContentBlock`) fall back to
+ * sibling blocks on the same `user` message so nothing is dropped.
+ */
+function appendUserMessageToLastBedrockToolResult(
+  wireUserMsg: BedrockMessage,
+  msg: Message<BedrockFullContent>
+): boolean {
+  if (wireUserMsg.role !== 'user' || !wireUserMsg.content?.length) return false;
+
+  let lastToolIdx = -1;
+  for (let j = wireUserMsg.content.length - 1; j >= 0; j--) {
+    if (isBedrockToolResultBlock(wireUserMsg.content[j])) {
+      lastToolIdx = j;
+      break;
+    }
+  }
+  if (lastToolIdx === -1) return false;
+
+  const addedBlocks: ToolResultContentBlock[] = [];
+  const siblingFallback: ContentBlock[] = [];
+
+  for (const block of buildBedrockInjectedFileBlocks(
+    msg.content.injectedFiles,
+    msg.content.injectionMode
+  )) {
+    addedBlocks.push(block as ToolResultContentBlock);
+  }
+
+  if (msg.content.content.trim()) {
+    addedBlocks.push({ text: frameMidLoopUserText(msg.content.content) });
+  }
+
+  for (const block of buildBedrockInjectedFileBlocks(
+    msg.content.injectedFilesAfter,
+    msg.content.injectionMode
+  )) {
+    addedBlocks.push(block as ToolResultContentBlock);
+  }
+
+  if (msg.attachments?.length) {
+    for (const attachment of msg.attachments) {
+      const block = buildBedrockAttachmentBlock(attachment);
+      if (attachment.type === 'audio') {
+        siblingFallback.push(block);
+      } else {
+        addedBlocks.push(block as ToolResultContentBlock);
+      }
+    }
+  }
+
+  if (addedBlocks.length === 0 && siblingFallback.length === 0) return true;
+
+  const lastBlock = wireUserMsg.content[lastToolIdx] as ContentBlock.ToolResultMember;
+  const existingToolContent = lastBlock.toolResult.content ?? [];
+  const nextContent = wireUserMsg.content.slice();
+  if (addedBlocks.length > 0) {
+    nextContent[lastToolIdx] = {
+      toolResult: {
+        ...lastBlock.toolResult,
+        content: [...existingToolContent, ...addedBlocks],
+      },
+    };
+  }
+  wireUserMsg.content =
+    siblingFallback.length > 0 ? mergeBedrockUserBlocks(nextContent, siblingFallback) : nextContent;
+  return true;
 }
 
 interface BedrockSendOptions {
@@ -849,6 +983,16 @@ export class BedrockClient implements APIClient {
     apiDefinition: APIDefinition,
     options: BedrockSendOptions
   ): Promise<BedrockBuiltRequest> {
+    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: modelMeta,
+      enableReasoning: options.enableReasoning,
+      configuredThinkingKeepTurns: options.thinkingKeepTurns,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const skipMidLoopUserMessages = shouldSkipMidLoopInThinkingBoundary(midLoopMode);
+
     // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
     const tidiedMessages = tidyMessages(
       messages,
@@ -856,11 +1000,12 @@ export class BedrockClient implements APIClient {
       options.tidyToolNames,
       apiDefinition.advancedSettings?.pruneThinking ?? false,
       apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-      options.pruneThinkingKeepTurns
+      options.pruneThinkingKeepTurns,
+      skipMidLoopUserMessages
     ) as typeof messages;
 
     // Convert messages to Bedrock format
-    const bedrockMessages = this.convertMessages(tidiedMessages);
+    const bedrockMessages = this.convertMessages(tidiedMessages, midLoopMode);
 
     // Build tool config
     const toolConfig = this.buildToolConfig(options.enabledTools, options.toolOptions);
@@ -878,7 +1023,6 @@ export class BedrockClient implements APIClient {
 
     // Detect model reasoning type and build appropriate config
     const modelReasoningType = detectBedrockReasoningType(modelId);
-    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
     const additionalModelRequestFields = buildReasoningConfig(modelReasoningType, {
       ...options,
       supportsAdaptiveReasoning: modelMeta.supportsAdaptiveReasoning,
@@ -1035,16 +1179,22 @@ export class BedrockClient implements APIClient {
    * Convert our message format to Bedrock format.
    * Handles base64�Uint8Array conversion for fields stored as base64 for JSON serialization.
    */
-  private convertMessages(messages: Message<BedrockFullContent>[]): BedrockMessage[] {
-    return messages.map(msg => {
+  private convertMessages(
+    messages: Message<BedrockFullContent>[],
+    midLoopMode: ResolvedMidLoopUserMessageMode
+  ): BedrockMessage[] {
+    const toBedrockBlocks = (
+      msg: Message<BedrockFullContent>
+    ): { role: 'user' | 'assistant'; content: ContentBlock[]; isToolResult: boolean } => {
       // Use fullContent if available and from Bedrock
       if (msg.content.modelFamily === 'bedrock' && msg.content.fullContent) {
-        // Transform fullContent to convert base64 strings back to Uint8Array where needed
         const transformedContent = this.transformContentForApi(msg.content.fullContent);
-        return {
-          role: msg.role === 'user' ? ('user' as const) : ('assistant' as const),
-          content: transformedContent,
-        };
+        const role = msg.role === 'user' ? ('user' as const) : ('assistant' as const);
+        const isToolResult =
+          role === 'user' &&
+          (Boolean(msg.content.toolResults?.length) ||
+            transformedContent.some(isBedrockToolResultBlock));
+        return { role, content: transformedContent, isToolResult };
       }
 
       // Cross-model reconstruction: assistant with tool calls
@@ -1062,7 +1212,7 @@ export class BedrockClient implements APIClient {
             },
           });
         }
-        return { role: 'assistant' as const, content: contentBlocks };
+        return { role: 'assistant' as const, content: contentBlocks, isToolResult: false };
       }
 
       // Cross-model reconstruction: user with tool results
@@ -1074,7 +1224,7 @@ export class BedrockClient implements APIClient {
             status: tr.is_error ? ('error' as const) : ('success' as const),
           },
         }));
-        return { role: 'user' as const, content: contentBlocks };
+        return { role: 'user' as const, content: contentBlocks, isToolResult: true };
       }
 
       // Fall back to text content
@@ -1088,41 +1238,89 @@ export class BedrockClient implements APIClient {
 
       // Add injected file blocks based on injection mode. `injectedFiles` goes
       // before the text block, `injectedFilesAfter` after it.
-      const pushInjectedFiles = (files?: InjectedFile[]) => {
-        if (!files?.length || !msg.content.injectionMode) return;
-        const mode = effectiveInjectionMode(msg.content.injectionMode, 'bedrock');
-        if (mode === 'as-file') {
-          for (const file of files) {
-            const sanitizedName = sanitizeBedrockDocumentName(file.path);
-            const encoder = new TextEncoder();
-            contentBlocks.push({
-              document: {
-                format: 'txt',
-                name: sanitizedName,
-                source: { bytes: encoder.encode(wrapInjectedFile(file)) },
-              },
-            });
-          }
-        } else if (mode === 'separate-block') {
-          for (const file of files) {
-            contentBlocks.push({ text: buildSeparateBlockText(file) });
-          }
-        }
-      };
-      pushInjectedFiles(msg.content.injectedFiles);
+      contentBlocks.push(
+        ...buildBedrockInjectedFileBlocks(msg.content.injectedFiles, msg.content.injectionMode)
+      );
 
       // Add text content
       if (msg.content.content.trim()) {
         contentBlocks.push({ text: msg.content.content });
       }
 
-      pushInjectedFiles(msg.content.injectedFilesAfter);
+      contentBlocks.push(
+        ...buildBedrockInjectedFileBlocks(msg.content.injectedFilesAfter, msg.content.injectionMode)
+      );
 
       return {
         role: msg.role === 'user' ? ('user' as const) : ('assistant' as const),
         content: contentBlocks,
+        isToolResult: false,
       };
-    });
+    };
+
+    const bedrockMessages: BedrockMessage[] = [];
+    const mergeOrPushUser = (content: ContentBlock[]) => {
+      const prevWire = bedrockMessages[bedrockMessages.length - 1];
+      if (prevWire && prevWire.role === 'user') {
+        prevWire.content = mergeBedrockUserBlocks(prevWire.content ?? [], content);
+      } else {
+        bedrockMessages.push({ role: 'user', content });
+      }
+    };
+
+    let afterToolResultRun = false;
+    let bridgeEmittedForRun = false;
+
+    for (const msg of messages) {
+      const converted = toBedrockBlocks(msg);
+
+      if (converted.role === 'assistant') {
+        afterToolResultRun = false;
+        bridgeEmittedForRun = false;
+        bedrockMessages.push({ role: 'assistant', content: converted.content });
+        continue;
+      }
+
+      if (converted.isToolResult) {
+        afterToolResultRun = true;
+        bridgeEmittedForRun = false;
+        mergeOrPushUser(converted.content);
+        continue;
+      }
+
+      if (afterToolResultRun) {
+        if (midLoopMode === 'append-to-tool-result') {
+          const prevWire = bedrockMessages[bedrockMessages.length - 1];
+          if (!prevWire || !appendUserMessageToLastBedrockToolResult(prevWire, msg)) {
+            mergeOrPushUser(converted.content);
+          }
+          continue;
+        }
+
+        if (midLoopMode === 'synthetic-assistant-bridge') {
+          if (!bridgeEmittedForRun) {
+            bedrockMessages.push({
+              role: 'assistant',
+              content: [{ text: MID_LOOP_BRIDGE_TEXT }],
+            });
+            bridgeEmittedForRun = true;
+            bedrockMessages.push({ role: 'user', content: converted.content });
+          } else {
+            mergeOrPushUser(converted.content);
+          }
+          continue;
+        }
+
+        // 'beside-tool-result' and safe fallback for 'not-supported'
+        mergeOrPushUser(converted.content);
+        continue;
+      }
+
+      // General consecutive-user merge so Bedrock never receives adjacent role:'user' turns
+      mergeOrPushUser(converted.content);
+    }
+
+    return bedrockMessages;
   }
 
   /**

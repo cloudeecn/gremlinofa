@@ -53,10 +53,17 @@ import {
   tidyAgnosticMessage,
 } from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../engine/lib/midLoopUserMessage';
 import {
   populateFromOpenRouterModel,
   type OpenRouterModel,
 } from '../../engine/lib/api/model_metadatas/openRouterModelMapper';
+import {
+  extractMidLoopPlainText,
+  frameMidLoopUserText,
+  MID_LOOP_BRIDGE_TEXT,
+  shouldSkipMidLoopInThinkingBoundary,
+} from './midLoopWireHelper';
 
 function buildOpenAIAttachmentPart(
   attachment: MessageAttachment
@@ -126,13 +133,16 @@ export function tidyMessages(
   tidyToolNames: Set<string> | undefined,
   pruneThinking: boolean,
   pruneThinkingKeepTurns: number | undefined,
-  keepToolTurnReasoning = false
+  keepToolTurnReasoning = false,
+  skipMidLoopUserMessages = false
 ): Message<unknown>[] {
   const checkpointIdx = findCheckpointIndex(messages, checkpointMessageId);
   const projectPruneActive = pruneThinkingKeepTurns !== undefined && pruneThinkingKeepTurns >= 0;
   const anyPrune = pruneThinking || projectPruneActive;
   const effectiveKeep = projectPruneActive ? (pruneThinkingKeepTurns as number) : 1;
-  const thinkingBoundary = anyPrune ? findThinkingBoundaryN(messages, effectiveKeep) : -1;
+  const thinkingBoundary = anyPrune
+    ? findThinkingBoundaryN(messages, effectiveKeep, { skipMidLoopUserMessages })
+    : -1;
 
   if (checkpointIdx === -1 && thinkingBoundary <= 0) return messages;
 
@@ -465,6 +475,14 @@ export class OpenAIClient implements APIClient {
     // snapshot and predates these fields.
     const knowledge = getModelMetadataFor(apiDefinition, modelId);
     const mandatesReplay = knowledge.mandatesReasoningReplay === true;
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: knowledge,
+      enableReasoning: options.enableReasoning,
+      configuredThinkingKeepTurns: options.thinkingKeepTurns,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const skipMidLoopUserMessages = shouldSkipMidLoopInThinkingBoundary(midLoopMode);
 
     // Tidy messages: checkpoint-based tool filtering + reasoning pruning
     const tidiedMessages = tidyMessages(
@@ -473,7 +491,8 @@ export class OpenAIClient implements APIClient {
       options.tidyToolNames,
       apiDefinition.advancedSettings?.pruneThinking ?? false,
       options.pruneThinkingKeepTurns,
-      mandatesReplay
+      mandatesReplay,
+      skipMidLoopUserMessages
     );
 
     // Mandated replay: a tool-call turn with no reasoning to send still needs
@@ -493,13 +512,89 @@ export class OpenAIClient implements APIClient {
       });
     }
 
+    const pushUserMessage = (msg: Message<unknown>) => {
+      // Build user message content — may need array form for attachments or injected files
+      const hasAttachments = msg.attachments && msg.attachments.length > 0;
+      const injectedCount =
+        (msg.content.injectedFiles?.length ?? 0) + (msg.content.injectedFilesAfter?.length ?? 0);
+      const hasInjectedFiles = injectedCount > 0 && Boolean(msg.content.injectionMode);
+      const injMode = hasInjectedFiles
+        ? effectiveInjectionMode(msg.content.injectionMode!, 'chatgpt')
+        : undefined;
+
+      // mock-tool-call messages carry the fields for retry-restore only —
+      // their content rides the synthetic tool pair messages, so keep the
+      // plain string form.
+      if (
+        hasAttachments ||
+        (hasInjectedFiles && injMode !== 'inline' && injMode !== 'mock-tool-call')
+      ) {
+        const contentParts: OpenAI.ChatCompletionContentPart[] = [];
+
+        if (hasAttachments) {
+          for (const attachment of msg.attachments!) {
+            contentParts.push(buildOpenAIAttachmentPart(attachment));
+          }
+        }
+
+        // Add injected file blocks. `injectedFiles` goes before the text
+        // part, `injectedFilesAfter` after it.
+        const pushInjectedFiles = (files?: InjectedFile[]) => {
+          if (!files?.length) return;
+          if (injMode === 'as-file') {
+            for (const file of files) {
+              contentParts.push({
+                type: 'file',
+                file: {
+                  file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
+                  filename: file.path,
+                },
+              } as OpenAI.ChatCompletionContentPart);
+            }
+          } else if (injMode === 'separate-block') {
+            for (const file of files) {
+              contentParts.push({
+                type: 'text',
+                text: buildSeparateBlockText(file),
+              });
+            }
+          }
+        };
+        pushInjectedFiles(msg.content.injectedFiles);
+
+        // Add text content (only if non-empty — an inject-only minion
+        // message has files but no text)
+        if (msg.content.content.trim()) {
+          contentParts.push({
+            type: 'text',
+            text: msg.content.content,
+          });
+        }
+
+        pushInjectedFiles(msg.content.injectedFilesAfter);
+
+        openaiMessages.push({
+          role: 'user',
+          content: contentParts,
+        });
+      } else {
+        // Text-only message (inline injection already baked into content)
+        openaiMessages.push({
+          role: 'user',
+          content: msg.content.content,
+        });
+      }
+    };
+
     // Track per-message index slices in `openaiMessages` for 4-slot GPT cache breakpoints.
     const messageRanges: Array<{ start: number; end: number; isRealUser: boolean }> = [];
+    let afterToolResultRun = false;
+    let bridgeEmittedForRun = false;
+    let lastToolMsgIdx = -1;
 
     // Add conversation messages
     tidiedMessages.forEach(msg => {
       const start = openaiMessages.length;
-      let isRealUser = false;
       if (msg.role === 'user') {
         // Cross-model reconstruction: use toolResults if available
         if (msg.content.toolResults?.length) {
@@ -510,6 +605,9 @@ export class OpenAIClient implements APIClient {
               content: tr.content,
             });
           }
+          afterToolResultRun = true;
+          bridgeEmittedForRun = false;
+          lastToolMsgIdx = openaiMessages.length - 1;
           messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
           return;
         }
@@ -527,84 +625,97 @@ export class OpenAIClient implements APIClient {
                 content: tr.content as string,
               });
             }
+            afterToolResultRun = true;
+            bridgeEmittedForRun = false;
+            lastToolMsgIdx = openaiMessages.length - 1;
             messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
             return;
           }
         }
 
-        isRealUser = true;
-        // Build user message content — may need array form for attachments or injected files
-        const hasAttachments = msg.attachments && msg.attachments.length > 0;
-        const injectedCount =
-          (msg.content.injectedFiles?.length ?? 0) + (msg.content.injectedFilesAfter?.length ?? 0);
-        const hasInjectedFiles = injectedCount > 0 && Boolean(msg.content.injectionMode);
-        const injMode = hasInjectedFiles
-          ? effectiveInjectionMode(msg.content.injectionMode!, 'chatgpt')
-          : undefined;
-
-        // mock-tool-call messages carry the fields for retry-restore only —
-        // their content rides the synthetic tool pair messages, so keep the
-        // plain string form.
-        if (
-          hasAttachments ||
-          (hasInjectedFiles && injMode !== 'inline' && injMode !== 'mock-tool-call')
-        ) {
-          const contentParts: OpenAI.ChatCompletionContentPart[] = [];
-
-          if (hasAttachments) {
-            for (const attachment of msg.attachments!) {
-              contentParts.push(buildOpenAIAttachmentPart(attachment));
+        if (afterToolResultRun) {
+          if (midLoopMode === 'append-to-tool-result' && lastToolMsgIdx >= 0) {
+            const plainText = extractMidLoopPlainText(msg, 'chatgpt');
+            if (plainText.trim().length > 0) {
+              const lastToolMsg = openaiMessages[
+                lastToolMsgIdx
+              ] as OpenAI.ChatCompletionToolMessageParam;
+              const framed = frameMidLoopUserText(plainText);
+              if (typeof lastToolMsg.content === 'string') {
+                openaiMessages[lastToolMsgIdx] = {
+                  ...lastToolMsg,
+                  content: lastToolMsg.content + framed,
+                };
+              } else if (Array.isArray(lastToolMsg.content)) {
+                openaiMessages[lastToolMsgIdx] = {
+                  ...lastToolMsg,
+                  content: [...lastToolMsg.content, { type: 'text', text: framed }],
+                };
+              }
             }
+
+            if (msg.attachments?.length) {
+              // Chat Completions `role: 'tool'` cannot carry binary attachments;
+              // emit them in a following `user` message rather than dropping them.
+              openaiMessages.push({
+                role: 'user',
+                content: msg.attachments.map(buildOpenAIAttachmentPart),
+              });
+              messageRanges.push({
+                start: lastToolMsgIdx,
+                end: openaiMessages.length,
+                isRealUser: true,
+              });
+            } else {
+              messageRanges.push({
+                start: lastToolMsgIdx,
+                end: lastToolMsgIdx + 1,
+                isRealUser: false,
+              });
+            }
+            return;
           }
 
-          // Add injected file blocks. `injectedFiles` goes before the text
-          // part, `injectedFilesAfter` after it.
-          const pushInjectedFiles = (files?: InjectedFile[]) => {
-            if (!files?.length) return;
-            if (injMode === 'as-file') {
-              for (const file of files) {
-                contentParts.push({
-                  type: 'file',
-                  file: {
-                    file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
-                    filename: file.path,
-                  },
-                } as OpenAI.ChatCompletionContentPart);
-              }
-            } else if (injMode === 'separate-block') {
-              for (const file of files) {
-                contentParts.push({
-                  type: 'text',
-                  text: buildSeparateBlockText(file),
-                });
-              }
+          if (midLoopMode === 'mid-system-message') {
+            if (msg.attachments?.length) {
+              // System/developer messages are text-only; fall back to `user` so
+              // historical attachments are never dropped.
+              pushUserMessage(msg);
+              messageRanges.push({ start, end: openaiMessages.length, isRealUser: true });
+              return;
             }
-          };
-          pushInjectedFiles(msg.content.injectedFiles);
-
-          // Add text content (only if non-empty — an inject-only minion
-          // message has files but no text)
-          if (msg.content.content.trim()) {
-            contentParts.push({
-              type: 'text',
-              text: msg.content.content,
+            const plainText = extractMidLoopPlainText(msg, 'chatgpt');
+            openaiMessages.push({
+              role: this.systemPromptRole(modelId),
+              content: plainText,
             });
+            messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
+            return;
           }
 
-          pushInjectedFiles(msg.content.injectedFilesAfter);
-
-          openaiMessages.push({
-            role: 'user',
-            content: contentParts,
-          });
-        } else {
-          // Text-only message (inline injection already baked into content)
-          openaiMessages.push({
-            role: 'user',
-            content: msg.content.content,
-          });
+          if (midLoopMode === 'synthetic-assistant-bridge') {
+            if (!bridgeEmittedForRun) {
+              openaiMessages.push({
+                role: 'assistant',
+                content: MID_LOOP_BRIDGE_TEXT,
+              });
+              bridgeEmittedForRun = true;
+            }
+            const userStart = openaiMessages.length;
+            pushUserMessage(msg);
+            messageRanges.push({ start: userStart, end: openaiMessages.length, isRealUser: true });
+            return;
+          }
         }
+
+        // Default (`beside-tool-result`, `not-supported` fallback, or normal user turn)
+        pushUserMessage(msg);
+        messageRanges.push({ start, end: openaiMessages.length, isRealUser: true });
+        return;
       } else if (msg.role === 'assistant') {
+        afterToolResultRun = false;
+        bridgeEmittedForRun = false;
+        lastToolMsgIdx = -1;
         // Cross-model reconstruction: use toolCalls if available and not own modelFamily
         if (msg.content.modelFamily !== 'chatgpt' && msg.content.toolCalls?.length) {
           openaiMessages.push({
@@ -688,7 +799,7 @@ export class OpenAIClient implements APIClient {
           content: msg.content.content,
         });
       }
-      messageRanges.push({ start, end: openaiMessages.length, isRealUser });
+      messageRanges.push({ start, end: openaiMessages.length, isRealUser: false });
     });
 
     // Optional explicit 4-slot prompt-cache breakpoints (gpt-5.6+), mirroring AnthropicClient:

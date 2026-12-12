@@ -39,6 +39,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // GPT-6 Astra; `gpt-6-astra-law` and `gpt-6-rosalind` bill at the same price.
@@ -67,6 +69,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // GPT-6.1 Sol and GPT-6.2 Sol (2026-11-17), same price and limits: Sol
@@ -110,6 +114,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // GPT-6.1 Terra (2026-10-26): takes `none` (no `minimal`), default
@@ -142,6 +148,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -174,6 +182,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -204,6 +214,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
 
   // === Trusted-access models (Daybreak cyber, Rosalind life sciences) ===
@@ -231,6 +243,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 128000,
     webSearchPrice: 0.01,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Responses API only. Input tops out at 272K, so there is no long tier.
@@ -246,6 +260,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 128000,
     webSearchPrice: 0.01,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     // Shuts down 2027-02-01. No model page; price only.
@@ -255,6 +271,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 12.5,
     outputPrice: 75.0,
     cacheReadPrice: 1.25,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     // `gpt-rosalind-research` / `gpt-rosalind-discovery`. No model page; price
@@ -265,6 +283,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     inputPrice: 5.0,
     outputPrice: 25.0,
     cacheReadPrice: 0.5,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
 
   // ChatGPT Instant as a moving alias. No Batch; effort values unpublished.
@@ -276,6 +296,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 400000,
     maxOutputTokens: 128000,
     webSearchPrice: 0.01,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
 
   // === GPT-5.6 series (Sol / Terra / Luna) ===
@@ -330,6 +352,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -363,6 +387,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -396,6 +422,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: -1,
+    supportsOfficialMidLoopUserMessage: true,
   },
 
   // === GPT-5.5 / 5.4 / 5.3 series ===
@@ -425,6 +453,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -446,6 +476,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -474,6 +506,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -494,6 +528,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -514,6 +550,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -534,6 +572,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     webSearchPrice: 0.01,
     supportsVerbosity: true,
     reasoningHistoryParam: 'reasoning_context',
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -553,6 +593,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     // Deprecated.
@@ -572,6 +614,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['medium'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
 
   // === GPT-5.2 series ===
@@ -589,6 +633,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['none', 'low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -606,6 +652,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['medium'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -623,6 +671,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -644,6 +694,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
 
   // === GPT-5.1 series ===
@@ -661,6 +713,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['none', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -678,6 +732,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['medium'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -695,6 +751,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high', 'xhigh'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -712,6 +770,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -729,6 +789,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
 
   // === GPT-5 series ===
@@ -746,6 +808,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -765,6 +829,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -784,6 +850,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['minimal', 'low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -798,6 +866,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.125,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
     supportsVerbosity: true,
   },
@@ -817,6 +886,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -838,6 +909,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['high'],
     webSearchPrice: 0.01,
     supportsVerbosity: true,
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
   },
   {
     matches: [
@@ -858,6 +931,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     // Rejects `reasoning_effort` ("Unrecognized request argument supplied").
     supportedReasoningEfforts: [],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
 
@@ -873,6 +948,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 1047576,
     maxOutputTokens: 32768,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -885,6 +961,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.5,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -907,6 +984,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 1047576,
     maxOutputTokens: 32768,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -928,6 +1006,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.025,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
 
@@ -942,6 +1021,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 1.25,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -956,6 +1036,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 15.0,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -972,6 +1053,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.075,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
 
@@ -987,6 +1069,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 32000,
     maxOutputTokens: 4096,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1002,6 +1085,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 32000,
     maxOutputTokens: 4096,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1016,6 +1100,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 2.5,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1030,6 +1115,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.3,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
 
   // === Audio models ===
@@ -1042,6 +1128,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 10.0,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1055,6 +1142,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 2.4,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1068,6 +1156,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 10.0,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1081,6 +1170,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 0.6,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
 
   // === o-series reasoning models ===
@@ -1095,6 +1185,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 200000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1110,6 +1202,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 200000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1126,6 +1220,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: [], // o1-mini takes no `reasoning_effort`
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1140,6 +1236,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 100000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1156,6 +1254,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 100000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1172,6 +1272,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1188,6 +1290,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1204,6 +1308,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1220,6 +1326,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     contextWindow: 128000,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
 
@@ -1236,6 +1344,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 10.0,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
   {
@@ -1250,6 +1359,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 0.6,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
 
@@ -1269,6 +1379,8 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     // o4-mini based; Azure lists it with reasoning effort.
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
+    defaultThinkingKeepTurns: 1,
+    supportsOfficialMidLoopUserMessage: false,
     webSearchPrice: 0.01,
   },
   {
@@ -1283,6 +1395,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     outputPrice: 12.0,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
     webSearchPrice: 0.01,
   },
 
@@ -1300,6 +1413,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 1.25,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1314,6 +1428,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 1.25,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1327,6 +1442,7 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 1.25,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
   {
     matches: [
@@ -1340,5 +1456,6 @@ export const OPENAI_MODELS: ModelKnowledge[] = [
     cacheReadPrice: 0.2,
     contextWindow: 128000,
     reasoningMode: 'none',
+    supportsOfficialMidLoopUserMessage: true,
   },
 ];

@@ -41,12 +41,19 @@ import {
   tidyAgnosticMessage,
 } from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../engine/lib/midLoopUserMessage';
 import {
   mapAnthropicEffort,
   mapAnthropicThinkingDisplay,
   type AnthropicThinkingDisplay,
 } from '../../engine/lib/reasoningEffort';
 import { findPreviousProviderResponseId } from './promptCacheDebug';
+import {
+  extractMidLoopPlainText,
+  frameMidLoopUserText,
+  MID_LOOP_BRIDGE_TEXT,
+  shouldSkipMidLoopInThinkingBoundary,
+} from './midLoopWireHelper';
 
 /**
  * Build a `cache_control` value. `ttl` defaults to Anthropic's '5m' when omitted,
@@ -112,7 +119,8 @@ export function applyCacheBreakpoints(
 
 /**
  * Find the previous "real" user message — the user-role message before the most
- * recent one, skipping `tool_result` responses (user-role but not real user turns).
+ * recent one, skipping pure `tool_result` responses while still counting merged
+ * `[tool_result, ...userBlocks]` messages as real user turns.
  * Returns -1 if no such message exists at or after `startIdx`.
  */
 export function findPreviousUserMessageIdx(
@@ -122,7 +130,7 @@ export function findPreviousUserMessageIdx(
   const isRealUser = (m: Anthropic.Beta.BetaMessageParam): boolean => {
     if (m.role !== 'user') return false;
     if (typeof m.content === 'string') return true;
-    return !m.content.some(b => typeof b === 'object' && b.type === 'tool_result');
+    return m.content.some(b => typeof b === 'object' && b.type !== 'tool_result');
   };
 
   let latestIdx = -1;
@@ -313,6 +321,7 @@ export function buildAnthropicBetas(options: {
   thinkingDisplay?: AnthropicThinkingDisplay;
   enableCacheDiagnostics?: boolean;
   useServerSideFallbacks?: boolean;
+  hasMidConversationSystem?: boolean;
 }): string[] {
   const betas: string[] = ['interleaved-thinking-2025-05-14'];
   if (options.webSearchEnabled) {
@@ -332,6 +341,9 @@ export function buildAnthropicBetas(options: {
   }
   if (options.useServerSideFallbacks) {
     betas.push('server-side-fallback-2026-07-01');
+  }
+  if (options.hasMidConversationSystem) {
+    betas.push('mid-conversation-system-2026-04-07');
   }
   return betas;
 }
@@ -448,14 +460,17 @@ function tidyMessages(
   tidyToolNames: Set<string> | undefined,
   pruneThinking: boolean,
   pruneEmptyText: boolean,
-  pruneThinkingKeepTurns: number | undefined
+  pruneThinkingKeepTurns: number | undefined,
+  skipMidLoopUserMessages = false
 ): Message<unknown>[] {
   const checkpointIdx = findCheckpointIndex(messages, checkpointMessageId);
   const projectPruneActive = pruneThinkingKeepTurns !== undefined && pruneThinkingKeepTurns >= 0;
   // Project flag wins on N when active; provider flag falls back to N=1.
   const effectiveKeep = projectPruneActive ? (pruneThinkingKeepTurns as number) : 1;
   const anyPrune = pruneThinking || pruneEmptyText || projectPruneActive;
-  const thinkingBoundary = anyPrune ? findThinkingBoundaryN(messages, effectiveKeep) : -1;
+  const thinkingBoundary = anyPrune
+    ? findThinkingBoundaryN(messages, effectiveKeep, { skipMidLoopUserMessages })
+    : -1;
 
   if (checkpointIdx === -1 && thinkingBoundary <= 0) return messages;
 
@@ -542,6 +557,125 @@ function tidyMessages(
   }
 
   return result;
+}
+
+/**
+ * Merge two Anthropic user-message block arrays while guaranteeing every
+ * `tool_result` block stays strictly before any non-tool_result blocks.
+ */
+function mergeAnthropicUserBlocks(
+  existing: Anthropic.Beta.BetaContentBlockParam[],
+  incoming: Anthropic.Beta.BetaContentBlockParam[]
+): Anthropic.Beta.BetaContentBlockParam[] {
+  const toolResults: Anthropic.Beta.BetaContentBlockParam[] = [];
+  const other: Anthropic.Beta.BetaContentBlockParam[] = [];
+  for (const block of existing) {
+    if (block.type === 'tool_result') toolResults.push(block);
+    else other.push(block);
+  }
+  for (const block of incoming) {
+    if (block.type === 'tool_result') toolResults.push(block);
+    else other.push(block);
+  }
+  return [...toolResults, ...other];
+}
+
+function buildAnthropicInjectedFileBlocks(
+  files: InjectedFile[] | undefined,
+  injectionMode: Message<unknown>['content']['injectionMode']
+): Array<Anthropic.Beta.BetaTextBlockParam | Anthropic.Beta.BetaRequestDocumentBlock> {
+  if (!files?.length || !injectionMode) return [];
+  const mode = effectiveInjectionMode(injectionMode, 'anthropic');
+  const blocks: Array<Anthropic.Beta.BetaTextBlockParam | Anthropic.Beta.BetaRequestDocumentBlock> =
+    [];
+  if (mode === 'as-file') {
+    for (const file of files) {
+      blocks.push({
+        type: 'document',
+        source: {
+          type: 'text',
+          data: wrapInjectedFile(file),
+          media_type: 'text/plain',
+        },
+        title: file.path,
+      });
+    }
+  } else if (mode === 'separate-block') {
+    for (const file of files) {
+      blocks.push({
+        type: 'text',
+        text: buildSeparateBlockText(file),
+      });
+    }
+  }
+  return blocks;
+}
+
+type AnthropicToolResultContentBlock = Exclude<
+  Anthropic.Beta.BetaToolResultBlockParam['content'],
+  string | undefined
+>[number];
+
+/**
+ * Append a mid-loop user message's framed text (plus any image/document
+ * attachments and injected file blocks) onto the last `tool_result` block in
+ * `wireUserMsg` without mutating any stored history blocks.
+ */
+function appendUserMessageToLastAnthropicToolResult(
+  wireUserMsg: Anthropic.Beta.BetaMessageParam,
+  msg: Message<Array<Anthropic.Beta.BetaContentBlock>>
+): boolean {
+  if (wireUserMsg.role !== 'user' || !Array.isArray(wireUserMsg.content)) return false;
+
+  let lastToolIdx = -1;
+  for (let j = wireUserMsg.content.length - 1; j >= 0; j--) {
+    const block = wireUserMsg.content[j];
+    if (typeof block === 'object' && block.type === 'tool_result') {
+      lastToolIdx = j;
+      break;
+    }
+  }
+  if (lastToolIdx === -1) return false;
+
+  const appended: AnthropicToolResultContentBlock[] = [];
+  appended.push(
+    ...buildAnthropicInjectedFileBlocks(msg.content.injectedFiles, msg.content.injectionMode)
+  );
+  if (msg.content.content.trim()) {
+    appended.push({
+      type: 'text',
+      text: frameMidLoopUserText(msg.content.content),
+    });
+  }
+  appended.push(
+    ...buildAnthropicInjectedFileBlocks(msg.content.injectedFilesAfter, msg.content.injectionMode)
+  );
+  if (msg.attachments?.length) {
+    for (const attachment of msg.attachments) {
+      appended.push(buildAnthropicAttachmentBlock(attachment));
+    }
+  }
+  if (appended.length === 0) return true;
+
+  const lastToolResult = wireUserMsg.content[
+    lastToolIdx
+  ] as Anthropic.Beta.BetaToolResultBlockParam;
+  const existingContent: AnthropicToolResultContentBlock[] =
+    typeof lastToolResult.content === 'string'
+      ? lastToolResult.content.length > 0
+        ? [{ type: 'text', text: lastToolResult.content }]
+        : []
+      : Array.isArray(lastToolResult.content)
+        ? [...lastToolResult.content]
+        : [];
+
+  const nextContent = wireUserMsg.content.slice();
+  nextContent[lastToolIdx] = {
+    ...lastToolResult,
+    content: [...existingContent, ...appended],
+  };
+  wireUserMsg.content = nextContent;
+  return true;
 }
 
 interface AnthropicSendOptions {
@@ -707,6 +841,16 @@ export class AnthropicClient implements APIClient {
     apiDefinition: APIDefinition,
     options: AnthropicSendOptions
   ): Promise<AnthropicBuiltRequest> {
+    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: modelMeta,
+      enableReasoning: options.enableReasoning,
+      configuredThinkingKeepTurns: options.thinkingKeepTurns,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const skipMidLoopUserMessages = shouldSkipMidLoopInThinkingBoundary(midLoopMode);
+
     // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
     const tidiedMessages = tidyMessages(
       messages,
@@ -714,145 +858,249 @@ export class AnthropicClient implements APIClient {
       options.tidyToolNames,
       apiDefinition.advancedSettings?.pruneThinking ?? false,
       apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-      options.pruneThinkingKeepTurns
+      options.pruneThinkingKeepTurns,
+      skipMidLoopUserMessages
     ) as typeof messages;
 
-    // Convert our message format to Anthropic's format
-    const anthropicMessages: Anthropic.Beta.BetaMessageParam[] = tidiedMessages.map(
-      (msg, idx, arr) => {
-        // Check if previous message contains tool_result (indicates mid-turn tool call)
-        // Citations in text blocks may have invalid document_index references after tool breaks
-        const prevMsg = idx > 0 ? arr[idx - 1] : null;
-        const prevHasToolResult =
-          prevMsg?.content.modelFamily === 'anthropic' &&
-          Array.isArray(prevMsg?.content.fullContent) &&
-          prevMsg.content.fullContent.some((b: { type?: string }) => b.type === 'tool_result');
-
-        // Use fullContent if available and from Anthropic (better caching)
-        if (msg.content.modelFamily === 'anthropic' && msg.content.fullContent) {
-          // Use the stored fullContent blocks, but add cache_control dynamically
-          const content = Array.isArray(msg.content.fullContent)
-            ? msg.content.fullContent.map((block: Anthropic.Beta.BetaContentBlock) => {
-                // Destructure to exclude 'parsed' property (SDK adds it, but API rejects it)
+    const toAnthropicBlocks = (
+      msg: Message<Array<Anthropic.Beta.BetaContentBlock>>,
+      prevHasToolResult: boolean
+    ): {
+      role: 'user' | 'assistant';
+      content: Anthropic.Beta.BetaContentBlockParam[];
+      isToolResult: boolean;
+    } => {
+      // Use fullContent if available and from Anthropic (better caching)
+      if (msg.content.modelFamily === 'anthropic' && msg.content.fullContent) {
+        const content: Anthropic.Beta.BetaContentBlockParam[] = Array.isArray(
+          msg.content.fullContent
+        )
+          ? msg.content.fullContent.map((block: Anthropic.Beta.BetaContentBlock) => {
+              // Destructure to exclude 'parsed' property (SDK adds it, but API rejects it)
+              // eslint-disable-next-line @typescript-eslint/no-unused-vars
+              const { parsed, ...blockWithoutParsed } = block as Anthropic.Beta.BetaContentBlock & {
+                parsed?: unknown;
+              };
+              // Strip 'citations' if previous message was tool_result (document indices may be invalid)
+              // See Known Issues in development.md for details
+              let cleanBlock: Anthropic.Beta.BetaContentBlockParam = blockWithoutParsed;
+              if (prevHasToolResult && 'citations' in blockWithoutParsed) {
                 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                const { parsed, ...blockWithoutParsed } =
-                  block as Anthropic.Beta.BetaContentBlock & { parsed?: unknown };
-                // Strip 'citations' if previous message was tool_result (document indices may be invalid)
-                // See Known Issues in development.md for details
-                let cleanBlock: Anthropic.Beta.BetaContentBlockParam = blockWithoutParsed;
-                if (prevHasToolResult && 'citations' in blockWithoutParsed) {
-                  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-                  const { citations, ...rest } = blockWithoutParsed as typeof blockWithoutParsed & {
-                    citations?: unknown;
-                  };
-                  cleanBlock = rest as Anthropic.Beta.BetaContentBlockParam;
-                }
-                // Replace empty text blocks with a space (API rejects empty text)
-                if (cleanBlock.type === 'text' && !(cleanBlock as { text?: string }).text?.trim()) {
-                  return { ...cleanBlock, text: ' ' };
-                }
-                return cleanBlock;
-              })
-            : [
-                {
-                  type: 'text' as const,
-                  text: msg.content.fullContent,
-                },
-              ];
-
-          return {
-            role: msg.role === 'user' ? 'user' : 'assistant',
-            content,
-          };
-        } else {
-          // Cross-model reconstruction: use toolCalls/toolResults if available
-          if (msg.role === 'assistant' && msg.content.toolCalls?.length) {
-            const contentBlocks: Anthropic.Beta.BetaContentBlockParam[] = [];
-            if (msg.content.content.trim()) {
-              contentBlocks.push({ type: 'text', text: msg.content.content });
-            }
-            for (const tc of msg.content.toolCalls) {
-              contentBlocks.push({
-                type: 'tool_use',
-                id: tc.id,
-                name: tc.name,
-                input: tc.input,
-              });
-            }
-            return { role: 'assistant' as const, content: contentBlocks };
-          }
-
-          if (msg.role === 'user' && msg.content.toolResults?.length) {
-            return {
-              role: 'user' as const,
-              content: msg.content.toolResults.map(tr => ({
-                type: 'tool_result' as const,
-                tool_use_id: tr.tool_use_id,
-                content: tr.content,
-                is_error: tr.is_error,
-              })),
-            };
-          }
-
-          // Fall back to text content
-          const contentBlocks: Anthropic.Beta.BetaContentBlockParam[] = [];
-
-          if (msg.role === 'user' && msg.attachments && msg.attachments.length > 0) {
-            for (const attachment of msg.attachments) {
-              contentBlocks.push(buildAnthropicAttachmentBlock(attachment));
-            }
-          }
-
-          // Add injected file blocks based on injection mode. `injectedFiles`
-          // goes before the text block, `injectedFilesAfter` after it.
-          const pushInjectedFiles = (files?: InjectedFile[]) => {
-            if (!files?.length || !msg.content.injectionMode) return;
-            const mode = effectiveInjectionMode(msg.content.injectionMode, 'anthropic');
-            if (mode === 'as-file') {
-              for (const file of files) {
-                contentBlocks.push({
-                  type: 'document',
-                  source: {
-                    type: 'text',
-                    data: wrapInjectedFile(file),
-                    media_type: 'text/plain',
-                  },
-                  title: file.path,
-                } as Anthropic.Beta.BetaContentBlockParam);
+                const { citations, ...rest } = blockWithoutParsed as typeof blockWithoutParsed & {
+                  citations?: unknown;
+                };
+                cleanBlock = rest as Anthropic.Beta.BetaContentBlockParam;
               }
-            } else if (mode === 'separate-block') {
-              for (const file of files) {
-                contentBlocks.push({
-                  type: 'text',
-                  text: buildSeparateBlockText(file),
-                });
+              // Replace empty text blocks with a space (API rejects empty text)
+              if (cleanBlock.type === 'text' && !(cleanBlock as { text?: string }).text?.trim()) {
+                return { ...cleanBlock, text: ' ' };
               }
-            }
-          };
-          pushInjectedFiles(msg.content.injectedFiles);
+              return cleanBlock;
+            })
+          : [
+              {
+                type: 'text' as const,
+                text: msg.content.fullContent,
+              },
+            ];
 
-          // Add text content (only if non-empty)
-          if (msg.content.content.trim()) {
-            contentBlocks.push({
-              type: 'text',
-              text: msg.content.content,
-            });
-          }
+        const role = msg.role === 'user' ? 'user' : 'assistant';
+        const isToolResult =
+          role === 'user' &&
+          (Boolean(msg.content.toolResults?.length) ||
+            content.some(b => typeof b === 'object' && b.type === 'tool_result'));
+        return { role, content, isToolResult };
+      }
 
-          pushInjectedFiles(msg.content.injectedFilesAfter);
+      // Cross-model reconstruction: use toolCalls/toolResults if available
+      if (msg.role === 'assistant' && msg.content.toolCalls?.length) {
+        const contentBlocks: Anthropic.Beta.BetaContentBlockParam[] = [];
+        if (msg.content.content.trim()) {
+          contentBlocks.push({ type: 'text', text: msg.content.content });
+        }
+        for (const tc of msg.content.toolCalls) {
+          contentBlocks.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.name,
+            input: tc.input,
+          });
+        }
+        return { role: 'assistant', content: contentBlocks, isToolResult: false };
+      }
 
-          return {
-            role: msg.role === 'user' ? 'user' : 'assistant',
-            content: contentBlocks,
-          };
+      if (msg.role === 'user' && msg.content.toolResults?.length) {
+        return {
+          role: 'user',
+          content: msg.content.toolResults.map(tr => ({
+            type: 'tool_result' as const,
+            tool_use_id: tr.tool_use_id,
+            content: tr.content,
+            is_error: tr.is_error,
+          })),
+          isToolResult: true,
+        };
+      }
+
+      // Fall back to text content
+      const contentBlocks: Anthropic.Beta.BetaContentBlockParam[] = [];
+
+      if (msg.role === 'user' && msg.attachments && msg.attachments.length > 0) {
+        for (const attachment of msg.attachments) {
+          contentBlocks.push(buildAnthropicAttachmentBlock(attachment));
         }
       }
-    );
+
+      // Add injected file blocks based on injection mode. `injectedFiles`
+      // goes before the text block, `injectedFilesAfter` after it.
+      contentBlocks.push(
+        ...buildAnthropicInjectedFileBlocks(msg.content.injectedFiles, msg.content.injectionMode)
+      );
+
+      // Add text content (only if non-empty)
+      if (msg.content.content.trim()) {
+        contentBlocks.push({
+          type: 'text',
+          text: msg.content.content,
+        });
+      }
+
+      contentBlocks.push(
+        ...buildAnthropicInjectedFileBlocks(
+          msg.content.injectedFilesAfter,
+          msg.content.injectionMode
+        )
+      );
+
+      return {
+        role: msg.role === 'user' ? 'user' : 'assistant',
+        content: contentBlocks,
+        isToolResult: false,
+      };
+    };
+
+    const mergeOrPushUser = (content: Anthropic.Beta.BetaContentBlockParam[]) => {
+      const prevWire = anthropicMessages[anthropicMessages.length - 1];
+      if (prevWire && prevWire.role === 'user') {
+        const prevBlocks: Anthropic.Beta.BetaContentBlockParam[] = Array.isArray(prevWire.content)
+          ? prevWire.content
+          : typeof prevWire.content === 'string' && prevWire.content.length > 0
+            ? [{ type: 'text', text: prevWire.content }]
+            : [];
+        prevWire.content = mergeAnthropicUserBlocks(prevBlocks, content);
+      } else {
+        anthropicMessages.push({ role: 'user', content });
+      }
+    };
+
+    // Convert our message format to Anthropic's wire format, applying mid-loop
+    // user message serialization and tracking tidiedMessages -> wire indices.
+    const anthropicMessages: Anthropic.Beta.BetaMessageParam[] = [];
+    const messageToWireIdx: number[] = new Array<number>(tidiedMessages.length);
+    let hasMidConversationSystem = false;
+    let afterToolResultRun = false;
+    let bridgeEmittedForRun = false;
+
+    for (let idx = 0; idx < tidiedMessages.length; idx++) {
+      const msg = tidiedMessages[idx];
+      const prevMsg = idx > 0 ? tidiedMessages[idx - 1] : null;
+      const prevWire = anthropicMessages[anthropicMessages.length - 1];
+      const prevWireHasToolResult =
+        prevWire?.role === 'user' &&
+        Array.isArray(prevWire.content) &&
+        prevWire.content.some(b => typeof b === 'object' && b.type === 'tool_result');
+      const prevHasToolResult =
+        prevWireHasToolResult ||
+        (prevMsg?.content.modelFamily === 'anthropic' &&
+          Array.isArray(prevMsg.content.fullContent) &&
+          prevMsg.content.fullContent.some((b: { type?: string }) => b.type === 'tool_result'));
+
+      const converted = toAnthropicBlocks(msg, prevHasToolResult);
+
+      if (converted.role === 'assistant') {
+        afterToolResultRun = false;
+        bridgeEmittedForRun = false;
+        anthropicMessages.push({ role: 'assistant', content: converted.content });
+        messageToWireIdx[idx] = anthropicMessages.length - 1;
+        continue;
+      }
+
+      if (converted.isToolResult) {
+        afterToolResultRun = true;
+        bridgeEmittedForRun = false;
+        mergeOrPushUser(converted.content);
+        messageToWireIdx[idx] = anthropicMessages.length - 1;
+        continue;
+      }
+
+      // Non-tool-result user message
+      if (afterToolResultRun) {
+        if (midLoopMode === 'append-to-tool-result') {
+          if (!prevWire || !appendUserMessageToLastAnthropicToolResult(prevWire, msg)) {
+            mergeOrPushUser(converted.content);
+          }
+          messageToWireIdx[idx] = anthropicMessages.length - 1;
+          continue;
+        }
+
+        if (midLoopMode === 'mid-system-message') {
+          if (msg.attachments?.length) {
+            // Mid-conversation system messages are text-only; fall back to
+            // beside-tool-result so historical attachments are never dropped.
+            mergeOrPushUser(converted.content);
+            messageToWireIdx[idx] = anthropicMessages.length - 1;
+            continue;
+          }
+
+          const plainText = extractMidLoopPlainText(msg, 'anthropic');
+          if (plainText.trim().length > 0) {
+            if (prevWire && prevWire.role === 'system' && typeof prevWire.content === 'string') {
+              anthropicMessages[anthropicMessages.length - 1] = {
+                role: 'system',
+                content: `${prevWire.content}\n\n${plainText}`,
+              };
+            } else {
+              anthropicMessages.push({
+                role: 'system',
+                content: plainText,
+              });
+            }
+            hasMidConversationSystem = true;
+          }
+          messageToWireIdx[idx] = anthropicMessages.length - 1;
+          continue;
+        }
+
+        if (midLoopMode === 'synthetic-assistant-bridge') {
+          if (!bridgeEmittedForRun) {
+            anthropicMessages.push({
+              role: 'assistant',
+              content: [{ type: 'text', text: MID_LOOP_BRIDGE_TEXT }],
+            });
+            bridgeEmittedForRun = true;
+            anthropicMessages.push({ role: 'user', content: converted.content });
+          } else {
+            mergeOrPushUser(converted.content);
+          }
+          messageToWireIdx[idx] = anthropicMessages.length - 1;
+          continue;
+        }
+
+        // 'beside-tool-result' and safe fallback for 'not-supported'
+        mergeOrPushUser(converted.content);
+        messageToWireIdx[idx] = anthropicMessages.length - 1;
+        continue;
+      }
+
+      // General consecutive-user merge so Anthropic never receives adjacent role:'user' turns
+      mergeOrPushUser(converted.content);
+      messageToWireIdx[idx] = anthropicMessages.length - 1;
+    }
 
     // Anthropic allows up to 4 cache_control breakpoints. Layout:
     //   1. system prompt (set further below)
     //   2. checkpoint anchor — stable prefix, one before the tidy boundary
-    //   3. previous real user message — skips tool_result user-role messages
+    //   3. previous real user message — skips pure tool_result user-role messages
     //   4. tail — conditional: last assistant when nudgeThinking mutates the
     //      latest user message; otherwise the standard sliding tail
     const cacheTtl: '5m' | '1h' = options.useAnthropicOneHourCache ? '1h' : '5m';
@@ -863,10 +1111,19 @@ export class AnthropicClient implements APIClient {
     let anchorEndIdx = 0;
     if (options.checkpointMessageId) {
       const boundaryIdx = tidiedMessages.findIndex(m => m.id === options.checkpointMessageId);
-      const anchorIdx = boundaryIdx - 1;
-      if (anchorIdx >= 0 && anchorIdx < anthropicMessages.length) {
-        if (placeCacheControlOnMessage(anthropicMessages[anchorIdx], cacheTtl)) {
-          anchorEndIdx = anchorIdx + 1;
+      const anchorMsgIdx = boundaryIdx - 1;
+      if (anchorMsgIdx >= 0 && anchorMsgIdx < messageToWireIdx.length) {
+        let anchorWireIdx = messageToWireIdx[anchorMsgIdx];
+        if (anchorWireIdx === messageToWireIdx[boundaryIdx]) {
+          anchorWireIdx -= 1;
+        }
+        if (anchorWireIdx >= 0 && anchorWireIdx < anthropicMessages.length) {
+          for (let wi = anchorWireIdx; wi >= 0; wi--) {
+            if (placeCacheControlOnMessage(anthropicMessages[wi], cacheTtl)) {
+              anchorEndIdx = anchorWireIdx + 1;
+              break;
+            }
+          }
         }
       }
     }
@@ -944,7 +1201,6 @@ export class AnthropicClient implements APIClient {
 
     // Determine if adaptive reasoning should be used:
     // reasoning on + model supports it, and either budget falsy OR model is adaptive-only
-    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
     const useAdaptive =
       options.enableReasoning &&
       modelMeta.supportsAdaptiveReasoning === true &&
@@ -1013,6 +1269,7 @@ export class AnthropicClient implements APIClient {
       thinkingDisplay,
       enableCacheDiagnostics,
       useServerSideFallbacks,
+      hasMidConversationSystem,
     });
 
     // Build context_management config if thinkingKeepTurns is set

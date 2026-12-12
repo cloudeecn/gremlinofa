@@ -34,6 +34,7 @@ export const DEEPSEEK_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'high', 'max'],
     reasoningDialect: 'thinking-object',
     mandatesReasoningReplay: true,
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -51,6 +52,7 @@ export const DEEPSEEK_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: ['low', 'high', 'max'],
     reasoningDialect: 'thinking-object',
     mandatesReasoningReplay: true,
+    defaultThinkingKeepTurns: 1,
   },
   // deepseek-chat / deepseek-reasoner: discontinued on DeepSeek's own API on
   // 2026-07-24, kept for older chats and hosts that still use the names.
@@ -68,6 +70,7 @@ export const DEEPSEEK_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
     mandatesReasoningReplay: true,
+    defaultThinkingKeepTurns: 1,
   },
   {
     matches: [
@@ -83,5 +86,6 @@ export const DEEPSEEK_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
     mandatesReasoningReplay: true,
+    defaultThinkingKeepTurns: 1,
   },
 ];

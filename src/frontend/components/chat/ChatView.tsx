@@ -17,6 +17,7 @@ import { hasChatAgentOverrides } from '../../../shared/protocol/types';
 import type { APIType, CarriedInjection, MessageAttachment } from '../../../shared/protocol/types';
 import { canUseAgy } from '../../../shared/protocol/apiDefinition';
 import { getManagedLoopFollowUpLock } from '../../../shared/engine/lib/managedLoopRewind';
+import { modeSupportsAttachments } from '../../../shared/engine/lib/midLoopUserMessage';
 import { carriesFiles, extractCarriedInjection } from '../../../shared/protocol/carriedInjection';
 import ModelSelector from '../project/ModelSelector';
 import ChatSettingsPanel from './ChatSettingsPanel';
@@ -27,6 +28,7 @@ import ChatTitleSummaryModal from './ChatTitleSummaryModal';
 import ChatInput from './ChatInput';
 import MessageList from './MessageList';
 import ManagedLoopTailBanner from './ManagedLoopTailBanner';
+import MessageQueueTray from './MessageQueueTray';
 import { agyMessageActions } from './messageActions';
 import type { ChatInputHandle, MessageAction, MessageListHandle } from './types';
 import MinionChatView from './MinionChatView';
@@ -181,6 +183,10 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     softStopRequested,
     isLockedByIncompleteTail,
     snapshotLoading,
+    queuedMessages,
+    queuePaused,
+    queuePauseReason,
+    resolvedMidLoopMode,
     sendMessage,
     sendEditedMessage,
     editMessage,
@@ -196,6 +202,11 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     rollbackToMessage,
     requestSoftStop,
     continueAfterToolStop,
+    enqueueMessage,
+    updateQueuedMessage,
+    removeQueuedMessage,
+    clearMessageQueue,
+    resumeMessageQueue,
     dummyHookStatus,
   } = useChat({
     chatId: chatId,
@@ -409,13 +420,30 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     if (!sent) restoreComposer(draftText, draftAttachments, draftCarried);
   };
 
-  /** Empties the composer for a send; `restoreComposer` undoes it if the send fails. */
-  const clearComposer = () => {
+  const handleQueueMessage = async () => {
+    const messageText = inputMessage.trim();
+    if ((!messageText && attachments.length === 0) || snapshotLoading || isProcessingAttachments) {
+      return;
+    }
+
+    const processedAttachments = attachments.length > 0 ? attachments : undefined;
+    const draftText = inputMessage;
+    const draftAttachments = attachments;
+
+    clearComposer(false);
+    const queued = await enqueueMessage(messageText, processedAttachments);
+    if (!queued) restoreComposer(draftText, draftAttachments);
+  };
+
+  /** Empties the composer for a send/queue; `restoreComposer` undoes it if the call fails. */
+  const clearComposer = (jumpToLatest = true) => {
     setInputMessage('');
     setAttachments([]);
     clearDraft('chatview', chatId);
     // Sending from deep in history shows the new message and follows the reply
-    messageListRef.current?.jumpToLatest();
+    if (jumpToLatest) {
+      messageListRef.current?.jumpToLatest();
+    }
   };
 
   /**
@@ -813,6 +841,27 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           <CarriedFilesStrip injection={carriedInjection} onRemove={handleRemoveCarriedFile} />
         )}
 
+        {/* Message Queue Tray */}
+        {(queuedMessages.length > 0 || queuePaused) && (
+          <MessageQueueTray
+            items={queuedMessages}
+            paused={queuePaused}
+            pauseReason={queuePauseReason}
+            resolvedMidLoopMode={resolvedMidLoopMode}
+            supportsAttachments={
+              apiType ? modeSupportsAttachments(resolvedMidLoopMode, apiType) : true
+            }
+            isRunning={isLoading}
+            resumeDisabled={
+              isLoading || snapshotLoading || isLockedByIncompleteTail || !!managedLoopLock
+            }
+            onUpdate={updateQueuedMessage}
+            onRemove={removeQueuedMessage}
+            onClear={clearMessageQueue}
+            onResume={resumeMessageQueue}
+          />
+        )}
+
         {/* Chat Input */}
         <ChatInput
           ref={chatInputRef}
@@ -824,6 +873,22 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
             isLoading ||
             snapshotLoading ||
             ((isLockedByIncompleteTail || !!managedLoopLock) && !editing)
+          }
+          onQueue={
+            !editing &&
+            (isLoading ||
+              (queuedMessages.length > 0 &&
+                !(unresolvedToolCalls && unresolvedToolCalls.length > 0)))
+              ? handleQueueMessage
+              : undefined
+          }
+          queueDisabled={snapshotLoading}
+          queueModeHint={
+            queuePaused
+              ? 'paused'
+              : resolvedMidLoopMode !== 'not-supported'
+                ? 'next-turn'
+                : 'after-reply'
           }
           attachments={attachments}
           onFilesAdded={handleFilesAdded}

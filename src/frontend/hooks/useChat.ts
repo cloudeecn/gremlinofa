@@ -41,10 +41,13 @@ import type {
   CarriedInjection,
   Chat,
   ChatAgentConfig,
+  ChatQueuePauseReason,
   Message,
   MessageAttachment,
   Project,
+  QueuedMessageSummary,
   RenderingBlockGroup,
+  ResolvedMidLoopUserMessageMode,
   TokenUsage,
   ToolUseBlock,
 } from '../../shared/protocol/types';
@@ -63,6 +66,8 @@ import {
   computeManagedLoopRewindBefore,
   splitManagedLoopRewindPatch,
 } from '../../shared/engine/lib/managedLoopRewind';
+import { getModelMetadataFor } from '../../shared/engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../shared/engine/lib/midLoopUserMessage';
 
 /**
  * Throttle interval for streaming/tool-block UI updates (ms). Batches rapid
@@ -219,6 +224,14 @@ export interface UseChatReturn {
   isLockedByIncompleteTail: boolean;
   /** True while the initial or reconnect snapshot is being replayed. */
   snapshotLoading: boolean;
+  /** Messages currently queued on the backend for this chat. */
+  queuedMessages: QueuedMessageSummary[];
+  /** True when the chat's queue paused after an error, abort, stop, or iteration cap. */
+  queuePaused: boolean;
+  /** Why the queue paused, when `queuePaused` is true. */
+  queuePauseReason: ChatQueuePauseReason | undefined;
+  /** Resolved concrete mid-loop user message strategy for the active API/model/settings. */
+  resolvedMidLoopMode: ResolvedMidLoopUserMessageMode;
   /**
    * True once the message is handed to the loop; false leaves it with the
    * caller. `injection` carries injected files over from an edited message.
@@ -291,6 +304,16 @@ export interface UseChatReturn {
   requestSoftStop: () => void;
   /** Continue the loop after it was soft-stopped at the after_tools point */
   continueAfterToolStop: () => Promise<void>;
+  /** Append a message to this chat's backend queue. True once accepted by the backend. */
+  enqueueMessage: (content: string, attachments?: MessageAttachment[]) => Promise<boolean>;
+  /** Update the text of a still-queued item. Returns false if already drained or on error. */
+  updateQueuedMessage: (itemId: string, content: string) => Promise<boolean>;
+  /** Remove one queued item. Returns false if already drained or on error. */
+  removeQueuedMessage: (itemId: string) => Promise<boolean>;
+  /** Empty the chat's queue and clear paused state. */
+  clearMessageQueue: () => Promise<boolean>;
+  /** Unpause and drain all queued items into a new loop. True once the loop started. */
+  resumeMessageQueue: () => Promise<boolean>;
 }
 
 export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
@@ -310,17 +333,25 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
   // True while the initial (or reconnect) snapshot is being replayed — the
   // UI suppresses auto-scroll, locks input, and gates flickery derived state.
   const [snapshotLoading, setSnapshotLoading] = useState(true);
+  const [queuedMessages, setQueuedMessages] = useState<QueuedMessageSummary[]>([]);
+  const [queuePaused, setQueuePaused] = useState(false);
+  const [queuePauseReason, setQueuePauseReason] = useState<ChatQueuePauseReason | undefined>(
+    undefined
+  );
 
-  // Reset the lock/snapshot flags whenever chatId changes — the snapshot
+  // Reset the lock/snapshot/queue flags whenever chatId changes — the snapshot
   // phase of the new attachChat will deliver the authoritative values within
   // one round trip, but defaulting here avoids a one-frame flicker showing
-  // the old chat's banner. Adjusted during render (rather than in the
+  // the old chat's banner or queue. Adjusted during render (rather than in the
   // session-lifecycle effect) to keep react-hooks/set-state-in-effect happy.
   const [prevChatId, setPrevChatId] = useState(chatId);
   if (prevChatId !== chatId) {
     setPrevChatId(chatId);
     setIsLockedByIncompleteTail(false);
     setSnapshotLoading(true);
+    setQueuedMessages([]);
+    setQueuePaused(false);
+    setQueuePauseReason(undefined);
   }
 
   // Mirror messages state in a ref so `handleLoopEvent` (which doesn't
@@ -901,6 +932,12 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
         case 'lock_state_changed':
           setIsLockedByIncompleteTail(event.locked);
           break;
+
+        case 'queue_updated':
+          setQueuedMessages(event.items);
+          setQueuePaused(event.paused);
+          setQueuePauseReason(event.pauseReason);
+          break;
       }
     },
     [chatId, applyToolBlockBatch, flushThrottledBuffers, scheduleToolGroupsFlush, updateMessages]
@@ -1059,6 +1096,26 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
   }, [chat, project, apiDefinition?.id]);
 
   const isLoading = loopPhase !== 'idle';
+
+  const currentApiDefId = chat?.apiDefinitionId ?? project?.apiDefinitionId ?? null;
+  const currentModelId = chat?.modelId ?? project?.modelId ?? null;
+
+  const resolvedMidLoopMode: ResolvedMidLoopUserMessageMode = useMemo(() => {
+    if (!apiDefinition) return 'not-supported';
+    const model = currentModelId ? getModelMetadataFor(apiDefinition, currentModelId) : undefined;
+    const enableReasoning = chat?.agentConfig?.enableReasoning ?? project?.enableReasoning ?? false;
+    const configuredThinkingKeepTurns =
+      chat?.agentConfig?.thinkingKeepTurns ?? project?.thinkingKeepTurns;
+    const pruneThinkingBeforeApiCall =
+      chat?.agentConfig?.pruneThinkingBeforeApiCall ?? project?.pruneThinkingBeforeApiCall ?? false;
+    return resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model,
+      enableReasoning,
+      configuredThinkingKeepTurns,
+      pruneThinkingBeforeApiCall,
+    });
+  }, [apiDefinition, currentModelId, chat?.agentConfig, project]);
 
   const showContinueBanner = useMemo(
     () =>
@@ -1520,6 +1577,80 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     await startLoopWith(session => session.continueLoop(), "Couldn't continue");
   };
 
+  const enqueueMessage = useCallback(
+    async (content: string, attachments?: MessageAttachment[]): Promise<boolean> => {
+      const session = sessionRef.current;
+      if (!session) return false;
+      if (!content.trim() && (!attachments || attachments.length === 0)) return false;
+      try {
+        await session.enqueueMessage(content, attachments);
+        return true;
+      } catch (err) {
+        console.debug('[useChat] enqueueMessage failed: %o', err);
+        void showAlert('Message not queued', describeLoopStartError(err));
+        return false;
+      }
+    },
+    []
+  );
+
+  const updateQueuedMessage = useCallback(
+    async (itemId: string, content: string): Promise<boolean> => {
+      const session = sessionRef.current;
+      if (!session) return false;
+      try {
+        return await session.updateQueuedMessage(itemId, content);
+      } catch (err) {
+        console.debug('[useChat] updateQueuedMessage failed: %o', err);
+        void showAlert(
+          'Queued message not updated',
+          err instanceof Error ? err.message : String(err)
+        );
+        return false;
+      }
+    },
+    []
+  );
+
+  const removeQueuedMessage = useCallback(async (itemId: string): Promise<boolean> => {
+    const session = sessionRef.current;
+    if (!session) return false;
+    try {
+      return await session.removeQueuedMessage(itemId);
+    } catch (err) {
+      console.debug('[useChat] removeQueuedMessage failed: %o', err);
+      void showAlert(
+        'Queued message not removed',
+        err instanceof Error ? err.message : String(err)
+      );
+      return false;
+    }
+  }, []);
+
+  const clearMessageQueue = useCallback(async (): Promise<boolean> => {
+    const session = sessionRef.current;
+    if (!session) return false;
+    try {
+      return await session.clearMessageQueue();
+    } catch (err) {
+      console.debug('[useChat] clearMessageQueue failed: %o', err);
+      void showAlert('Queue not cleared', err instanceof Error ? err.message : String(err));
+      return false;
+    }
+  }, []);
+
+  const resumeMessageQueue = async (): Promise<boolean> => {
+    if (!chat || !project || !sessionRef.current) return false;
+    if (isLockedByIncompleteTail) {
+      void showAlert(
+        'Chat Locked',
+        'The last assistant message was aborted. Resolve it (delete the message or roll back) before continuing.'
+      );
+      return false;
+    }
+    return startLoopWith(session => session.resumeMessageQueue(), 'Queued messages not sent');
+  };
+
   return {
     chat,
     project,
@@ -1530,8 +1661,8 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     tokenUsage,
     minionTokenUsage,
     streamingGroups,
-    currentApiDefId: chat?.apiDefinitionId ?? project?.apiDefinitionId ?? null,
-    currentModelId: chat?.modelId ?? project?.modelId ?? null,
+    currentApiDefId,
+    currentModelId,
     parentApiDefId: project?.apiDefinitionId ?? null,
     parentModelId: project?.modelId ?? null,
     unresolvedToolCalls,
@@ -1539,6 +1670,10 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     dummyHookStatus,
     isLockedByIncompleteTail,
     snapshotLoading,
+    queuedMessages,
+    queuePaused,
+    queuePauseReason,
+    resolvedMidLoopMode,
     sendMessage,
     editMessage,
     rollbackBeforeMessage,
@@ -1554,5 +1689,10 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     rollbackToMessage,
     requestSoftStop,
     continueAfterToolStop,
+    enqueueMessage,
+    updateQueuedMessage,
+    removeQueuedMessage,
+    clearMessageQueue,
+    resumeMessageQueue,
   };
 }

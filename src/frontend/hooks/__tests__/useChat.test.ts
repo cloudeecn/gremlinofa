@@ -35,6 +35,11 @@ interface StubSession {
   softStop: ReturnType<typeof vi.fn>;
   continueLoop: ReturnType<typeof vi.fn>;
   resolveContinue: ReturnType<typeof vi.fn>;
+  enqueueMessage: ReturnType<typeof vi.fn>;
+  updateQueuedMessage: ReturnType<typeof vi.fn>;
+  removeQueuedMessage: ReturnType<typeof vi.fn>;
+  clearMessageQueue: ReturnType<typeof vi.fn>;
+  resumeMessageQueue: ReturnType<typeof vi.fn>;
   onEvent: ReturnType<typeof vi.fn>;
   onEnd: ReturnType<typeof vi.fn>;
   onError: ReturnType<typeof vi.fn>;
@@ -59,6 +64,13 @@ vi.mock('../../client', () => {
     softStop = vi.fn().mockResolvedValue(undefined);
     continueLoop = vi.fn().mockResolvedValue(undefined);
     resolveContinue = vi.fn().mockResolvedValue(undefined);
+    enqueueMessage = vi
+      .fn()
+      .mockResolvedValue({ id: 'qmsg_1', content: 'queued', createdAt: 1000 });
+    updateQueuedMessage = vi.fn().mockResolvedValue(true);
+    removeQueuedMessage = vi.fn().mockResolvedValue(true);
+    clearMessageQueue = vi.fn().mockResolvedValue(true);
+    resumeMessageQueue = vi.fn().mockResolvedValue(undefined);
     onEnd = vi.fn();
     onError = vi.fn();
     setKnownMessageIdsProvider = vi.fn();
@@ -2912,6 +2924,145 @@ describe('useChat', () => {
       } finally {
         vi.useRealTimers();
       }
+    });
+  });
+
+  describe('Message Queue', () => {
+    it('tracks queue_updated events across snapshot replay and live updates and resets on chat switch', async () => {
+      const { result, rerender } = renderHook(
+        ({ id }) => useChat({ chatId: id, callbacks: mockCallbacks }),
+        { initialProps: { id: 'chat_123' } }
+      );
+      await flush();
+
+      act(() => {
+        activeSession!.fireEvent({ type: 'chat_updated', chat: mockChat });
+        activeSession!.fireEvent({
+          type: 'queue_updated',
+          items: [{ id: 'qmsg_1', content: 'Wait for me', createdAt: 100 }],
+          paused: false,
+        });
+        activeSession!.fireEvent({ type: 'snapshot_complete' });
+      });
+
+      expect(result.current.queuedMessages).toEqual([
+        { id: 'qmsg_1', content: 'Wait for me', createdAt: 100 },
+      ]);
+      expect(result.current.queuePaused).toBe(false);
+      expect(result.current.queuePauseReason).toBeUndefined();
+
+      act(() => {
+        activeSession!.fireEvent({
+          type: 'queue_updated',
+          items: [{ id: 'qmsg_1', content: 'Wait for me', createdAt: 100 }],
+          paused: true,
+          pauseReason: 'soft_stopped',
+        });
+      });
+
+      expect(result.current.queuePaused).toBe(true);
+      expect(result.current.queuePauseReason).toBe('soft_stopped');
+
+      // Switching chats immediately resets queue state
+      rerender({ id: 'chat_456' });
+      expect(result.current.queuedMessages).toEqual([]);
+      expect(result.current.queuePaused).toBe(false);
+      expect(result.current.queuePauseReason).toBeUndefined();
+    });
+
+    it('exposes enqueue/update/remove/clear/resume queue actions and alerts on failures', async () => {
+      const { result } = renderHook(() =>
+        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+      );
+      await flush();
+      act(() => emitInitialSnapshot());
+
+      // Rejects blank messages locally without hitting the session
+      expect(await result.current.enqueueMessage('   ')).toBe(false);
+      expect(activeSession!.enqueueMessage).not.toHaveBeenCalled();
+
+      expect(await result.current.enqueueMessage('Next question')).toBe(true);
+      expect(activeSession!.enqueueMessage).toHaveBeenCalledWith('Next question', undefined);
+
+      expect(await result.current.updateQueuedMessage('qmsg_1', 'Edited')).toBe(true);
+      expect(activeSession!.updateQueuedMessage).toHaveBeenCalledWith('qmsg_1', 'Edited');
+
+      expect(await result.current.removeQueuedMessage('qmsg_1')).toBe(true);
+      expect(activeSession!.removeQueuedMessage).toHaveBeenCalledWith('qmsg_1');
+
+      expect(await result.current.clearMessageQueue()).toBe(true);
+      expect(activeSession!.clearMessageQueue).toHaveBeenCalledTimes(1);
+
+      let resumed = false;
+      await act(async () => {
+        resumed = await result.current.resumeMessageQueue();
+      });
+      expect(resumed).toBe(true);
+      expect(activeSession!.resumeMessageQueue).toHaveBeenCalledTimes(1);
+      expect(result.current.loopPhase).toBe('pending');
+
+      // Failure alerts and resets phase to idle
+      activeSession!.resumeMessageQueue.mockRejectedValueOnce(
+        new ProtocolError('CHAT_BUSY', 'already running')
+      );
+      await act(async () => {
+        resumed = await result.current.resumeMessageQueue();
+      });
+      expect(resumed).toBe(false);
+      expect(result.current.loopPhase).toBe('idle');
+      expect(alerts.showAlert).toHaveBeenCalled();
+    });
+
+    it('blocks resumeMessageQueue when the chat is locked by an incomplete tail', async () => {
+      const { result } = renderHook(() =>
+        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+      );
+      await flush();
+      act(() => {
+        emitInitialSnapshot();
+        activeSession!.fireEvent({ type: 'lock_state_changed', locked: true });
+      });
+
+      const resumed = await result.current.resumeMessageQueue();
+      expect(resumed).toBe(false);
+      expect(activeSession!.resumeMessageQueue).not.toHaveBeenCalled();
+      expect(alerts.showAlert).toHaveBeenCalledWith(
+        'Chat Locked',
+        expect.stringContaining('aborted')
+      );
+    });
+
+    it('computes resolvedMidLoopMode from active API definition, model metadata, and reasoning settings', async () => {
+      const anthropicDef: APIDefinition = {
+        ...mockApiDefinition,
+        id: 'api_anth_queue',
+        apiType: 'anthropic',
+        baseUrl: '',
+      };
+      vi.mocked(gremlinClient.getAPIDefinition).mockResolvedValue(anthropicDef);
+      vi.mocked(gremlinClient.getProject).mockResolvedValue({
+        ...mockProject,
+        apiDefinitionId: 'api_anth_queue',
+        modelId: 'claude-opus-4-6',
+        enableReasoning: true,
+      });
+
+      const { result } = renderHook(() =>
+        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+      );
+      await flush();
+
+      // Official Anthropic + Opus 4.6 -> beside-tool-result
+      expect(result.current.resolvedMidLoopMode).toBe('beside-tool-result');
+
+      // Explicit thinkingKeepTurns: 1 on chat drops back to not-supported under Default (Decision #2)
+      act(() => {
+        activeSession!.fireEvent({
+          type: 'chat_updated',
+          chat: { ...mockChat, agentConfig: { thinkingKeepTurns: 1 } },
+        });
+      });
+      expect(result.current.resolvedMidLoopMode).toBe('not-supported');
     });
   });
 });

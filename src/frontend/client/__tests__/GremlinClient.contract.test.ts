@@ -141,6 +141,7 @@ function makeStorageStub(): UnifiedStorage {
     saveProject: vi.fn(async () => {}),
     patchProject: vi.fn(async (_id: string, fields: Record<string, unknown>) => ({ ...fields })),
     deleteProject: vi.fn(async () => {}),
+    updatePinnedChats: vi.fn(async (projectId: string) => mkProject(projectId)),
     getChats: vi.fn(async () => []),
     getChatsPage: vi.fn(async () => ({ chats: [] })),
     getChat: vi.fn(async () => null),
@@ -240,22 +241,27 @@ describe('GremlinClient (in-process contract)', () => {
 
   describe('chats', () => {
     it('getChats / getChat / saveChat / deleteChat round-trip', async () => {
-      const chat = { ...mkChat('c1', 'p1'), messageCount: 2 };
+      const chat = { ...mkChat('c1', 'p1'), summary: 'what it was about', messageCount: 2 };
       const position = { timestamp: chat.lastModifiedAt.toISOString(), id: 'c1' };
       vi.mocked(storage.getChatsPage).mockResolvedValue({ chats: [chat], nextCursor: position });
       vi.mocked(storage.getChat).mockResolvedValue(chat);
+      vi.mocked(storage.getProject).mockResolvedValue({
+        ...mkProject('p1'),
+        pinnedChatIds: ['c1'],
+      });
+      const row = {
+        id: 'c1',
+        projectId: 'p1',
+        name: chat.name,
+        summary: 'what it was about',
+        lastModifiedAt: chat.lastModifiedAt,
+        messageCount: 2,
+      };
 
       expect(await client.getChats('p1', { limit: 1 })).toEqual({
-        chats: [
-          {
-            id: 'c1',
-            projectId: 'p1',
-            name: chat.name,
-            lastModifiedAt: chat.lastModifiedAt,
-            messageCount: 2,
-          },
-        ],
+        chats: [row],
         nextCursor: JSON.stringify([position.timestamp, 'c1']),
+        pinned: [row],
       });
       expect(await client.getChat('c1')).toEqual(chat);
       await client.saveChat(chat);
@@ -265,6 +271,38 @@ describe('GremlinClient (in-process contract)', () => {
       expect(storage.getChat).toHaveBeenCalledWith('c1');
       expect(storage.saveChat).toHaveBeenCalledWith(chat);
       expect(storage.deleteChat).toHaveBeenCalledWith('c1');
+    });
+
+    it('setChatPinned returns the merged project; searchChats returns matching rows', async () => {
+      const chat = { ...mkChat('c1', 'p1'), summary: 'Pinned for later', messageCount: 3 };
+      vi.mocked(storage.getChat).mockResolvedValue(chat);
+      vi.mocked(storage.updatePinnedChats).mockImplementation(async (projectId, mutate) => ({
+        ...mkProject(projectId),
+        pinnedChatIds: mutate(['c0']),
+      }));
+
+      expect(await client.setChatPinned('c1', true)).toMatchObject({
+        id: 'p1',
+        pinnedChatIds: ['c1', 'c0'],
+      });
+      expect(await client.setChatPinned('c1', false)).toMatchObject({ pinnedChatIds: ['c0'] });
+
+      vi.mocked(storage.getChatsPage).mockResolvedValue({
+        chats: [chat, { ...mkChat('c2', 'p1'), messageCount: 1 }],
+      });
+      expect(await client.searchChats('p1', 'for LATER', { limit: 10 })).toEqual({
+        chats: [
+          {
+            id: 'c1',
+            projectId: 'p1',
+            name: chat.name,
+            summary: 'Pinned for later',
+            lastModifiedAt: chat.lastModifiedAt,
+            messageCount: 3,
+          },
+        ],
+        truncated: false,
+      });
     });
 
     it('cloneChat returns the new chat id', async () => {

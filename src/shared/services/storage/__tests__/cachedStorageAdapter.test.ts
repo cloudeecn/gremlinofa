@@ -19,6 +19,84 @@ function createMockAdapter(): StorageAdapter {
   };
 }
 
+/**
+ * An in-memory backend whose latency the test controls, like an HTTP one: a
+ * `get` reads the row when it is sent and answers when released, and a write
+ * applies when released (or fails, given an error).
+ */
+function createSlowBackend(seed: Record<string, string>) {
+  const rows = new Map(Object.entries(seed));
+  let nextReadGate: Promise<void> | undefined;
+  let nextWriteGate: Promise<void> | undefined;
+  let gets = 0;
+  const hold = () => {
+    let release!: (error?: Error) => void;
+    const gate = new Promise<void>((resolve, reject) => {
+      release = error => (error ? reject(error) : resolve());
+    });
+    return { gate, release };
+  };
+  const write = async (apply: () => void) => {
+    const gate = nextWriteGate;
+    nextWriteGate = undefined;
+    await gate;
+    apply();
+  };
+  const unused = () => Promise.reject(new Error('not part of these scenarios'));
+
+  const inner: StorageAdapter = {
+    initialize: unused,
+    query: unused,
+    count: unused,
+    exportPaginated: unused,
+    batchGet: unused,
+    getStorageQuota: unused,
+    async get(table, id) {
+      gets++;
+      const gate = nextReadGate;
+      nextReadGate = undefined;
+      const data = rows.get(`${table}:${id}`);
+      await gate;
+      return data === undefined ? null : { encryptedData: data };
+    },
+    save: (table, id, data) => write(() => rows.set(`${table}:${id}`, data)),
+    delete: (table, id) => write(() => rows.delete(`${table}:${id}`)),
+    deleteMany: table =>
+      write(() => {
+        for (const key of [...rows.keys()]) if (key.startsWith(`${table}:`)) rows.delete(key);
+      }),
+    async batchSave(table, batch) {
+      await write(() => {
+        for (const row of batch) rows.set(`${table}:${row.id}`, row.encryptedData);
+      });
+      return { saved: batch.length, skipped: 0 };
+    },
+    clearAll: () => write(() => rows.clear()),
+  };
+
+  return {
+    inner,
+    gets: () => gets,
+    /** What the backend holds now. */
+    row(key: string) {
+      const data = rows.get(key);
+      return data === undefined ? null : { encryptedData: data };
+    },
+    /** Holds the answer of the next `get`; call the result to release it. */
+    holdNextRead() {
+      const { gate, release } = hold();
+      nextReadGate = gate;
+      return () => release();
+    },
+    /** Holds the next write; call the result to apply it, or to fail it with an error. */
+    holdNextWrite() {
+      const { gate, release } = hold();
+      nextWriteGate = gate;
+      return release;
+    },
+  };
+}
+
 const RECORD = { encryptedData: 'enc-data', timestamp: '2024-01-01', unencryptedData: 'meta' };
 
 describe('CachedStorageAdapter', () => {
@@ -31,160 +109,218 @@ describe('CachedStorageAdapter', () => {
     cached = new CachedStorageAdapter(inner);
   });
 
-  describe('get() caching', () => {
-    it('returns cached value on second call without hitting inner adapter', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
+  describe('a write and a read of the same row, in every order', () => {
+    const OBSERVED = ['projects:p1', 'projects:p2', 'chats:p1'] as const;
+    const writes: {
+      label: string;
+      touches: (typeof OBSERVED)[number][];
+      run: (adapter: CachedStorageAdapter) => Promise<unknown>;
+    }[] = [
+      {
+        label: 'save projects:p1',
+        touches: ['projects:p1'],
+        run: adapter => adapter.save('projects', 'p1', 'p1-saved', {}),
+      },
+      {
+        label: 'delete projects:p1',
+        touches: ['projects:p1'],
+        run: adapter => adapter.delete('projects', 'p1'),
+      },
+      {
+        label: 'deleteMany projects',
+        touches: ['projects:p1', 'projects:p2'],
+        run: adapter => adapter.deleteMany('projects', { parentId: 'any' }),
+      },
+      {
+        // Two observed rows, first and last, so each row of the batch counts
+        label: 'batchSave projects p1 + p3 + p2',
+        touches: ['projects:p1', 'projects:p2'],
+        run: adapter =>
+          adapter.batchSave(
+            'projects',
+            [
+              { id: 'p1', encryptedData: 'p1-batched' },
+              { id: 'p3', encryptedData: 'p3-batched' },
+              { id: 'p2', encryptedData: 'p2-batched' },
+            ],
+            false
+          ),
+      },
+      {
+        label: 'clearAll',
+        touches: ['projects:p1', 'projects:p2', 'chats:p1'],
+        run: adapter => adapter.clearAll(),
+      },
+      {
+        label: 'save chats:p1',
+        touches: ['chats:p1'],
+        run: adapter => adapter.save('chats', 'p1', 'chat-saved', {}),
+      },
+      {
+        label: 'save projects:p2',
+        touches: ['projects:p2'],
+        run: adapter => adapter.save('projects', 'p2', 'p2-saved', {}),
+      },
+      {
+        label: 'delete projects:p2',
+        touches: ['projects:p2'],
+        run: adapter => adapter.delete('projects', 'p2'),
+      },
+      {
+        label: 'deleteMany messages',
+        touches: [],
+        run: adapter => adapter.deleteMany('messages', {}),
+      },
+      {
+        label: 'batchSave projects p3 + p4',
+        touches: [],
+        run: adapter =>
+          adapter.batchSave(
+            'projects',
+            [
+              { id: 'p3', encryptedData: 'p3-batched' },
+              { id: 'p4', encryptedData: 'p4-batched' },
+            ],
+            false
+          ),
+      },
+    ];
 
-      const first = await cached.get('chats', 'c1');
-      const second = await cached.get('chats', 'c1');
+    type Backend = ReturnType<typeof createSlowBackend>;
+    /** Each order reads projects:p1 once around `write` and returns what that read answered. */
+    const orders: Record<
+      string,
+      (
+        adapter: CachedStorageAdapter,
+        backend: Backend,
+        write: () => Promise<unknown>
+      ) => Promise<unknown>
+    > = {
+      'read settled before the write': async (adapter, _backend, write) => {
+        const read = await adapter.get('projects', 'p1');
+        await write();
+        return read;
+      },
+      'read in flight across the whole write': async (adapter, backend, write) => {
+        const answerRead = backend.holdNextRead();
+        const read = adapter.get('projects', 'p1');
+        await write();
+        answerRead();
+        return read;
+      },
+      'read during the write, answered before it lands': async (adapter, backend, write) => {
+        const land = backend.holdNextWrite();
+        const writing = write();
+        const read = await adapter.get('projects', 'p1');
+        land();
+        await writing;
+        return read;
+      },
+      'read during the write, answered after it lands': async (adapter, backend, write) => {
+        const land = backend.holdNextWrite();
+        const writing = write();
+        const answerRead = backend.holdNextRead();
+        const read = adapter.get('projects', 'p1');
+        land();
+        await writing;
+        answerRead();
+        return read;
+      },
+    };
 
-      expect(first).toEqual(RECORD);
-      expect(second).toEqual(RECORD);
-      expect(inner.get).toHaveBeenCalledTimes(1);
+    it('never serves a row older than the last write, and keeps caching rows no write touched', async () => {
+      for (const [orderLabel, order] of Object.entries(orders)) {
+        for (const write of writes) {
+          const label = `${write.label}, ${orderLabel}`;
+          const backend = createSlowBackend({
+            'projects:p1': 'p1-old',
+            'projects:p2': 'p2-old',
+            'chats:p1': 'chat-old',
+          });
+          const adapter = new CachedStorageAdapter(backend.inner);
+          // Cache the other observed rows. chats:p1 has p1's id in another
+          // table: its own row, its own cache entry.
+          const otherTableRow = await adapter.get('chats', 'p1');
+          await adapter.get('projects', 'p2');
+          const answered = await order(adapter, backend, () => write.run(adapter));
+
+          // Per key: the next two gets, and how many backend reads they cost.
+          // The fresh answer, a missing row included, is cached again.
+          const after: Record<string, unknown> = {};
+          const expectedAfter: Record<string, unknown> = {};
+          for (const key of OBSERVED) {
+            const [table, id] = key.split(':');
+            const before = backend.gets();
+            const row = await adapter.get(table, id);
+            const readsForNextGet = backend.gets() - before;
+            const again = await adapter.get(table, id);
+            after[key] = {
+              rows: [row, again],
+              backendReads: [readsForNextGet, backend.gets() - before],
+            };
+            const reread = write.touches.includes(key) ? 1 : 0;
+            expectedAfter[key] = {
+              rows: [backend.row(key), backend.row(key)],
+              backendReads: [reread, reread],
+            };
+          }
+
+          expect.soft({ otherTableRow, answered, ...after }, label).toEqual({
+            otherTableRow: { encryptedData: 'chat-old' },
+            answered: { encryptedData: 'p1-old' },
+            ...expectedAfter,
+          });
+        }
+      }
     });
 
-    it('caches null results to avoid repeated misses', async () => {
-      vi.mocked(inner.get).mockResolvedValue(null);
+    it('drops what a read cached during a write that then failed, since the backend may have applied it', async () => {
+      const backend = createSlowBackend({ 'projects:p1': 'p1-old' });
+      const adapter = new CachedStorageAdapter(backend.inner);
 
-      const first = await cached.get('chats', 'missing');
-      const second = await cached.get('chats', 'missing');
+      const settle = backend.holdNextWrite();
+      const saving = adapter.save('projects', 'p1', 'p1-new', {});
+      await adapter.get('projects', 'p1');
+      settle(new Error('connection reset'));
+      await expect(saving).rejects.toThrow('connection reset');
 
-      expect(first).toBeNull();
-      expect(second).toBeNull();
-      expect(inner.get).toHaveBeenCalledTimes(1);
-    });
-
-    it('cache expires after TTL — inner adapter called again', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-
-      await cached.get('chats', 'c1');
-      expect(inner.get).toHaveBeenCalledTimes(1);
-
-      // Advance past 10s TTL
-      vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000);
-
-      await cached.get('chats', 'c1');
-      expect(inner.get).toHaveBeenCalledTimes(2);
-    });
-
-    it('does not mix keys across tables', async () => {
-      vi.mocked(inner.get)
-        .mockResolvedValueOnce({ encryptedData: 'chat-data' })
-        .mockResolvedValueOnce({ encryptedData: 'msg-data' });
-
-      const chat = await cached.get('chats', 'x1');
-      const msg = await cached.get('messages', 'x1');
-
-      expect(chat).toEqual({ encryptedData: 'chat-data' });
-      expect(msg).toEqual({ encryptedData: 'msg-data' });
-      expect(inner.get).toHaveBeenCalledTimes(2);
+      await adapter.get('projects', 'p1');
+      expect(backend.gets()).toBe(2);
     });
   });
 
-  describe('write invalidation', () => {
-    it('save() invalidates the cached key', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-      await cached.get('chats', 'c1');
-      expect(inner.get).toHaveBeenCalledTimes(1);
+  it('cache expires after TTL — inner adapter called again', async () => {
+    vi.mocked(inner.get).mockResolvedValue(RECORD);
 
-      await cached.save('chats', 'c1', 'new-data', {});
+    await cached.get('chats', 'c1');
+    expect(inner.get).toHaveBeenCalledTimes(1);
 
-      // Next get should hit inner again
-      await cached.get('chats', 'c1');
-      expect(inner.get).toHaveBeenCalledTimes(2);
-    });
+    // Advance past 10s TTL
+    vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 11_000);
 
-    it('delete() invalidates the cached key', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-      await cached.get('chats', 'c1');
-
-      await cached.delete('chats', 'c1');
-
-      await cached.get('chats', 'c1');
-      expect(inner.get).toHaveBeenCalledTimes(2);
-    });
-
-    it('deleteMany() flushes all keys for that table', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-      await cached.get('chats', 'c1');
-      await cached.get('chats', 'c2');
-      await cached.get('messages', 'm1');
-      expect(inner.get).toHaveBeenCalledTimes(3);
-
-      await cached.deleteMany('chats', { parentId: 'p1' });
-
-      // chats entries flushed, messages untouched
-      await cached.get('chats', 'c1');
-      await cached.get('chats', 'c2');
-      await cached.get('messages', 'm1');
-      expect(inner.get).toHaveBeenCalledTimes(5); // 2 new chat calls, messages still cached
-    });
-
-    it('batchSave() invalidates each affected key', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-      await cached.get('chats', 'c1');
-      await cached.get('chats', 'c2');
-      await cached.get('chats', 'c3');
-
-      await cached.batchSave(
-        'chats',
-        [
-          { id: 'c1', encryptedData: 'x' },
-          { id: 'c3', encryptedData: 'y' },
-        ],
-        false
-      );
-
-      // c1 and c3 invalidated, c2 still cached
-      await cached.get('chats', 'c1');
-      await cached.get('chats', 'c2');
-      await cached.get('chats', 'c3');
-      expect(inner.get).toHaveBeenCalledTimes(5); // 3 original + c1 + c3 re-fetched
-    });
-
-    it('clearAll() flushes entire cache', async () => {
-      vi.mocked(inner.get).mockResolvedValue(RECORD);
-      await cached.get('chats', 'c1');
-      await cached.get('messages', 'm1');
-
-      await cached.clearAll();
-
-      await cached.get('chats', 'c1');
-      await cached.get('messages', 'm1');
-      expect(inner.get).toHaveBeenCalledTimes(4);
-    });
+    await cached.get('chats', 'c1');
+    expect(inner.get).toHaveBeenCalledTimes(2);
   });
 
-  describe('passthrough methods', () => {
-    it('query() delegates directly without caching', async () => {
-      const rows = [{ encryptedData: 'data' }];
-      vi.mocked(inner.query).mockResolvedValue(rows);
+  it('passes range reads and lifecycle calls straight through, uncached', async () => {
+    const passthroughs: [keyof StorageAdapter, unknown[], unknown[]][] = [
+      ['query', ['chats', { parentId: 'p1' }], ['chats', { parentId: 'p1' }]],
+      ['count', ['chats'], ['chats', undefined]],
+      ['exportPaginated', ['chats', 'after-id', ['id']], ['chats', 'after-id', ['id']]],
+      ['batchGet', ['chats', ['c1', 'c2']], ['chats', ['c1', 'c2'], undefined]],
+      ['getStorageQuota', [], []],
+      ['initialize', [], []],
+    ];
+    for (const [method, args, innerArgs] of passthroughs) {
+      const answer = { answeredBy: method };
+      const delegate = vi.mocked(inner[method] as (...a: unknown[]) => Promise<unknown>);
+      delegate.mockResolvedValue(answer);
+      const call = (cached[method] as (...a: unknown[]) => Promise<unknown>).bind(cached);
 
-      const result = await cached.query('chats', { parentId: 'p1' });
-
-      expect(result).toBe(rows);
-      expect(inner.query).toHaveBeenCalledWith('chats', { parentId: 'p1' });
-    });
-
-    it('exportPaginated() delegates directly', async () => {
-      await cached.exportPaginated('chats', 'after-id', ['id']);
-      expect(inner.exportPaginated).toHaveBeenCalledWith('chats', 'after-id', ['id']);
-    });
-
-    it('batchGet() delegates directly', async () => {
-      await cached.batchGet('chats', ['c1', 'c2']);
-      expect(inner.batchGet).toHaveBeenCalledWith('chats', ['c1', 'c2'], undefined);
-    });
-
-    it('count() delegates directly', async () => {
-      await cached.count('chats');
-      expect(inner.count).toHaveBeenCalledWith('chats', undefined);
-    });
-
-    it('initialize() delegates to inner', async () => {
-      await cached.initialize();
-      expect(inner.initialize).toHaveBeenCalled();
-    });
+      expect.soft(await call(...args), method).toBe(answer);
+      expect.soft(await call(...args), method).toBe(answer);
+      expect.soft(delegate.mock.calls, method).toEqual([innerArgs, innerArgs]);
+    }
   });
 
   describe('lazy sweep', () => {

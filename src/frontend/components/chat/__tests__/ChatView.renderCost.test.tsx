@@ -8,7 +8,7 @@ import type { Message } from '../../../../shared/protocol/types';
  * typing in the chat input must not re-render (and re-parse the markdown of)
  * messages that didn't change. Also covers sending from deep in history, and
  * the composer / ⋯ menu behavior from §6 (edit on resend, remembered view
- * options, Escape, dropped images).
+ * options, Escape, dropped images), and the title & summary sheet and pin.
  */
 
 const markdownCalls = vi.hoisted(() => ({ count: 0 }));
@@ -47,6 +47,16 @@ vi.mock('../../../client', () => ({
   },
   activeLoopsStore: { getSnapshot: () => [] },
 }));
+
+// The title & summary sheet alerts through the provider hook; lib/alerts keeps
+// its window fallback for the rest of ChatView
+const sheetAlerts = vi.hoisted(() => ({
+  showAlert: vi.fn(),
+  showConfirm: vi.fn(),
+  showDestructiveConfirm: vi.fn(),
+  showPrompt: vi.fn(),
+}));
+vi.mock('../../../hooks/useAlert', () => ({ useAlert: () => sheetAlerts }));
 
 vi.mock('../../../lib/attachmentProcessor', () => ({
   processAttachments: vi.fn(async () => ({ attachments: [], errors: [] })),
@@ -105,7 +115,15 @@ function useChatReturn(messages: Message<unknown>[]) {
   const noop = async () => {};
   const handedOff = async () => true;
   return {
-    chat: { id: 'chat_1', projectId: 'proj_1', name: 'Chat', apiDefinitionId: null, modelId: null },
+    chat: {
+      id: 'chat_1',
+      projectId: 'proj_1',
+      name: 'Chat',
+      apiDefinitionId: null,
+      modelId: null,
+      messageCount: messages.length,
+      lastModifiedAt: new Date(2026, 0, 1),
+    },
     project: null,
     messages,
     isLoading: false,
@@ -130,7 +148,9 @@ function useChatReturn(messages: Message<unknown>[]) {
     overrideModel: noop,
     updateAgentConfig: noop,
     setActiveHook: noop,
-    updateChatName: noop,
+    updateChatMetadata: noop,
+    isPinned: false,
+    setPinned: noop,
     resolvePendingToolCalls: handedOff,
     rollbackToMessage: noop,
     requestSoftStop: () => {},
@@ -195,6 +215,8 @@ describe('ChatView with the real message list', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'setInterval', 'clearTimeout', 'clearInterval'] });
     localStorage.clear();
     chatState.current = useChatReturn(buildMessages(10));
+    sheetAlerts.showAlert.mockReset().mockResolvedValue(undefined);
+    sheetAlerts.showConfirm.mockReset();
   });
 
   afterEach(() => {
@@ -549,33 +571,97 @@ describe('ChatView with the real message list', () => {
       expect(screen.getByText('Change Hook…').closest('button')).toBeDisabled();
       expect(screen.getByText('Detach example').closest('button')).toBeDisabled();
     });
+
+    it('pins and unpins the chat, and marks the title while pinned', async () => {
+      const setPinned = vi.fn(async () => {});
+      chatState.current = { ...useChatReturn(buildMessages(1)), setPinned };
+      const view = renderChat();
+      const pinItem = () => screen.getByRole('menuitemcheckbox', { name: 'Pin to top' });
+      expect(screen.queryByText('Pinned')).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Back to project' })).toBeInTheDocument();
+
+      await openMenu();
+      expect(pinItem()).toHaveAttribute('aria-checked', 'false');
+      await act(async () => fireEvent.click(pinItem()));
+      expect(setPinned).toHaveBeenLastCalledWith(true);
+
+      chatState.current = { ...chatState.current, isPinned: true };
+      view.rerender(
+        <MemoryRouter>
+          <ChatView chatId="chat_1" />
+        </MemoryRouter>
+      );
+      expect(screen.getByText('Pinned')).toHaveClass('sr-only');
+      // A checkbox item keeps the menu open
+      expect(pinItem()).toHaveAttribute('aria-checked', 'true');
+      await act(async () => fireEvent.click(pinItem()));
+      expect(setPinned).toHaveBeenLastCalledWith(false);
+    });
+
+    it('opens the title & summary sheet read-first', async () => {
+      const updateChatMetadata = vi.fn(async () => {});
+      const base = useChatReturn(buildMessages(1));
+      chatState.current = {
+        ...base,
+        chat: { ...base.chat, summary: 'Notes on the notch tint' },
+        updateChatMetadata,
+      };
+      renderChat();
+
+      await openMenu();
+      await act(async () => fireEvent.click(screen.getByText('Title & summary…')));
+      const sheet = queryDialog('Title and summary')!;
+      expect(within(sheet).getByText('Notes on the notch tint')).toBeInTheDocument();
+      expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
+
+      // Edit from the view: clearing the summary unsets it, and the save returns to the view
+      await act(async () => fireEvent.click(within(sheet).getByRole('button', { name: 'Edit' })));
+      await act(async () =>
+        fireEvent.change(within(sheet).getByLabelText('Chat summary'), { target: { value: '' } })
+      );
+      await act(async () => fireEvent.click(within(sheet).getByRole('button', { name: 'Save' })));
+      expect(updateChatMetadata).toHaveBeenCalledWith('chat_1', {}, ['summary']);
+      expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
+
+      // The menu item is gone, so closing hands focus back to ⋯
+      await act(async () =>
+        fireEvent.click(within(sheet).getAllByRole('button', { name: 'Close' })[1])
+      );
+      expect(queryDialog('Title and summary')).not.toBeInTheDocument();
+      expect(menuButton()).toHaveFocus();
+    });
   });
 
-  it('keeps the rename dialog open against backdrop and Escape while the save runs', async () => {
-    let finishRename: () => void = () => {};
-    const updateChatName = vi.fn(
+  const titleField = () => screen.getByLabelText<HTMLInputElement>('Chat title');
+
+  it('edits the title from a click on it, and a save in flight holds the sheet open', async () => {
+    let finishSave: () => void = () => {};
+    const updateChatMetadata = vi.fn(
       () =>
         new Promise<void>(resolve => {
-          finishRename = resolve;
+          finishSave = resolve;
         })
     );
-    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatName };
+    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatMetadata };
     renderChat();
 
     await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
-    const nameField = document.querySelector<HTMLInputElement>('[aria-label="Chat name"]')!;
-    await act(async () => fireEvent.change(nameField, { target: { value: 'Renamed' } }));
-    await act(async () => fireEvent.click(screen.getByText('Save')));
-    expect(updateChatName).toHaveBeenCalledWith('chat_1', 'Renamed');
+    expect(queryDialog('Title and summary')).toBeInTheDocument();
+    expect(titleField().value).toBe('Chat');
+    await act(async () => fireEvent.change(titleField(), { target: { value: 'Renamed' } }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
+    // Only the changed field goes out
+    expect(updateChatMetadata).toHaveBeenCalledWith('chat_1', { name: 'Renamed' }, []);
 
     await act(async () => fireEvent.click(document.querySelector<HTMLElement>('.bg-black\\/50')!));
     await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
-    await act(async () => fireEvent.keyDown(nameField, { key: 'Enter' }));
-    expect(queryDialog('Rename chat')).toBeInTheDocument();
-    expect(updateChatName).toHaveBeenCalledTimes(1);
+    await act(async () => fireEvent.keyDown(titleField(), { key: 'Enter' }));
+    expect(queryDialog('Title and summary')).toBeInTheDocument();
+    expect(updateChatMetadata).toHaveBeenCalledTimes(1);
 
-    await act(async () => finishRename());
-    expect(queryDialog('Rename chat')).not.toBeInTheDocument();
+    // Opened from the title, a save closes it
+    await act(async () => finishSave());
+    expect(queryDialog('Title and summary')).not.toBeInTheDocument();
   });
 
   it('puts the text and attachments back when a send is not handed off', async () => {
@@ -605,25 +691,20 @@ describe('ChatView with the real message list', () => {
     expect(screen.getByAltText('Attachment preview')).toBeInTheDocument();
   });
 
-  it('keeps the rename dialog open and alerts when the rename fails', async () => {
-    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
-    try {
-      const updateChatName = vi.fn(async () => {
-        throw new Error('offline');
-      });
-      chatState.current = { ...useChatReturn(buildMessages(1)), updateChatName };
-      renderChat();
+  it('keeps the edit open and alerts when the save fails', async () => {
+    const updateChatMetadata = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatMetadata };
+    renderChat();
 
-      await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
-      const nameField = document.querySelector<HTMLInputElement>('[aria-label="Chat name"]')!;
-      await act(async () => fireEvent.change(nameField, { target: { value: 'Renamed' } }));
-      await act(async () => fireEvent.click(screen.getByText('Save')));
+    await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
+    await act(async () => fireEvent.change(titleField(), { target: { value: 'Renamed' } }));
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
 
-      expect(alert).toHaveBeenCalled();
-      expect(queryDialog('Rename chat')).toBeInTheDocument();
-    } finally {
-      alert.mockRestore();
-    }
+    expect(sheetAlerts.showAlert).toHaveBeenCalledWith('Save failed', 'offline');
+    expect(queryDialog('Title and summary')).toBeInTheDocument();
+    expect(titleField().value).toBe('Renamed');
   });
 
   it('attaches files dropped anywhere on the chat', async () => {

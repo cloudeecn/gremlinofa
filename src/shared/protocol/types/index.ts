@@ -453,6 +453,9 @@ export interface Project {
   gptCacheTtl?: GptCacheTtl;
   // Strip line numbers from filesystem/memory/grep tool output
   noLineNumbers?: boolean;
+  // Show the new-chat box's 📄 "send as file" button (needs the filesystem tool).
+  // UI only; the engine never reads it.
+  showSendAsFileButton?: boolean;
   // Scope for the per-request cache-routing key (OpenAI `prompt_cache_key`,
   // Anthropic `metadata.user_id`). 'project' (default) maximizes cache hits
   // across every chat in the project; 'chat' isolates routing per chat —
@@ -468,6 +471,16 @@ export interface Project {
   remoteVfsPassword?: string; // Server-wide password
   /** @deprecated E2E encryption removed — kept for migration reads */
   remoteVfsEncrypt?: boolean;
+  /**
+   * Chats kept on top of the project's chat list, most recently pinned first.
+   * Lives on the project, not the chat: finding pinned chats from a chat field
+   * would mean decrypting every chat in the project. Absent when nothing is
+   * pinned. Written only through `UnifiedStorage.updatePinnedChats`
+   * (`setChatPinned`, the unpin after `deleteChat`, the stale-id prune in
+   * `listChats`), never through `patchProject`. An id whose chat is gone can
+   * linger until the next `listChats` drops it.
+   */
+  pinnedChatIds?: string[];
 }
 
 // Chat pending state types
@@ -650,12 +663,16 @@ export interface Chat {
   agyUnavailable?: boolean;
 }
 
-/** What a chat list row shows. `listChats` sends these, not whole chats. */
+/**
+ * What a chat list row shows. `listChats` and `searchChats` send these, not
+ * whole chats.
+ */
 export type ChatSummary = Pick<
   Chat,
   | 'id'
   | 'projectId'
   | 'name'
+  | 'summary'
   | 'lastModifiedAt'
   | 'messageCount'
   | 'contextWindowUsage'
@@ -672,9 +689,22 @@ export type ChatSummary = Pick<
 export type ChatListCursor = string;
 
 export interface ChatListPage {
+  /** Newest first. Pinned chats appear here too, in their own place. */
   chats: ChatSummary[];
   /** Absent on the last page. */
   nextCursor?: ChatListCursor;
+  /**
+   * The project's pinned chats in pin order (most recently pinned first).
+   * Present, possibly empty, only on the first page (no `before`).
+   */
+  pinned?: ChatSummary[];
+}
+
+/** `searchChats` answer: matching chats, pinned ones first, then newest first. */
+export interface ChatSearchResult {
+  chats: ChatSummary[];
+  /** More chats match than `limit` allowed; the caller should narrow the query. */
+  truncated: boolean;
 }
 
 export type MessageRole = 'user' | 'assistant' | 'system';

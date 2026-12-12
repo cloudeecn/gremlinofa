@@ -52,7 +52,17 @@ import {
 import { uint8ArrayToBase64 } from '../protocol/binaryEncoding';
 import { resolveChatAgentSettings } from './lib/resolveChatAgentConfig';
 import type { PromptSegment } from '../protocol/methods';
-import type { APIType, ChatListCursor, ChatListPage } from '../protocol/types';
+import type {
+  APIType,
+  Chat,
+  ChatListCursor,
+  ChatListPage,
+  ChatSearchResult,
+  ChatSummary,
+  Project,
+} from '../protocol/types';
+import { chatMatchesSearch, compileChatSearch } from '../protocol/chatSearch';
+import { toChatSummary } from '../protocol/chatSummary';
 import type { VfsAdapter } from '../services/vfs/vfsAdapter';
 import { createVfsService } from '../services/vfs/vfsService';
 import { generateUniqueId } from '../protocol/idGenerator';
@@ -72,6 +82,13 @@ import { ChatRunner } from './ChatRunner';
 
 const DEFAULT_CHAT_PAGE_SIZE = 100;
 const MAX_CHAT_PAGE_SIZE = 500;
+/** `searchChats` reads chats in the biggest pages storage serves. */
+const SEARCH_PAGE_SIZE = MAX_CHAT_PAGE_SIZE;
+
+/** A caller's `limit` for `listChats` / `searchChats`, clamped to 1..500. */
+function clampChatLimit(limit: number | undefined): number {
+  return Math.max(1, Math.min(MAX_CHAT_PAGE_SIZE, Math.floor(limit ?? DEFAULT_CHAT_PAGE_SIZE)));
+}
 
 function decodeChatListCursor(cursor: ChatListCursor): QueryCursor {
   try {
@@ -383,7 +400,11 @@ export class GremlinServer {
 
       // ----- chats -----
       case 'listChats':
-        return this.listChatsWithMessageCounts(params);
+        return this.listChats(params);
+      case 'setChatPinned':
+        return this.setChatPinned(params.chatId, params.pinned);
+      case 'searchChats':
+        return this.searchChats(params);
       case 'getChat':
         return this.storage.getChat(params.chatId);
       case 'saveChat':
@@ -395,9 +416,11 @@ export class GremlinServer {
           unset: params.unset as (keyof import('../protocol/types').Chat)[] | undefined,
         });
       case 'deleteChat': {
-        const agySessionIds = await this.collectChatAgySessionIds(params.chatId);
+        const chat = await this.storage.getChat(params.chatId);
+        const agySessionIds = await this.collectChatAgySessionIds(params.chatId, chat);
         await this.storage.deleteChat(params.chatId);
         await this.cleanupAgySessions(agySessionIds);
+        if (chat) await this.unpinDeletedChat(chat);
         return { ok: true };
       }
       case 'cloneChat': {
@@ -1376,47 +1399,164 @@ export class GremlinServer {
   // ==========================================================================
 
   /**
-   * `listChats`: one page of chat summaries. Computes and persists
-   * `messageCount` for the page's chats that lack it (imports, chats older
-   * than the field); chats with a count skip the work, so each chat pays once.
-   * Summaries keep fields the list never shows (`pendingState`, agent config,
-   * checkpoint ids) off the wire.
+   * `listChats`: one page of chat summaries, plus the pinned ones on the first
+   * page. Pinned ids that no longer resolve to a chat of this project are
+   * pruned from the project record on the way.
    */
-  private async listChatsWithMessageCounts(params: {
+  private async listChats(params: {
     projectId: string;
     limit?: number;
     before?: ChatListCursor;
   }): Promise<ChatListPage> {
-    const limit = Math.max(
-      1,
-      Math.min(MAX_CHAT_PAGE_SIZE, Math.floor(params.limit ?? DEFAULT_CHAT_PAGE_SIZE))
-    );
-    const { chats, nextCursor } = await this.storage.getChatsPage(params.projectId, {
-      limit,
-      before: params.before === undefined ? undefined : decodeChatListCursor(params.before),
-    });
+    const before = params.before === undefined ? undefined : decodeChatListCursor(params.before);
+    const [page, pins] = await Promise.all([
+      this.storage.getChatsPage(params.projectId, { limit: clampChatLimit(params.limit), before }),
+      before === undefined ? this.loadPinnedChats(params.projectId) : undefined,
+    ]);
+    const nextCursor =
+      page.nextCursor && JSON.stringify([page.nextCursor.timestamp, page.nextCursor.id]);
+    if (!pins) {
+      return { chats: await this.summarizeChats(page.chats), nextCursor };
+    }
 
+    if (pins.staleIds.length > 0) await this.prunePinnedChats(params.projectId, pins.staleIds);
+    // One call, so a pinned chat that is also on the page is backfilled once.
+    const rows = await this.summarizeChats([...pins.chats, ...page.chats]);
+    return {
+      chats: rows.slice(pins.chats.length),
+      nextCursor,
+      pinned: rows.slice(0, pins.chats.length),
+    };
+  }
+
+  /**
+   * Chat list rows. Computes and persists `messageCount` for the chats that
+   * lack it (imports, chats older than the field); chats with a count skip the
+   * work, so each chat pays once. A chat listed twice is counted once.
+   */
+  private async summarizeChats(chats: Chat[]): Promise<ChatSummary[]> {
+    const backfilled = new Map<string, number>();
     for (const chat of chats) {
-      if (chat.messageCount == undefined) {
-        chat.messageCount = await this.storage.getMessageCount(chat.id);
+      if (chat.messageCount != undefined) continue;
+      let count = backfilled.get(chat.id);
+      if (count === undefined) {
+        count = await this.storage.getMessageCount(chat.id);
+        backfilled.set(chat.id, count);
         // Backfill surgically — a whole-object save here (list can run mid-loop)
         // would clobber an in-flight loop's token totals.
-        await this.storage.patchChat(chat.id, { messageCount: chat.messageCount });
+        await this.storage.patchChat(chat.id, { messageCount: count });
       }
+      chat.messageCount = count;
+    }
+    return chats.map(toChatSummary);
+  }
+
+  /**
+   * The project's pinned chats in pin order. `staleIds` are pinned ids whose
+   * chat is missing (deleted, undecryptable) or now belongs to another project.
+   */
+  private async loadPinnedChats(projectId: string): Promise<{ chats: Chat[]; staleIds: string[] }> {
+    const project = await this.storage.getProject(projectId);
+    const ids = project?.pinnedChatIds ?? [];
+    if (ids.length === 0) return { chats: [], staleIds: [] };
+    const found = await Promise.all(ids.map(id => this.storage.getChat(id)));
+    const chats = found.filter((chat): chat is Chat => chat?.projectId === projectId);
+    const live = new Set(chats.map(chat => chat.id));
+    return { chats, staleIds: ids.filter(id => !live.has(id)) };
+  }
+
+  /** Best effort: a failed prune only costs the next list the same reads. */
+  private async prunePinnedChats(projectId: string, staleIds: string[]): Promise<void> {
+    const stale = new Set(staleIds);
+    try {
+      await this.storage.updatePinnedChats(projectId, ids => ids.filter(id => !stale.has(id)));
+    } catch (err) {
+      console.debug(
+        '[GremlinServer] pruning pinned chats failed for %s: %s',
+        projectId,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  /**
+   * `setChatPinned`: pinning moves the chat to the front of the pins, even if
+   * it was pinned already. Leaves the chat record (and its `lastModifiedAt`)
+   * alone.
+   */
+  private async setChatPinned(chatId: string, pinned: boolean): Promise<Project> {
+    const chat = await this.storage.getChat(chatId);
+    if (!chat) {
+      throw new ProtocolError('CHAT_NOT_FOUND', `chat ${chatId} not found`);
+    }
+    return this.storage.updatePinnedChats(chat.projectId, ids => {
+      const others = ids.filter(id => id !== chatId);
+      return pinned ? [chatId, ...others] : others;
+    });
+  }
+
+  /**
+   * After `deleteChat`. Not done inside `storage.deleteChat`, because
+   * `deleteProject` holds the project lock while deleting its chats. Best
+   * effort: the chat is gone either way, and `listChats` prunes a leftover id.
+   */
+  private async unpinDeletedChat(chat: Chat): Promise<void> {
+    try {
+      await this.storage.updatePinnedChats(chat.projectId, ids => ids.filter(id => id !== chat.id));
+    } catch (err) {
+      console.debug(
+        '[GremlinServer] unpinning deleted chat %s failed: %s',
+        chat.id,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  /**
+   * `searchChats`: names and summaries are encrypted, so storage can't filter
+   * them. Pinned hits come first, in pin order; then the project's chats are
+   * decrypted page by page, newest first, until one hit past `limit` shows
+   * the result is `truncated`. Reads only, apart from the `messageCount`
+   * backfill of the rows returned. Stale pins are left for `listChats`.
+   *
+   * Pages follow a strict `(lastModifiedAt, id)` cursor, so a chat the walk
+   * hasn't reached yet that gets touched meanwhile (a loop starts in it) jumps
+   * above the cursor and is missed. Fine for a search box; the next search
+   * finds it.
+   */
+  private async searchChats(params: {
+    projectId: string;
+    query: string;
+    limit?: number;
+  }): Promise<ChatSearchResult> {
+    const matcher = compileChatSearch(params.query);
+    if (!matcher) return { chats: [], truncated: false };
+    const limit = clampChatLimit(params.limit);
+
+    const pins = await this.loadPinnedChats(params.projectId);
+    const hits = pins.chats.filter(chat => chatMatchesSearch(chat, matcher));
+    // Pinned chats were judged above. A chat can also turn up twice when a
+    // device whose clock runs behind rewrote it mid-walk, moving its
+    // timestamp back below the cursor.
+    const seen = new Set(pins.chats.map(chat => chat.id));
+    let before: QueryCursor | undefined;
+    while (hits.length <= limit) {
+      const page = await this.storage.getChatsPage(params.projectId, {
+        limit: SEARCH_PAGE_SIZE,
+        before,
+      });
+      for (const chat of page.chats) {
+        if (seen.has(chat.id)) continue;
+        seen.add(chat.id);
+        if (chatMatchesSearch(chat, matcher)) hits.push(chat);
+      }
+      if (!page.nextCursor) break;
+      before = page.nextCursor;
     }
 
     return {
-      chats: chats.map(chat => ({
-        id: chat.id,
-        projectId: chat.projectId,
-        name: chat.name,
-        lastModifiedAt: chat.lastModifiedAt,
-        messageCount: chat.messageCount,
-        contextWindowUsage: chat.contextWindowUsage,
-        totalCost: chat.totalCost,
-        costUnreliable: chat.costUnreliable,
-      })),
-      nextCursor: nextCursor && JSON.stringify([nextCursor.timestamp, nextCursor.id]),
+      chats: await this.summarizeChats(hits.slice(0, limit)),
+      truncated: hits.length > limit,
     };
   }
 
@@ -2007,11 +2147,13 @@ export class GremlinServer {
     };
   }
 
-  /** Collect owned `agySessionId`s for a chat and its minion chats before deletion. */
-  private async collectChatAgySessionIds(chatId: string): Promise<string[]> {
+  /**
+   * Collect owned `agySessionId`s for a chat and its minion chats before
+   * deletion. `chat` is the stored chat, read by the caller (null if missing).
+   */
+  private async collectChatAgySessionIds(chatId: string, chat: Chat | null): Promise<string[]> {
     const ids = new Set<string>();
     try {
-      const chat = await this.storage.getChat(chatId);
       if (chat?.agySessionId) ids.add(chat.agySessionId);
       if (typeof this.storage.getMinionChats === 'function') {
         const minionChats = await this.storage.getMinionChats(chatId);

@@ -1,5 +1,6 @@
 import { useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { ATTACHMENT_ACCEPT_ATTRIBUTE, MAX_ATTACHMENTS } from '../../../shared/protocol/attachments';
+import { useAutoGrowTextarea } from '../../hooks/useAutoGrowTextarea';
 import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useIsTouchDevice } from '../../hooks/useIsTouchDevice';
 import { useStableCallback } from '../../hooks/useStableCallback';
@@ -35,13 +36,8 @@ export default function ChatInput({
   const { onCompositionEnd, isImeEnter } = useImeSafeEnter();
   const [validationError, setValidationError] = useState<string>('');
 
-  // Auto-resize to the content; the max-h classes cap it (taller on desktop)
-  useEffect(() => {
-    if (textareaRef.current) {
-      textareaRef.current.style.height = 'auto';
-      textareaRef.current.style.height = `${textareaRef.current.scrollHeight}px`;
-    }
-  }, [value]);
+  // The max-h classes cap the growth (taller on desktop)
+  useAutoGrowTextarea(textareaRef, value);
 
   // The textarea stays enabled through a reply, so focus normally never
   // leaves it. If it did (the Send button swapped for Stop under the pointer),

@@ -86,6 +86,7 @@ vi.mock('../../client', () => {
       getAPIDefinition: vi.fn(),
       saveChat: vi.fn(),
       patchChat: vi.fn(),
+      setChatPinned: vi.fn(),
       saveMessage: vi.fn(),
       deleteMessageAndAfter: vi.fn(),
       cloneChat: vi.fn(),
@@ -1121,83 +1122,163 @@ describe('useChat', () => {
     });
   });
 
-  describe('updateChatName', () => {
-    it('updates chat name', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
+  describe('updateChatMetadata', () => {
+    const mount = async () => {
+      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
       await flush();
-      expect(result.current.chat).toBeTruthy();
+      expect(hook.result.current.chat).toBeTruthy();
+      return hook;
+    };
 
-      await result.current.updateChatName('chat_123', 'New Name');
+    it('shows the edit at once, clears a summary through unset, and adopts the merged row', async () => {
+      vi.mocked(gremlinClient.getChat).mockResolvedValue({ ...mockChat, summary: 'Old summary' });
+      let resolvePatch: (chat: Chat) => void = () => {};
+      vi.mocked(gremlinClient.patchChat).mockReturnValueOnce(
+        new Promise(resolve => {
+          resolvePatch = resolve;
+        })
+      );
+      const { result } = await mount();
 
+      let save!: Promise<void>;
+      act(() => {
+        save = result.current.updateChatMetadata('chat_123', { name: 'New Name' }, ['summary']);
+      });
+
+      // No touch: the chat keeps its place in the project list
       expect(gremlinClient.patchChat).toHaveBeenCalledWith(
         'chat_123',
-        expect.objectContaining({ name: 'New Name' }),
-        expect.objectContaining({ touch: true })
+        { name: 'New Name' },
+        { unset: ['summary'] }
       );
-      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenCalled();
+      expect(result.current.chat?.name).toBe('New Name');
+      expect(result.current.chat).not.toHaveProperty('summary');
+      expect(result.current.chat?.lastModifiedAt).toEqual(mockChat.lastModifiedAt);
+      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenLastCalledWith(
+        'chat_123',
+        expect.objectContaining({ name: 'New Name' })
+      );
+
+      const merged = { ...mockChat, name: 'New Name', totalInputTokens: 900 };
+      await act(async () => {
+        resolvePatch(merged);
+        await save;
+      });
+
+      expect(result.current.chat).toEqual(merged);
+      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenLastCalledWith('chat_123', merged);
     });
 
-    it('ignores mismatched chatId', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
-      await result.current.updateChatName('chat_different', 'New Name');
-      expect(vi.mocked(gremlinClient.patchChat).mock.calls.length).toBe(callsBefore);
-    });
-
-    it('rolls the name back, keeping other fields that changed meanwhile', async () => {
+    it('rolls back only the edited fields, keeping what changed meanwhile', async () => {
+      vi.mocked(gremlinClient.getChat).mockResolvedValue({ ...mockChat, summary: 'Old summary' });
       let rejectPatch: (err: Error) => void = () => {};
       vi.mocked(gremlinClient.patchChat).mockReturnValueOnce(
         new Promise((_resolve, reject) => {
           rejectPatch = reject;
         })
       );
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
+      const { result } = await mount();
 
-      let rename!: Promise<void>;
+      let save!: Promise<void>;
       act(() => {
-        rename = result.current.updateChatName('chat_123', 'New Name');
+        save = result.current.updateChatMetadata('chat_123', { summary: 'New summary' });
       });
-      expect(result.current.chat?.name).toBe('New Name');
-      // A running loop's totals land while the rename is in flight
+      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
+        'chat_123',
+        { summary: 'New summary' },
+        { unset: [] }
+      );
+      expect(result.current.chat?.summary).toBe('New summary');
+      // A loop's totals and an agent's retitle land while the save is in flight
       act(() => {
         activeSession!.fireEvent({
           type: 'chat_updated',
-          chat: { ...mockChat, name: 'New Name', totalInputTokens: 900 },
+          chat: {
+            ...mockChat,
+            name: 'Agent title',
+            summary: 'New summary',
+            totalInputTokens: 900,
+          },
         });
       });
       await act(async () => {
         rejectPatch(new Error('offline'));
-        await expect(rename).rejects.toThrow('offline');
+        await expect(save).rejects.toThrow('offline');
       });
 
-      expect(result.current.chat?.name).toBe('Test Chat');
+      expect(result.current.chat?.summary).toBe('Old summary');
+      expect(result.current.chat?.name).toBe('Agent title');
       expect(result.current.chat?.totalInputTokens).toBe(900);
     });
 
-    it('ignores empty names', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
+    it('ignores a call for another chat', async () => {
+      const { result } = await mount();
 
+      await act(async () => {
+        await result.current.updateChatMetadata('chat_different', { name: 'New Name' });
+      });
+
+      expect(gremlinClient.patchChat).not.toHaveBeenCalled();
+      expect(result.current.chat?.name).toBe('Test Chat');
+    });
+  });
+
+  describe('pinning', () => {
+    const mount = async () => {
+      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
       await flush();
-      expect(result.current.chat).toBeTruthy();
+      expect(hook.result.current.project).toBeTruthy();
+      return hook;
+    };
 
-      const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
-      await result.current.updateChatName('chat_123', '   ');
-      expect(vi.mocked(gremlinClient.patchChat).mock.calls.length).toBe(callsBefore);
+    it('follows the project and adopts the one setChatPinned returns', async () => {
+      vi.mocked(gremlinClient.getProject).mockResolvedValue({
+        ...mockProject,
+        pinnedChatIds: ['chat_123'],
+      });
+      const { result } = await mount();
+      expect(result.current.isPinned).toBe(true);
+
+      vi.mocked(gremlinClient.setChatPinned).mockResolvedValueOnce({
+        ...mockProject,
+        pinnedChatIds: ['chat_other'],
+      });
+      await act(async () => {
+        await result.current.setPinned(false);
+      });
+      expect(gremlinClient.setChatPinned).toHaveBeenLastCalledWith('chat_123', false);
+      expect(result.current.isPinned).toBe(false);
+      expect(result.current.project?.pinnedChatIds).toEqual(['chat_other']);
+
+      vi.mocked(gremlinClient.setChatPinned).mockResolvedValueOnce({
+        ...mockProject,
+        pinnedChatIds: ['chat_123', 'chat_other'],
+      });
+      await act(async () => {
+        await result.current.setPinned(true);
+      });
+      expect(gremlinClient.setChatPinned).toHaveBeenLastCalledWith('chat_123', true);
+      expect(result.current.isPinned).toBe(true);
+
+      // A pin change pushed by the backend shows up too
+      act(() => {
+        activeSession!.fireEvent({ type: 'project_updated', project: mockProject });
+      });
+      expect(result.current.isPinned).toBe(false);
+      // Pinning never touches the chat
+      expect(gremlinClient.patchChat).not.toHaveBeenCalled();
+    });
+
+    it('alerts and keeps the pin state when setChatPinned fails', async () => {
+      vi.mocked(gremlinClient.setChatPinned).mockRejectedValueOnce(new Error('offline'));
+      const { result } = await mount();
+
+      await act(async () => {
+        await result.current.setPinned(true);
+      });
+
+      expect(alerts.showAlert).toHaveBeenCalledWith('Chat not pinned', 'offline');
+      expect(result.current.isPinned).toBe(false);
     });
   });
 

@@ -37,6 +37,10 @@ GremlinOFA is a browser-based chat client for multiple AI providers. You bring y
 - Project-based chat management with shared settings
 - Per-project system prompts, model defaults, temperature, reasoning budget
 - Chat forking and message editing
+- Pin the chats you keep coming back to. They stay on top of the project, however old they get
+- Search chat titles and summaries, including chats you haven't scrolled to yet. Titles are encrypted at rest, so no SQL `LIKE` can help: the backend (the Web Worker or the server) decrypts the project's chats page by page and checks each one. Hits get highlighted, and a hit buried deep in a summary gets a snippet that starts right before it
+- Every chat row shows its summary under the title (the agent writes it with the metadata tool, or you do), plus message count, cost and an inbox-style date: the time today, the weekday for the past six days, a date before that
+- A Title & summary sheet to read, copy or edit both. Saving doesn't bump the chat to the top, because fixing a typo isn't activity
 
 **Rich Rendering**
 

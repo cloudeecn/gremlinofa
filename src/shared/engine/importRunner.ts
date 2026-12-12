@@ -110,33 +110,52 @@ export async function* runImport(
     );
   }
 
-  const runner =
-    params.mode === 'replace'
-      ? migrateDataFromFile(adapter, blob, params.sourceCEK, encryption, onProgress)
-      : importDataFromFile(adapter, blob, params.sourceCEK, encryption, onProgress);
+  // The CSV import, the CEK oracle re-stamp and the VFS migration run as one
+  // task, so the loop below yields every event as it happens, migration
+  // progress included. A failure is thrown from the loop once the queue is
+  // drained, and the transport wraps it as `stream_end {error}`.
+  const run = async () => {
+    const result =
+      params.mode === 'replace'
+        ? await migrateDataFromFile(adapter, blob, params.sourceCEK, encryption, onProgress)
+        : await importDataFromFile(adapter, blob, params.sourceCEK, encryption, onProgress);
 
-  // Kick off the importer; collect the result and signal completion via the
-  // shared queue. Errors are surfaced as a thrown exception from the loop
-  // below so the transport wraps them as `stream_end {error}`.
-  runner
-    .then(result => {
+    // Replace mode cleared the CEK oracle, and the imported bundle may carry
+    // a source oracle encrypted with a different key.
+    await storage.createCekOracle();
+
+    const vfsMigrationErrors: string[] = [];
+    if (!params.skipVfsMigration && deps?.createVfsAdapter) {
+      try {
+        vfsMigrationErrors.push(
+          ...(await runVfsMigration(storage, encryption, params, deps, push))
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        vfsMigrationErrors.push(`VFS migration failed: ${msg}`);
+      }
+    }
+    return { ...result, errors: [...result.errors, ...vfsMigrationErrors] };
+  };
+
+  const finish = () => {
+    done = true;
+    if (resolveNext) {
+      const r = resolveNext;
+      resolveNext = null;
+      r();
+    }
+  };
+  run().then(
+    result => {
       finalResult = result;
-      done = true;
-      if (resolveNext) {
-        const r = resolveNext;
-        resolveNext = null;
-        r();
-      }
-    })
-    .catch(err => {
+      finish();
+    },
+    err => {
       runError = err;
-      done = true;
-      if (resolveNext) {
-        const r = resolveNext;
-        resolveNext = null;
-        r();
-      }
-    });
+      finish();
+    }
+  );
 
   while (true) {
     if (queue.length > 0) {
@@ -153,33 +172,13 @@ export async function* runImport(
     throw runError;
   }
 
-  // `runner` resolved without throwing, so finalResult is guaranteed.
+  // `run` resolved without throwing, so finalResult is guaranteed.
   const result = finalResult!;
-
-  // Re-stamp the CEK oracle — replace-mode cleared it, and the imported
-  // bundle may carry a source oracle encrypted with a different key.
-  await storage.createCekOracle();
-
-  // ------------------------------------------------------------------
-  // VFS migration phase
-  // ------------------------------------------------------------------
-  const vfsMigrationErrors: string[] = [];
-
-  if (!params.skipVfsMigration && deps?.createVfsAdapter) {
-    try {
-      const migrationErrors = await runVfsMigration(storage, encryption, params, deps, push);
-      vfsMigrationErrors.push(...migrationErrors);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      vfsMigrationErrors.push(`VFS migration failed: ${msg}`);
-    }
-  }
-
   yield {
     type: 'done',
     imported: result.imported,
     skipped: result.skipped,
-    errors: [...result.errors, ...vfsMigrationErrors],
+    errors: result.errors,
   };
 }
 
@@ -318,11 +317,14 @@ async function migrateRemoteVfsTasks(
         errors.push(...result.errors.map(e => `"${task.projectName}": ${e}`));
       }
 
-      // Strip remote VFS fields from the project record
-      project.remoteVfsUrl = undefined;
-      project.remoteVfsPassword = undefined;
-      project.remoteVfsEncrypt = undefined;
-      await storage.saveProject(project);
+      // Strip the remote VFS fields from the stored record. `project` was read
+      // before the migration, which can run for minutes; writing it back whole
+      // would undo pins and edits made meanwhile.
+      await storage.patchProject(
+        task.projectId,
+        {},
+        { unset: ['remoteVfsUrl', 'remoteVfsPassword', 'remoteVfsEncrypt'] }
+      );
 
       console.debug(
         '[importRunner] VFS migration for',

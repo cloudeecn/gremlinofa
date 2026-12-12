@@ -4,17 +4,21 @@ import React, {
   useRef,
   useState,
   useCallback,
+  useId,
   useSyncExternalStore,
 } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Spinner from '../ui/Spinner';
 import { useApiDefinitions } from '../../hooks/useApp';
 import { useProject } from '../../hooks/useProject';
+import { useChatSearch } from '../../hooks/useChatSearch';
 import { getApiDefinitionIcon } from '../../lib/apiTypeUtils';
 import type { ChatSummary, MessageAttachment, Project } from '../../../shared/protocol/types';
 import { useAlert } from '../../hooks/useAlert';
+import { useAutoGrowTextarea } from '../../hooks/useAutoGrowTextarea';
 import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useIsTouchDevice } from '../../hooks/useIsTouchDevice';
+import { useStableCallback } from '../../hooks/useStableCallback';
 import { clearDraft, useDraftPersistence } from '../../hooks/useDraftPersistence';
 import { useFileDropZone } from '../../hooks/useFileDropZone';
 import { clipboardAttachmentFiles, pickAttachmentFiles } from '../../lib/attachmentFiles';
@@ -28,6 +32,8 @@ import {
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
 import { activeLoopsStore, gremlinClient } from '../../client';
 import AttachmentTile from '../AttachmentTile';
+import ChatTitleSummaryModal from '../chat/ChatTitleSummaryModal';
+import ChatListItem from './ChatListItem';
 import ModelSelector from './ModelSelector';
 import ProjectNameIconModal from './ProjectNameIconModal';
 import SystemPromptModal from './SystemPromptModal';
@@ -35,65 +41,51 @@ import CompactModal from './CompactModal';
 import ExportProjectModal from './ExportProjectModal';
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSeparator } from '../ui/DropdownMenu';
 
-// Building a formatter per row is the slow part of toLocaleDateString.
-const chatDateFormatter = new Intl.DateTimeFormat();
+/**
+ * The search box survives opening a chat and coming Back (the page remounts),
+ * but not the tab. Storage can be off (private modes, embedded views): then
+ * the query just isn't kept.
+ */
+function searchStorageKey(projectId: string): string {
+  return `chatSearch:${projectId}`;
+}
 
-// Memoized chat list item to prevent re-renders when parent state changes
-const ChatListItem = React.memo(function ChatListItem({
-  chat,
-  isRunning,
-  onNavigate,
-  onDelete,
-}: {
-  chat: ChatSummary;
-  /** An agent loop is running on this chat: green breathing border */
-  isRunning: boolean;
-  onNavigate: (chatId: string) => void;
-  onDelete: (chatId: string, chatName: string) => void;
-}) {
-  return (
-    <div
-      className={`flex gap-3 rounded-lg border bg-white p-4 transition-colors ${
-        isRunning ? 'animate-running-border' : 'border-gray-200 hover:border-gray-300'
-      }`}
-    >
-      <div
-        onClick={() => onNavigate(chat.id)}
-        onKeyDown={e => {
-          if (e.key === 'Enter' || e.key === ' ') {
-            e.preventDefault();
-            onNavigate(chat.id);
-          }
-        }}
-        role="button"
-        tabIndex={0}
-        className="min-w-0 flex-1 cursor-pointer text-left"
-      >
-        <h3 className="mb-1 truncate font-semibold text-gray-900">{chat.name}</h3>
-        {isRunning && <span className="sr-only">Agent loop running.</span>}
-        <p className="text-xs text-gray-600">
-          {chatDateFormatter.format(chat.lastModifiedAt)}
-          {' • '}
-          {chat.messageCount || 0} msgs
-          {' • '}
-          ctx: {chat.contextWindowUsage || 0}
-          {' • '}${(chat.totalCost || 0).toFixed(4)}
-          {chat.costUnreliable && (
-            <span className="ml-1 text-yellow-600" title="Cost calculation may be inaccurate">
-              (unreliable)
-            </span>
-          )}
-        </p>
-      </div>
-      <button
-        onClick={() => onDelete(chat.id, chat.name)}
-        className="shrink-0 p-2 text-gray-600 transition-colors hover:text-red-600"
-      >
-        <span className="text-lg">🗑️</span>
-      </button>
-    </div>
-  );
-});
+function readStoredSearch(projectId: string): string {
+  try {
+    return sessionStorage.getItem(searchStorageKey(projectId)) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+function storeSearch(projectId: string, query: string): void {
+  try {
+    if (query) sessionStorage.setItem(searchStorageKey(projectId), query);
+    else sessionStorage.removeItem(searchStorageKey(projectId));
+  } catch {
+    // Not kept; the box still works
+  }
+}
+
+/** The ⋯ trigger of a listed chat's row. */
+function findRowMenuTrigger(container: HTMLElement | null, chatId: string) {
+  const rows = container?.querySelectorAll<HTMLElement>('[data-chat-id]') ?? [];
+  const row = Array.from(rows).find(element => element.dataset.chatId === chatId);
+  return row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null;
+}
+
+function findChatRow(lists: ReadonlyArray<ChatSummary[] | null>, chatId: string) {
+  for (const list of lists) {
+    const row = list?.find(chat => chat.id === chatId);
+    if (row) return row;
+  }
+  return undefined;
+}
+
+const SECTION_HEADING_CLASS =
+  'px-0.5 pt-2 pb-1.5 text-xs font-semibold tracking-wide text-gray-600 uppercase';
+const COMPOSER_ICON_BUTTON_CLASS =
+  'flex h-11 w-11 shrink-0 items-center justify-center rounded-lg bg-gray-200 text-gray-700 transition-colors hover:bg-gray-300 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400';
 
 interface ProjectViewProps {
   projectId: string;
@@ -107,9 +99,9 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
   const isTouchDevice = useIsTouchDevice();
   const { onCompositionEnd, isImeEnter } = useImeSafeEnter();
 
-  // Use the project hook
   const {
     project,
+    pinnedChats,
     chats,
     isLoading,
     hasMoreChats,
@@ -117,8 +109,40 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     loadMoreChats,
     createNewChat,
     deleteChat: deleteProjectChat,
+    togglePin,
+    updateChatMetadata,
     updateProject,
   } = useProject({ projectId });
+
+  const [searchQuery, setSearchQuery] = useState(() => readStoredSearch(projectId));
+  const search = useChatSearch(projectId, searchQuery);
+  const isSearchActive = search.matcher !== null;
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const updateSearchQuery = (query: string) => {
+    setSearchQuery(query);
+    storeSearch(projectId, query);
+  };
+
+  // Search results mark pinned chats too, including ones pinned in another tab
+  const pinnedChatIds = project?.pinnedChatIds;
+  const pinnedIds = useMemo(
+    () => new Set([...(pinnedChatIds ?? []), ...pinnedChats.map(chat => chat.id)]),
+    [pinnedChatIds, pinnedChats]
+  );
+  const pinnedHeadingId = useId();
+  const recentHeadingId = useId();
+
+  let searchStatus = '';
+  if (search.isSearching) {
+    searchStatus = 'Searching…';
+  } else if (search.error) {
+    searchStatus = `Search failed: ${search.error}`;
+  } else if (search.results) {
+    const count = search.results.length;
+    searchStatus = search.truncated
+      ? `Showing the newest ${count} matches — narrow the search`
+      : `${count} ${count === 1 ? 'chat matches' : 'chats match'}`;
+  }
 
   const vfsAdapter = useMemo(() => gremlinClient.getVfsAdapter(projectId), [projectId]);
 
@@ -163,6 +187,13 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     value: newChatMessage,
     onChange: setNewChatMessage,
   });
+
+  // The textarea mounts once the project has loaded with a model. Its value
+  // only counts from then, so a draft restored before that still gets
+  // measured when the textarea appears.
+  const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const hasComposer = Boolean(project?.apiDefinitionId && project.modelId);
+  useAutoGrowTextarea(composerTextareaRef, hasComposer ? newChatMessage : '');
 
   const [showNameIcon, setShowNameIcon] = useState(false);
   const [showSystemPrompt, setShowSystemPrompt] = useState(false);
@@ -247,7 +278,8 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [hasMoreChats, isLoadingMoreChats, loadMoreChats, chats.length]);
+    // isSearchActive: leaving a search mounts a new sentinel
+  }, [hasMoreChats, isLoadingMoreChats, loadMoreChats, chats.length, isSearchActive]);
 
   // Stable callbacks for memoized ChatListItem
   const handleNavigateToChat = useCallback(
@@ -257,20 +289,69 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
     [navigate]
   );
 
-  const handleDeleteChat = useCallback(
-    async (chatId: string, chatName: string) => {
-      const confirmed = await showDestructiveConfirm(
-        'Delete Chat',
-        `Delete "${chatName}"?`,
-        'Delete'
-      );
+  // Stable for the memoized rows, while each call still sees the current search
+  const handleDeleteChat = useStableCallback(async (chatId: string, chatName: string) => {
+    const confirmed = await showDestructiveConfirm(
+      'Delete Chat',
+      `Delete "${chatName}"?`,
+      'Delete'
+    );
+    if (!confirmed) return;
+    const deleted = await deleteProjectChat(chatId);
+    if (!deleted || !isSearchActive) return;
+    // Gone now, not once the search answers again
+    search.removeResult(chatId);
+    search.refresh();
+  });
 
-      if (confirmed) {
-        await deleteProjectChat(chatId);
-      }
-    },
-    [showDestructiveConfirm, deleteProjectChat]
-  );
+  // Pinning moves a row to the other section, which mounts it anew and drops
+  // the focus its ⋯ had; the moved row's ⋯ takes it back. A search lists the
+  // row in place, so it keeps focus there.
+  const refocusMovedRow = useRef<{ chatId: string; pinned: boolean } | null>(null);
+  useEffect(() => {
+    const move = refocusMovedRow.current;
+    if (!move || pinnedChats.some(chat => chat.id === move.chatId) !== move.pinned) return;
+    refocusMovedRow.current = null;
+    if (document.activeElement !== document.body) return;
+    findRowMenuTrigger(chatListScrollRef.current, move.chatId)?.focus();
+  }, [pinnedChats]);
+
+  const handleTogglePin = useStableCallback(async (chatId: string, pinned: boolean) => {
+    // A search can turn up a chat no loaded page holds; pinning shows it on top
+    const searchRow = findChatRow([search.results], chatId);
+    if (!isSearchActive) refocusMovedRow.current = { chatId, pinned };
+    const changed = await togglePin(chatId, pinned, searchRow);
+    if (!changed) refocusMovedRow.current = null;
+    else if (isSearchActive) search.refresh();
+  });
+
+  // The row as it was when the modal opened. The modal shows the live row
+  // while one exists; a save can drop it from the search results, and then
+  // this copy (with the saved fields) keeps the modal open.
+  const [editingChat, setEditingChat] = useState<ChatSummary | null>(null);
+  const handleEditChat = useStableCallback((chatId: string) => {
+    const row = findChatRow([pinnedChats, chats, search.results], chatId);
+    if (row) setEditingChat(row);
+  });
+  const shownEditingChat = editingChat
+    ? (findChatRow([pinnedChats, chats, search.results], editingChat.id) ?? editingChat)
+    : null;
+
+  const handleSaveChatMetadata = async (
+    fields: { name?: string; summary?: string },
+    unset: 'summary'[]
+  ) => {
+    if (!editingChat) return;
+    const chatId = editingChat.id;
+    const saved = await updateChatMetadata(chatId, fields, unset);
+    const withSaved = (row: ChatSummary): ChatSummary => ({ ...row, ...saved });
+    setEditingChat(prev => prev && withSaved(prev));
+    if (!isSearchActive) return;
+    // A chat only the search lists shows its new title now, not once the
+    // search (which may decrypt the whole project) answers again
+    search.patchResult(chatId, withSaved);
+    search.refresh();
+  };
 
   const handleRemoveAttachment = useCallback((id: string) => {
     setAttachments(prev => prev.filter(a => a.id !== id));
@@ -508,7 +589,7 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
       />
 
       {/* New Chat Input Area */}
-      {!project.apiDefinitionId || !project.modelId ? (
+      {!hasComposer ? (
         <div className="border-b border-gray-200 bg-gray-50 p-4">
           <div className="flex flex-col items-center gap-3 py-4 text-center">
             <p className="text-sm text-gray-600">No default model configured for this project.</p>
@@ -521,20 +602,19 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
           </div>
         </div>
       ) : (
-        <div className="border-b border-gray-200 bg-gray-50 p-4">
-          <div className="mb-2 flex items-center gap-2">
-            <span className="text-sm font-medium text-gray-700">Start a new chat</span>
-            <span className="text-gray-400">•</span>
+        <div className="flex flex-col gap-1.5 border-b border-gray-200 bg-gray-50 px-4 py-2.5">
+          <div className="flex min-w-0 items-center gap-1.5 text-sm text-gray-700">
+            <span className="shrink-0">New chat ·</span>
             <button
               onClick={() => setShowNewChatModelSelector(true)}
-              className="text-sm font-medium text-blue-600 hover:text-blue-700"
+              className="min-w-0 truncate font-medium text-blue-600 hover:text-blue-700"
             >
               {(() => {
                 const apiDefId = newChatApiDefId || project.apiDefinitionId;
                 const apiDef = apiDefId ? apiDefinitions.find(d => d.id === apiDefId) : null;
                 return apiDef ? getApiDefinitionIcon(apiDef) + ' ' : '';
               })()}
-              {newChatModelId || 'default'} ▼
+              {newChatModelId || 'default'} ▾
             </button>
           </div>
 
@@ -551,57 +631,58 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
             showResetOption={true}
           />
 
-          <div className="flex flex-col gap-3">
-            {/* Hidden File Input */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept={ATTACHMENT_ACCEPT_ATTRIBUTE}
-              multiple
-              onChange={handleFileSelect}
-              className="hidden"
-            />
+          {/* Hidden File Input */}
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept={ATTACHMENT_ACCEPT_ATTRIBUTE}
+            multiple
+            onChange={handleFileSelect}
+            className="hidden"
+          />
 
-            {/* Staged attachment previews */}
-            {(attachments.length > 0 || isProcessingAttachments) && (
-              <div className="flex flex-wrap gap-2">
-                {attachments.map(attachment => (
-                  <AttachmentTile
-                    key={attachment.id}
-                    attachment={attachment}
-                    variant="composer"
-                    onRemove={handleRemoveAttachment}
-                  />
-                ))}
-                {/* Processing indicator */}
-                {isProcessingAttachments && (
-                  <div className="flex h-20 w-20 items-center justify-center rounded-lg border border-gray-300 bg-gray-100">
-                    <div className="text-xs text-gray-500">
-                      <span className="bouncing-dot">.</span>
-                      <span className="bouncing-dot">.</span>
-                      <span className="bouncing-dot">.</span>
-                    </div>
+          {/* Staged attachment previews */}
+          {(attachments.length > 0 || isProcessingAttachments) && (
+            <div className="flex flex-wrap gap-2">
+              {attachments.map(attachment => (
+                <AttachmentTile
+                  key={attachment.id}
+                  attachment={attachment}
+                  variant="composer"
+                  onRemove={handleRemoveAttachment}
+                />
+              ))}
+              {/* Processing indicator */}
+              {isProcessingAttachments && (
+                <div className="flex h-20 w-20 items-center justify-center rounded-lg border border-gray-300 bg-gray-100">
+                  <div className="text-xs text-gray-500">
+                    <span className="bouncing-dot">.</span>
+                    <span className="bouncing-dot">.</span>
+                    <span className="bouncing-dot">.</span>
                   </div>
-                )}
-              </div>
-            )}
+                </div>
+              )}
+            </div>
+          )}
 
-            {/* Validation Error */}
-            {validationError && (
-              <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600">
-                {validationError}
-              </div>
-            )}
+          {/* Validation Error */}
+          {validationError && (
+            <div className="rounded border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-600">
+              {validationError}
+            </div>
+          )}
 
+          <div className="flex items-end gap-2">
             <textarea
+              ref={composerTextareaRef}
               value={newChatMessage}
               onChange={e => setNewChatMessage(e.target.value)}
               placeholder="Type your message here..."
               aria-label="New chat message"
               onPaste={handlePaste}
               readOnly={isStarting}
-              rows={3}
-              className="w-full resize-none rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
+              rows={1}
+              className="max-h-[120px] min-h-11 min-w-0 flex-1 resize-none overflow-y-auto rounded-lg border border-gray-300 bg-white px-3 py-2.5 text-base leading-snug focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none md:max-h-[40dvh]"
               onCompositionEnd={onCompositionEnd}
               onKeyDown={e => {
                 if (isImeEnter(e)) return;
@@ -612,95 +693,232 @@ export default function ProjectView({ projectId, onMenuPress }: ProjectViewProps
               }}
             />
 
-            <div className="flex gap-2">
-              {/* Attach Button */}
-              <button
-                onClick={handleAttachClick}
-                disabled={
-                  isStarting || attachments.length >= maxAttachments || isProcessingAttachments
-                }
-                className="rounded-lg bg-gray-200 px-4 py-2 font-semibold text-gray-700 transition-colors hover:bg-gray-300 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
-                title={
-                  attachments.length >= maxAttachments
-                    ? `Maximum ${maxAttachments} files`
-                    : 'Attach files'
-                }
-                aria-label="Attach files"
-              >
-                📎
-              </button>
+            <button
+              onClick={handleAttachClick}
+              disabled={
+                isStarting || attachments.length >= maxAttachments || isProcessingAttachments
+              }
+              className={COMPOSER_ICON_BUTTON_CLASS}
+              title={
+                attachments.length >= maxAttachments
+                  ? `Maximum ${maxAttachments} files`
+                  : 'Attach files'
+              }
+              aria-label="Attach files"
+            >
+              📎
+            </button>
 
-              {/* Send as File Button - only when filesystem tool is enabled */}
-              {project.enabledTools?.includes('filesystem') && (
-                <button
-                  onClick={handleSendAsFile}
-                  disabled={!newChatMessage.trim() || isStarting || isProcessingAttachments}
-                  className="rounded-lg bg-gray-200 px-4 py-2 font-semibold text-gray-700 transition-colors hover:bg-gray-300 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400"
-                  title="Send text as a VFS file"
-                >
-                  📄
-                </button>
-              )}
-
-              {/* Send Button */}
+            {/* Opt-in (Settings → Advanced), and the file needs the filesystem tool */}
+            {project.showSendAsFileButton && project.enabledTools?.includes('filesystem') && (
               <button
-                onClick={handleStartNewChat}
-                disabled={
-                  (!newChatMessage.trim() && attachments.length === 0) ||
-                  isStarting ||
-                  isProcessingAttachments
-                }
-                className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-600 px-6 py-2 font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+                onClick={handleSendAsFile}
+                disabled={!newChatMessage.trim() || isStarting || isProcessingAttachments}
+                className={COMPOSER_ICON_BUTTON_CLASS}
+                title="Send text as a VFS file"
+                aria-label="Send as file"
               >
-                {isStarting && <Spinner size={16} colorClass="border-white" />}
-                {isStarting ? 'Creating...' : isProcessingAttachments ? 'Processing...' : 'Send'}
+                📄
               </button>
-            </div>
+            )}
+
+            {/* The spinner replaces the label, so the button keeps its width */}
+            <button
+              onClick={handleStartNewChat}
+              disabled={
+                (!newChatMessage.trim() && attachments.length === 0) ||
+                isStarting ||
+                isProcessingAttachments
+              }
+              aria-label="Send"
+              aria-busy={isStarting}
+              title={
+                isStarting
+                  ? 'Creating the chat…'
+                  : isProcessingAttachments
+                    ? 'Processing attachments…'
+                    : undefined
+              }
+              className="flex h-11 min-w-16 shrink-0 items-center justify-center rounded-lg bg-blue-600 px-4 font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-gray-300"
+            >
+              {isStarting ? <Spinner size={16} colorClass="border-white" /> : 'Send'}
+            </button>
           </div>
         </div>
       )}
 
-      {/* Chat List */}
+      {/* Chat List. scroll-pt-24 clears the sticky search band (up to 84px
+          with its status line), so a row that Shift+Tab focuses isn't
+          scrolled in under it. */}
       <div
         ref={chatListScrollRef}
-        className="ios-scroll flex-1 overflow-y-auto overscroll-y-contain p-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
+        className="ios-scroll flex-1 scroll-pt-24 overflow-y-auto overscroll-y-contain px-4 pb-[max(1rem,env(safe-area-inset-bottom))]"
       >
-        <h2 className="mb-3 text-base font-semibold text-gray-900">Recent Chats</h2>
-        {chats.length === 0 && isLoading ? (
-          <div className="flex justify-center py-12" role="status" aria-label="Loading chats">
-            <Spinner size={24} />
-          </div>
-        ) : chats.length === 0 ? (
-          <div className="flex flex-col items-center justify-center py-12 text-center">
-            <p className="mb-2 text-base text-gray-600">No chats yet</p>
-            <p className="text-sm text-gray-500">Start a conversation by typing above</p>
-          </div>
-        ) : (
-          <div className="space-y-3">
-            {chats.map(chat => (
-              <ChatListItem
-                key={chat.id}
-                chat={chat}
-                isRunning={runningChatIds.has(chat.id)}
-                onNavigate={handleNavigateToChat}
-                onDelete={handleDeleteChat}
-              />
-            ))}
-            {hasMoreChats && (
-              <div ref={loadMoreSentinelRef} className="flex justify-center py-2">
-                <button
-                  onClick={loadMoreChats}
-                  disabled={isLoadingMoreChats}
-                  className="flex items-center gap-2 rounded-lg px-4 py-2 text-sm text-gray-600 transition-colors hover:bg-gray-100 disabled:opacity-60"
-                >
-                  {isLoadingMoreChats && <Spinner size={14} />}
-                  {isLoadingMoreChats ? 'Loading...' : 'Load older chats'}
-                </button>
-              </div>
+        {/* -mx-4 px-4: the white band spans the padding, so rows don't peek out beside it */}
+        <div className="sticky top-0 z-10 -mx-4 bg-white px-4 pt-3 pb-2">
+          <div className="flex h-11 items-center gap-2 rounded-lg border border-gray-300 bg-white pr-1 pl-3 focus-within:border-transparent focus-within:ring-2 focus-within:ring-blue-500">
+            <span aria-hidden="true" className="shrink-0 text-sm">
+              🔍
+            </span>
+            <input
+              ref={searchInputRef}
+              type="search"
+              value={searchQuery}
+              onChange={e => updateSearchQuery(e.target.value)}
+              onKeyDown={e => {
+                // Escape also cancels an IME conversion; that one isn't ours
+                if (isImeEnter(e)) return;
+                if (e.key === 'Enter' && isTouchDevice) {
+                  // Results are live already: the keyboard's search key
+                  // just puts the keyboard away, off the results
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape' && searchQuery) {
+                  // Keeps any open layer from also taking this Escape
+                  e.preventDefault();
+                  updateSearchQuery('');
+                }
+              }}
+              onCompositionEnd={onCompositionEnd}
+              aria-label="Search chats"
+              placeholder="Search titles and summaries"
+              autoComplete="off"
+              enterKeyHint="search"
+              className="h-full min-w-0 flex-1 bg-transparent text-base text-gray-900 outline-none [&::-webkit-search-cancel-button]:hidden"
+            />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => {
+                  updateSearchQuery('');
+                  // The button unmounts; keyboard focus goes back to the box
+                  if (!isTouchDevice) searchInputRef.current?.focus();
+                }}
+                aria-label="Clear search"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-md text-gray-600 transition-colors hover:bg-gray-100 hover:text-gray-900"
+              >
+                ✕
+              </button>
             )}
           </div>
+          <p
+            role="status"
+            className={`mt-1 text-xs break-words empty:mt-0 ${search.error && !search.isSearching ? 'text-red-600' : 'text-gray-600'}`}
+          >
+            {searchStatus}
+          </p>
+        </div>
+
+        {isSearchActive ? (
+          search.results === null ? null : search.results.length === 0 ? (
+            !search.isSearching &&
+            !search.error && (
+              <p className="py-12 text-center text-sm break-words text-gray-600">
+                No chat title or summary contains “{searchQuery.trim()}”.
+              </p>
+            )
+          ) : (
+            <div
+              className={`space-y-2 transition-opacity ${search.isSearching ? 'opacity-60' : ''}`}
+            >
+              {search.results.map(chat => (
+                <ChatListItem
+                  key={chat.id}
+                  chat={chat}
+                  isRunning={runningChatIds.has(chat.id)}
+                  isPinned={pinnedIds.has(chat.id)}
+                  matcher={search.matcher}
+                  onNavigate={handleNavigateToChat}
+                  onTogglePin={handleTogglePin}
+                  onEdit={handleEditChat}
+                  onDelete={handleDeleteChat}
+                />
+              ))}
+            </div>
+          )
+        ) : (
+          <>
+            {pinnedChats.length > 0 && (
+              <section aria-labelledby={pinnedHeadingId} className="mb-2">
+                <h2 id={pinnedHeadingId} className={SECTION_HEADING_CLASS}>
+                  Pinned
+                </h2>
+                <div className="space-y-2">
+                  {pinnedChats.map(chat => (
+                    <ChatListItem
+                      key={chat.id}
+                      chat={chat}
+                      isRunning={runningChatIds.has(chat.id)}
+                      isPinned
+                      matcher={null}
+                      onNavigate={handleNavigateToChat}
+                      onTogglePin={handleTogglePin}
+                      onEdit={handleEditChat}
+                      onDelete={handleDeleteChat}
+                    />
+                  ))}
+                </div>
+              </section>
+            )}
+            <section aria-labelledby={recentHeadingId}>
+              <h2 id={recentHeadingId} className={SECTION_HEADING_CLASS}>
+                Recent
+              </h2>
+              {chats.length === 0 && isLoading ? (
+                <div className="flex justify-center py-12" role="status" aria-label="Loading chats">
+                  <Spinner size={24} />
+                </div>
+              ) : chats.length === 0 && !hasMoreChats ? (
+                pinnedChats.length === 0 ? (
+                  <div className="flex flex-col items-center justify-center py-12 text-center">
+                    <p className="mb-2 text-base text-gray-600">No chats yet</p>
+                    <p className="text-sm text-gray-500">Start a conversation by typing above</p>
+                  </div>
+                ) : (
+                  <p className="py-6 text-center text-sm text-gray-600">
+                    Every chat here is pinned
+                  </p>
+                )
+              ) : (
+                <div className="space-y-2">
+                  {chats.map(chat => (
+                    <ChatListItem
+                      key={chat.id}
+                      chat={chat}
+                      isRunning={runningChatIds.has(chat.id)}
+                      isPinned={false}
+                      matcher={null}
+                      onNavigate={handleNavigateToChat}
+                      onTogglePin={handleTogglePin}
+                      onEdit={handleEditChat}
+                      onDelete={handleDeleteChat}
+                    />
+                  ))}
+                  {hasMoreChats && (
+                    <div ref={loadMoreSentinelRef} className="flex justify-center py-2">
+                      <button
+                        onClick={loadMoreChats}
+                        disabled={isLoadingMoreChats}
+                        className="flex items-center gap-2 rounded-lg px-4 py-2 text-sm text-gray-600 transition-colors hover:bg-gray-100 disabled:opacity-60"
+                      >
+                        {isLoadingMoreChats && <Spinner size={14} />}
+                        {isLoadingMoreChats ? 'Loading...' : 'Load older chats'}
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          </>
         )}
       </div>
+
+      <ChatTitleSummaryModal
+        isOpen={shownEditingChat !== null}
+        chat={shownEditingChat}
+        initialMode="view"
+        onSave={handleSaveChatMetadata}
+        onClose={() => setEditingChat(null)}
+      />
     </div>
   );
 }

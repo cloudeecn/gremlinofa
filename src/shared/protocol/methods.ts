@@ -19,6 +19,7 @@ import type {
   ChatAgentConfig,
   ChatListCursor,
   ChatListPage,
+  ChatSearchResult,
   Message,
   MessageAttachment,
   MinionChat,
@@ -283,11 +284,37 @@ export interface GremlinMethods {
   // ---- chats ----
   /**
    * One page of a project's chats, newest first. `limit` defaults to 100
-   * (capped at 500); `before` is the previous page's `nextCursor`.
+   * (capped at 500); `before` is the previous page's `nextCursor`. The first
+   * page (no `before`) also carries `pinned`; the pages still list pinned
+   * chats in their own place, so the caller dedups.
    */
   listChats: {
     params: { projectId: string; limit?: number; before?: ChatListCursor };
     result: ChatListPage;
+    streams: never;
+  };
+  /**
+   * Pin a chat to the top of its project's list, or unpin it. Pinning an
+   * already pinned chat moves it to the front. Updates
+   * `project.pinnedChatIds` only; the chat itself is not touched, so it keeps
+   * its place in the list. Returns the merged project.
+   */
+  setChatPinned: {
+    params: { chatId: string; pinned: boolean };
+    result: Project;
+    streams: never;
+  };
+  /**
+   * Chats of a project whose title or summary contains `query` as a phrase
+   * (case-insensitive, any whitespace run matches any other; see
+   * `compileChatSearch`). Pinned hits come first in pin order, then the rest
+   * newest first. Names and summaries are encrypted, so this decrypts the
+   * project's chats page by page until `limit` hits (default 100, capped at
+   * 500) are found. A blank query matches nothing.
+   */
+  searchChats: {
+    params: { projectId: string; query: string; limit?: number };
+    result: ChatSearchResult;
     streams: never;
   };
   getChat: { params: { chatId: string }; result: Chat | null; streams: never };

@@ -684,6 +684,33 @@ describe('UnifiedStorage', () => {
       expect(reloaded?.systemPrompt).toBe('edited');
     });
 
+    it('updatePinnedChats shares the project lock, skips no-op writes and drops an empty list', async () => {
+      const lastUsedAt = (await storage.getProject('test-project-1'))!.lastUsedAt;
+      await Promise.all([
+        storage.patchProject('test-project-1', { systemPrompt: 'edited' }),
+        storage.updatePinnedChats('test-project-1', ids => ['c1', ...ids]),
+        storage.updatePinnedChats('test-project-1', ids => ['c2', ...ids]),
+      ]);
+
+      const reloaded = await storage.getProject('test-project-1');
+      expect(reloaded?.systemPrompt).toBe('edited');
+      expect(reloaded?.pinnedChatIds).toEqual(['c2', 'c1']);
+      expect(reloaded?.lastUsedAt).toEqual(lastUsedAt);
+
+      adapter.save.mockClear();
+      const unchanged = await storage.updatePinnedChats('test-project-1', ids => ids);
+      expect(unchanged.pinnedChatIds).toEqual(['c2', 'c1']);
+      expect(adapter.save).not.toHaveBeenCalled();
+
+      const emptied = await storage.updatePinnedChats('test-project-1', () => []);
+      expect(emptied).not.toHaveProperty('pinnedChatIds');
+      expect(await storage.getProject('test-project-1')).not.toHaveProperty('pinnedChatIds');
+
+      await expect(storage.updatePinnedChats('nope', ids => ids)).rejects.toMatchObject({
+        code: 'PROJECT_NOT_FOUND',
+      });
+    });
+
     it('composes with CachedStorageAdapter — invalidation + lock prevent stale-read clobber', async () => {
       const cachedStorage = new UnifiedStorage(
         new CachedStorageAdapter(createMockAdapter() as unknown as StorageAdapter),
@@ -704,6 +731,37 @@ describe('UnifiedStorage', () => {
       const reloaded = await cachedStorage.getChat('test-chat-1');
       expect(reloaded?.name).toBe('Renamed');
       expect(reloaded?.summary).toBe('S');
+    });
+
+    it('composes with CachedStorageAdapter — an unlocked read overlapping a pin write leaves no stale row behind', async () => {
+      const inner = createMockAdapter();
+      const cachedStorage = new UnifiedStorage(
+        new CachedStorageAdapter(inner as unknown as StorageAdapter),
+        mockEncryption as unknown as EncryptionCore
+      );
+      await cachedStorage.initialize();
+      await cachedStorage.saveProject(createTestProject());
+
+      // A slow backend: the read sees the row as it was when the request went
+      // out, and its answer arrives after the pin was written
+      const readNow = inner.get.getMockImplementation()!;
+      let answerRead!: () => void;
+      const readAnswered = new Promise<void>(resolve => {
+        answerRead = resolve;
+      });
+      inner.get.mockImplementationOnce(async (table: string, id: string) => {
+        const row = await readNow(table, id);
+        await readAnswered;
+        return row;
+      });
+
+      const unlockedRead = cachedStorage.getProject('test-project-1');
+      await cachedStorage.updatePinnedChats('test-project-1', ids => ['A', ...ids]);
+      answerRead();
+      expect((await unlockedRead)?.pinnedChatIds).toBeUndefined();
+
+      await cachedStorage.updatePinnedChats('test-project-1', ids => ['B', ...ids]);
+      expect((await cachedStorage.getProject('test-project-1'))?.pinnedChatIds).toEqual(['B', 'A']);
     });
   });
 

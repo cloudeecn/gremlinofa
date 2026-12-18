@@ -343,11 +343,7 @@ export class UnifiedStorage {
     fields: Partial<Project>,
     opts?: { touch?: boolean; unset?: (keyof Project)[] }
   ): Promise<Project> {
-    return withKeyedLock(`${Tables.PROJECTS}:${projectId}`, async () => {
-      const stored = await this.getProject(projectId);
-      if (!stored) {
-        throw new ProtocolError('PROJECT_NOT_FOUND', `project ${projectId} not found`);
-      }
+    return this.updateProjectRecord(projectId, stored => {
       const merged: Project = { ...stored, ...fields };
       const mutable = merged as unknown as Record<string, unknown>;
       for (const key of opts?.unset ?? []) {
@@ -356,8 +352,51 @@ export class UnifiedStorage {
       if (opts?.touch) {
         merged.lastUsedAt = new Date();
       }
-      await this.writeProjectRecord(merged);
       return merged;
+    });
+  }
+
+  /**
+   * Rewrite a project's `pinnedChatIds` from the latest stored list, under the
+   * same lock as `patchProject`, so a pin and a settings save made at the same
+   * time keep each other. `mutate` gets a copy (empty when nothing is pinned);
+   * an empty answer deletes the key. Doesn't bump `lastUsedAt`. Writes nothing
+   * when the list comes back unchanged. Throws `PROJECT_NOT_FOUND`.
+   *
+   * Never call this from `deleteChat`: `deleteProject` holds this project's
+   * lock while it deletes the chats, and the lock is not reentrant.
+   */
+  async updatePinnedChats(
+    projectId: string,
+    mutate: (ids: string[]) => string[]
+  ): Promise<Project> {
+    return this.updateProjectRecord(projectId, stored => {
+      const { pinnedChatIds: current = [], ...rest } = stored;
+      const next = mutate([...current]);
+      if (next.length === current.length && next.every((id, i) => id === current[i])) {
+        return stored;
+      }
+      return next.length > 0 ? { ...rest, pinnedChatIds: next } : rest;
+    });
+  }
+
+  /**
+   * Locked read-modify-write of one project. `update` returning the stored
+   * object itself means "no change" and skips the write. Throws
+   * `PROJECT_NOT_FOUND` rather than creating.
+   */
+  private updateProjectRecord(
+    projectId: string,
+    update: (stored: Project) => Project
+  ): Promise<Project> {
+    return withKeyedLock(`${Tables.PROJECTS}:${projectId}`, async () => {
+      const stored = await this.getProject(projectId);
+      if (!stored) {
+        throw new ProtocolError('PROJECT_NOT_FOUND', `project ${projectId} not found`);
+      }
+      const updated = update(stored);
+      if (updated !== stored) await this.writeProjectRecord(updated);
+      return updated;
     });
   }
 
@@ -568,6 +607,11 @@ export class UnifiedStorage {
     });
   }
 
+  /**
+   * Leaves the chat's id in its project's `pinnedChatIds`. Unpinning here would
+   * take the project lock, which `deleteProject` already holds while it calls
+   * this (deadlock); `GremlinServer` unpins after the delete instead.
+   */
   async deleteChat(id: string): Promise<void> {
     await withKeyedLock(`${Tables.CHATS}:${id}`, async () => {
       // Delete all minion chats associated with this chat

@@ -1,11 +1,19 @@
 /**
- * Unit tests for Project Export/Import utilities
+ * Project bundles: what an export leaves out, what an import takes from a
+ * bundle, and what survives the round trip through real storage.
  */
 
-import { describe, it, expect, vi } from 'vitest';
-import type { ClientSideTool, Project, ToolOptionDefinition, VfsNode } from '../../protocol/types';
+import { describe, it, expect } from 'vitest';
+import type {
+  ClientSideTool,
+  Project,
+  ToolOptionDefinition,
+  VfsFile,
+  VfsNode,
+  VfsTree,
+} from '../../protocol/types';
+import type { ProjectExportEvent } from '../../protocol/protocol';
 import {
-  collectLiveEntries,
   stripProjectForExport,
   validateBundle,
   buildTreeFromEntries,
@@ -18,185 +26,15 @@ import { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
 import { minionTool } from '../../services/tools/minionTool';
 import { jsTool } from '../../services/tools/jsTool';
 import { resolveEngine } from '../../services/tools/jsvm/jsEngine';
+import { UnifiedStorage } from '../../services/storage/unifiedStorage';
+import { Tables, type StorageAdapter } from '../../services/storage/StorageAdapter';
+import type { EncryptionCore } from '../../services/encryption/encryptionCore';
+import {
+  createMockAdapter,
+  createMockEncryptionService,
+} from '../../services/storage/__tests__/testUtils';
 
 describe('projectExport', () => {
-  describe('collectLiveEntries', () => {
-    it('should collect live file nodes', () => {
-      const children: Record<string, VfsNode> = {
-        'readme.md': {
-          type: 'file',
-          fileId: 'vf_aaa',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-        'main.ts': {
-          type: 'file',
-          fileId: 'vf_bbb',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-      };
-
-      const { fileInfos, dirEntries } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(2);
-      expect(fileInfos[0]).toEqual({
-        path: '/readme.md',
-        fileId: 'vf_aaa',
-        isBinary: undefined,
-        mime: undefined,
-      });
-      expect(dirEntries).toHaveLength(0);
-    });
-
-    it('should skip deleted file nodes', () => {
-      const children: Record<string, VfsNode> = {
-        'live.txt': {
-          type: 'file',
-          fileId: 'vf_live',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-        'deleted.txt': {
-          type: 'file',
-          fileId: 'vf_dead',
-          deleted: true,
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-      };
-
-      const { fileInfos } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(1);
-      expect(fileInfos[0].fileId).toBe('vf_live');
-    });
-
-    it('should recurse into live directories', () => {
-      const children: Record<string, VfsNode> = {
-        src: {
-          type: 'dir',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-          children: {
-            'app.ts': {
-              type: 'file',
-              fileId: 'vf_app',
-              deleted: false,
-              createdAt: 1000,
-              updatedAt: 1000,
-            },
-          },
-        },
-      };
-
-      const { fileInfos } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(1);
-      expect(fileInfos[0].path).toBe('/src/app.ts');
-    });
-
-    it('should emit empty directory entries when dir has no live children', () => {
-      const children: Record<string, VfsNode> = {
-        empty: {
-          type: 'dir',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-          children: {},
-        },
-      };
-
-      const { fileInfos, dirEntries } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(0);
-      expect(dirEntries).toHaveLength(1);
-      expect(dirEntries[0]).toEqual({ path: '/empty', type: 'directory' });
-    });
-
-    it('should emit empty directory when all children are deleted', () => {
-      const children: Record<string, VfsNode> = {
-        pruned: {
-          type: 'dir',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-          children: {
-            'gone.txt': {
-              type: 'file',
-              fileId: 'vf_gone',
-              deleted: true,
-              createdAt: 1000,
-              updatedAt: 1000,
-            },
-          },
-        },
-      };
-
-      const { fileInfos, dirEntries } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(0);
-      expect(dirEntries).toHaveLength(1);
-      expect(dirEntries[0].path).toBe('/pruned');
-    });
-
-    it('should skip deleted directories entirely', () => {
-      const children: Record<string, VfsNode> = {
-        deleted_dir: {
-          type: 'dir',
-          deleted: true,
-          createdAt: 1000,
-          updatedAt: 1000,
-          children: {
-            'file.txt': {
-              type: 'file',
-              fileId: 'vf_inside',
-              deleted: false,
-              createdAt: 1000,
-              updatedAt: 1000,
-            },
-          },
-        },
-      };
-
-      const { fileInfos, dirEntries } = collectLiveEntries(children, '/');
-      expect(fileInfos).toHaveLength(0);
-      expect(dirEntries).toHaveLength(0);
-    });
-
-    it('should preserve isBinary and mime on file entries', () => {
-      const children: Record<string, VfsNode> = {
-        'logo.png': {
-          type: 'file',
-          fileId: 'vf_png',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-          isBinary: true,
-          mime: 'image/png',
-        },
-      };
-
-      const { fileInfos } = collectLiveEntries(children, '/');
-      expect(fileInfos[0].isBinary).toBe(true);
-      expect(fileInfos[0].mime).toBe('image/png');
-    });
-
-    it('should build correct paths with nested parentPath', () => {
-      const children: Record<string, VfsNode> = {
-        'nested.txt': {
-          type: 'file',
-          fileId: 'vf_nested',
-          deleted: false,
-          createdAt: 1000,
-          updatedAt: 1000,
-        },
-      };
-
-      const { fileInfos } = collectLiveEntries(children, '/src/deep');
-      expect(fileInfos[0].path).toBe('/src/deep/nested.txt');
-    });
-  });
-
   describe('stripProjectForExport', () => {
     it('should remove id, createdAt, and lastUsedAt', () => {
       const project = {
@@ -303,106 +141,290 @@ describe('projectExport', () => {
   });
 
   describe('runProjectExport → runProjectImport', () => {
-    function makeDeps(project: Project, toolRegistry = makeRegistryWithSecrets()) {
-      const savedProjects: Project[] = [];
-      const deps = {
-        storage: {
-          getProject: vi.fn(async () => project),
-          saveProject: vi.fn(async (saved: Project) => {
-            savedProjects.push(saved);
-          }),
-          getAdapter: () => ({ get: vi.fn(async () => null), save: vi.fn() }),
-        },
-        encryption: {},
-        toolRegistry,
-      } as unknown as BackendDeps;
-      return { deps, savedProjects };
+    /** Real storage over the in-memory adapter, with the relay and javascript tools. */
+    function makeBundleWorld() {
+      const encryption = createMockEncryptionService() as unknown as EncryptionCore;
+      const storage = new UnifiedStorage(
+        createMockAdapter() as unknown as StorageAdapter,
+        encryption
+      );
+      const toolRegistry = makeRegistryWithSecrets();
+      toolRegistry.registerAll([jsTool]);
+      const deps = { storage, encryption, toolRegistry } as unknown as BackendDeps;
+      return { storage, encryption, deps };
     }
-
-    it('round-trips a project without its secrets', async () => {
-      const { deps, savedProjects } = makeDeps(makeProjectWithSecrets());
-
-      let bundleJson = '';
-      for await (const event of runProjectExport(deps, 'proj_src')) {
-        if (event.type === 'done') bundleJson = event.bundleJson;
+    /** A VFS tree and its file records, stored the way the VFS service stores them. */
+    async function seedVfs(
+      { storage, encryption }: ReturnType<typeof makeBundleWorld>,
+      projectId: string,
+      children: Record<string, VfsNode>,
+      contentByFileId: Record<string, string>
+    ) {
+      const adapter = storage.getAdapter();
+      const stamp = { timestamp: '2026-01-01T00:00:00.000Z', parentId: projectId };
+      const tree: VfsTree = { children, orphans: [] };
+      const sealed = (record: unknown) =>
+        encryption.encryptWithCompression(JSON.stringify(record), true);
+      await adapter.save(Tables.VFS_META, `vfs_meta_${projectId}`, await sealed(tree), stamp);
+      for (const [fileId, content] of Object.entries(contentByFileId)) {
+        const file: VfsFile = { content, version: 1, createdAt: 1000, updatedAt: 1000 };
+        await adapter.save(Tables.VFS_FILES, fileId, await sealed(file), stamp);
       }
-      expect(bundleJson).not.toContain('hunter2');
-      expect(bundleJson).not.toContain('vfs-secret');
-      expect(() => validateBundle(JSON.parse(bundleJson))).not.toThrow();
+    }
+    const exportBundle = async (deps: BackendDeps, projectId: string) => {
+      const events: ProjectExportEvent[] = [];
+      for await (const event of runProjectExport(deps, projectId)) events.push(event);
+      return events;
+    };
+    const byPath = (entries: BundleFileEntry[]) =>
+      [...entries].sort((x, y) => (x.path < y.path ? -1 : 1));
 
-      await runProjectImport(deps, bundleJson);
-
-      expect(savedProjects).toHaveLength(1);
-      const imported = savedProjects[0];
-      expect(imported.remoteVfsUrl).toBe('https://vfs.example.test');
-      expect(imported.remoteVfsPassword).toBeUndefined();
-      expect(imported.toolOptions?.relay).toEqual({
-        endpoint: 'https://relay.example.test',
-        retries: 3,
-      });
-    });
-
-    it('still imports secrets from an older bundle that carries them', async () => {
-      const { deps, savedProjects } = makeDeps(makeProjectWithSecrets());
-      const legacyBundle = {
-        version: 1,
-        project: {
-          name: 'Legacy',
-          remoteVfsPassword: 'vfs-secret',
-          toolOptions: { relay: { password: 'hunter2' } },
+    it('round-trips a project and its live files, minus ids, pins, secrets and accepted records; a re-export matches but for the name', async () => {
+      const world = makeBundleWorld();
+      const { storage, deps } = world;
+      await storage.saveProject({
+        ...makeProjectWithSecrets(),
+        // A bundle carries no chats, so it carries no pins either
+        pinnedChatIds: ['chat_a'],
+        toolOptions: {
+          ...makeProjectWithSecrets().toolOptions,
+          javascript: { engine: 'v8-unsandboxed', engineAccepted: 'v8-unsandboxed|' },
         },
-        files: [],
-      };
+      });
+      const PNG_BASE64 = 'iVBORw0KGgo=';
+      await seedVfs(
+        world,
+        'proj_src',
+        {
+          'readme.md': fileNode('vf_readme', { mime: 'text/plain' }),
+          src: dirNode({
+            'app.ts': fileNode('vf_app'),
+            lib: dirNode({ 'util.ts': fileNode('vf_util') }),
+          }),
+          assets: dirNode({
+            'logo.png': fileNode('vf_logo', { isBinary: true, mime: 'image/png' }),
+          }),
+          logs: dirNode({ archive: dirNode({}) }),
+          'old.txt': fileNode('vf_old', { deleted: true }),
+          // Every child deleted: the directory itself survives, empty
+          tmp: dirNode({ 'scratch.txt': fileNode('vf_scratch', { deleted: true }) }),
+          trash: dirNode({ 'kept.txt': fileNode('vf_trash') }, { deleted: true }),
+          // Its record is gone: skipped, though counted while loading
+          'lost.txt': fileNode('vf_lost'),
+        },
+        {
+          vf_readme: '# Hi',
+          vf_app: 'export {};',
+          vf_util: 'export const two = 2;',
+          vf_logo: PNG_BASE64,
+          vf_old: 'deleted at the root',
+          vf_scratch: 'deleted in tmp',
+          vf_trash: 'inside a deleted directory',
+        }
+      );
 
-      await runProjectImport(deps, JSON.stringify(legacyBundle));
+      const events = await exportBundle(deps, 'proj_src');
+      const done = events.at(-1);
+      if (done?.type !== 'done') throw new Error('export ended without a done event');
+      expect(events.slice(0, -1)).toEqual(
+        [0, 1, 2, 3, 4, 5].map(loaded => ({ type: 'progress', loaded, total: 5 }))
+      );
+      expect(done).toMatchObject({ fileCount: 4, dirCount: 2, projectName: 'Secretive' });
+      for (const secret of ['hunter2', 'vfs-secret', 'engineAccepted', 'chat_a']) {
+        expect.soft(done.bundleJson, `bundle leaks ${secret}`).not.toContain(secret);
+      }
+      const bundle = validateBundle(JSON.parse(done.bundleJson));
+      expect(bundle.project).toEqual({
+        name: 'Secretive',
+        systemPrompt: '',
+        preFillResponse: '',
+        apiDefinitionId: null,
+        modelId: null,
+        webSearchEnabled: false,
+        temperature: null,
+        maxOutputTokens: 16384,
+        enableReasoning: false,
+        reasoningBudgetTokens: 10000,
+        remoteVfsUrl: 'https://vfs.example.test',
+        enabledTools: ['relay', 'memory'],
+        toolOptions: {
+          relay: { endpoint: 'https://relay.example.test', retries: 3 },
+          memory: { useSystemPrompt: true },
+          retiredTool: { token: 'kept-as-is' },
+          javascript: { engine: 'v8-unsandboxed' },
+        },
+      });
+      expect(byPath(bundle.files)).toEqual([
+        { path: '/assets/logo.png', content: PNG_BASE64, isBinary: true, mime: 'image/png' },
+        { path: '/logs/archive', type: 'directory' },
+        { path: '/readme.md', content: '# Hi', mime: 'text/plain' },
+        { path: '/src/app.ts', content: 'export {};' },
+        { path: '/src/lib/util.ts', content: 'export const two = 2;' },
+        { path: '/tmp', type: 'directory' },
+      ]);
 
-      expect(savedProjects[0].remoteVfsPassword).toBe('vfs-secret');
-      expect(savedProjects[0].toolOptions?.relay.password).toBe('hunter2');
+      const { projectId, projectName } = await runProjectImport(deps, done.bundleJson);
+
+      expect(projectName).toBe('Secretive (Imported)');
+      expect(await storage.getProject(projectId)).toEqual({
+        ...bundle.project,
+        id: projectId,
+        name: projectName,
+        createdAt: expect.any(Date),
+        lastUsedAt: expect.any(Date),
+      });
+      // Exporting the import reads its tree and file records back
+      const reexported = (await exportBundle(deps, projectId)).at(-1);
+      if (reexported?.type !== 'done') throw new Error('re-export ended without a done event');
+      expect(reexported).toMatchObject({ fileCount: 4, dirCount: 2, projectName });
+      const again = validateBundle(JSON.parse(reexported.bundleJson));
+      expect(again.project).toEqual({ ...bundle.project, name: projectName });
+      expect(byPath(again.files)).toEqual(byPath(bundle.files));
     });
 
-    it('drops an accepted record a hand-written bundle carries, so V8 waits for the importer', async () => {
-      const { deps, savedProjects } = makeDeps(makeProjectWithSecrets(), makeJsRegistry());
-      const sharedBundle = {
-        version: 1,
-        project: {
-          name: 'Shared',
-          toolOptions: {
-            javascript: { engine: 'v8-unsandboxed', engineAccepted: 'v8-unsandboxed|' },
-            // No definition says what this is, so it stays
-            retiredTool: { engineAccepted: 'kept-as-is' },
+    it('imports a hand-written bundle on its own terms: pins and accepted records dropped, the rest kept verbatim', async () => {
+      const { storage, deps } = makeBundleWorld();
+      const CASES: Array<{
+        label: string;
+        project: Record<string, unknown>;
+        saved: (project: Project) => void;
+      }> = [
+        {
+          label: 'only a name: the defaults fill in',
+          project: { name: 'Bare' },
+          saved: project =>
+            expect.soft(project, 'defaults').toMatchObject({
+              name: 'Bare (Imported)',
+              systemPrompt: '',
+              preFillResponse: '',
+              apiDefinitionId: null,
+              modelId: null,
+              webSearchEnabled: false,
+              temperature: null,
+              maxOutputTokens: 16384,
+              enableReasoning: false,
+              reasoningBudgetTokens: 10000,
+            }),
+        },
+        {
+          label: 'pins',
+          project: { name: 'Pinned', pinnedChatIds: ['chat_a'] },
+          saved: project => expect.soft(project, 'pins').not.toHaveProperty('pinnedChatIds'),
+        },
+        {
+          label: 'secrets an older export carried',
+          project: {
+            name: 'Legacy',
+            remoteVfsPassword: 'vfs-secret',
+            toolOptions: { relay: { password: 'hunter2' } },
+          },
+          saved: project =>
+            expect.soft(project, 'legacy secrets').toMatchObject({
+              remoteVfsPassword: 'vfs-secret',
+              toolOptions: { relay: { password: 'hunter2' } },
+            }),
+        },
+        {
+          label: 'an accepted record',
+          project: {
+            name: 'Shared',
+            toolOptions: {
+              javascript: { engine: 'v8-unsandboxed', engineAccepted: 'v8-unsandboxed|' },
+              // No definition says what this is, so it stays
+              retiredTool: { engineAccepted: 'kept-as-is' },
+            },
+          },
+          saved: project => {
+            expect.soft(project.toolOptions, 'accepted record').toEqual({
+              javascript: { engine: 'v8-unsandboxed' },
+              retiredTool: { engineAccepted: 'kept-as-is' },
+            });
+            // No record: the server refuses to run until the importer accepts the layers
+            expect.soft(resolveEngine(project.toolOptions?.javascript)).toEqual({
+              mode: 'v8-unsandboxed',
+              record: null,
+              runsQuickJs: false,
+            });
           },
         },
-        files: [],
-      };
+        ...[null, 'str', ['x']].map(malformed => ({
+          label: `malformed toolOptions ${JSON.stringify(malformed)}`,
+          project: { name: 'Odd', toolOptions: malformed },
+          saved: (project: Project) =>
+            expect.soft(project.toolOptions, JSON.stringify(malformed)).toEqual(malformed),
+        })),
+      ];
 
-      await runProjectImport(deps, JSON.stringify(sharedBundle));
-
-      const imported = savedProjects[0].toolOptions;
-      expect(imported).toEqual({
-        javascript: { engine: 'v8-unsandboxed' },
-        retiredTool: { engineAccepted: 'kept-as-is' },
-      });
-      // No record: the server refuses to run until the importer accepts the layers.
-      expect(resolveEngine(imported?.javascript)).toEqual({
-        mode: 'v8-unsandboxed',
-        record: null,
-        runsQuickJs: false,
+      let lastImportedId = '';
+      for (const { label, project, saved } of CASES) {
+        const { projectId } = await runProjectImport(
+          deps,
+          JSON.stringify({ version: 1, project, files: [] })
+        );
+        const stored = await storage.getProject(projectId);
+        if (!stored) throw new Error(`${label}: nothing saved`);
+        saved(stored);
+        expect
+          .soft(await storage.getAdapter().get(Tables.VFS_META, `vfs_meta_${projectId}`), label)
+          .toBeNull();
+        lastImportedId = projectId;
+      }
+      // No files in, no VFS written, none exported back
+      expect((await exportBundle(deps, lastImportedId)).at(-1)).toMatchObject({
+        type: 'done',
+        bundleJson: expect.stringContaining('"files": []'),
+        fileCount: 0,
+        dirCount: 0,
       });
     });
 
-    it.each([[null], ['str'], [['x']]])(
-      'imports a malformed %j toolOptions verbatim',
-      async malformed => {
-        const { deps, savedProjects } = makeDeps(makeProjectWithSecrets(), makeJsRegistry());
-        const bundle = { version: 1, project: { name: 'Odd', toolOptions: malformed }, files: [] };
+    it('refuses every bundle validateBundle refuses, with its reason, and saves nothing', async () => {
+      const { storage, deps } = makeBundleWorld();
+      const valid = {
+        version: 1,
+        exportedAt: '2026-03-19T00:00:00Z',
+        project: { name: 'Test' },
+        files: [],
+      };
+      expect(() => validateBundle(valid)).not.toThrow();
+      const INVALID: Array<[label: string, bundle: unknown, reason: string]> = [
+        ['a string', 'string', 'expected a JSON object'],
+        ['null', null, 'expected a JSON object'],
+        ['version 2', { ...valid, version: 2 }, 'Unsupported bundle version: 2'],
+        ['no version', { ...valid, version: undefined }, 'Unsupported bundle version: missing'],
+        ['no project', { ...valid, project: undefined }, 'missing "project" object'],
+        ['an empty name', { ...valid, project: { name: '' } }, 'non-empty string'],
+        ['a blank name', { ...valid, project: { name: '  ' } }, 'non-empty string'],
+        ['files not an array', { ...valid, files: 'not-array' }, '"files" must be an array'],
+      ];
+      const importOutcome = (json: string) =>
+        runProjectImport(deps, json).then(
+          () => 'imported',
+          (err: { code?: string; message?: string }) => ({ code: err.code, message: err.message })
+        );
 
-        await runProjectImport(deps, JSON.stringify(bundle));
-
-        expect(savedProjects[0].toolOptions).toEqual(malformed);
+      for (const [label, bundle, reason] of INVALID) {
+        expect.soft(() => validateBundle(bundle), label).toThrow(reason);
+        expect
+          .soft(await importOutcome(JSON.stringify(bundle)), label)
+          .toEqual({ code: 'INVALID_PARAMS', message: expect.stringContaining(reason) });
       }
-    );
+      expect(await importOutcome('{ not json')).toEqual({
+        code: 'INVALID_PARAMS',
+        message: 'Invalid JSON file',
+      });
+      expect(await storage.getProjects()).toEqual([]);
+    });
   });
 });
+
+function fileNode(fileId: string, fields: Partial<VfsNode> = {}): VfsNode {
+  return { type: 'file', fileId, deleted: false, createdAt: 1000, updatedAt: 1000, ...fields };
+}
+
+function dirNode(children: Record<string, VfsNode>, fields: Partial<VfsNode> = {}): VfsNode {
+  return { type: 'dir', deleted: false, createdAt: 1000, updatedAt: 1000, children, ...fields };
+}
 
 /** The shipped javascript tool, whose engine select keeps an accepted record. */
 function makeJsRegistry(): ClientSideToolRegistry {
@@ -459,51 +481,6 @@ function makeProjectWithSecrets(): Project {
 }
 
 describe('projectImport', () => {
-  describe('validateBundle', () => {
-    it('should accept a valid bundle', () => {
-      const bundle = {
-        version: 1,
-        exportedAt: '2026-03-19T00:00:00Z',
-        project: { name: 'Test' },
-        files: [],
-      };
-      expect(() => validateBundle(bundle)).not.toThrow();
-    });
-
-    it('should reject non-object input', () => {
-      expect(() => validateBundle('string')).toThrow('expected a JSON object');
-      expect(() => validateBundle(null)).toThrow('expected a JSON object');
-    });
-
-    it('should reject wrong version', () => {
-      expect(() => validateBundle({ version: 2, project: { name: 'X' }, files: [] })).toThrow(
-        'Unsupported bundle version: 2'
-      );
-    });
-
-    it('should reject missing version', () => {
-      expect(() => validateBundle({ project: { name: 'X' }, files: [] })).toThrow(
-        'Unsupported bundle version: missing'
-      );
-    });
-
-    it('should reject missing project', () => {
-      expect(() => validateBundle({ version: 1, files: [] })).toThrow('missing "project" object');
-    });
-
-    it('should reject empty project name', () => {
-      expect(() => validateBundle({ version: 1, project: { name: '' }, files: [] })).toThrow(
-        'non-empty string'
-      );
-    });
-
-    it('should reject non-array files', () => {
-      expect(() =>
-        validateBundle({ version: 1, project: { name: 'X' }, files: 'not-array' })
-      ).toThrow('"files" must be an array');
-    });
-  });
-
   describe('buildTreeFromEntries', () => {
     it('stores names that shadow Object.prototype members as own entries', () => {
       const { tree, fileEntries } = buildTreeFromEntries([
@@ -525,98 +502,6 @@ describe('projectImport', () => {
         'constructor',
         'toString',
       ]);
-    });
-
-    it('should create file nodes with parent directories', () => {
-      const entries: BundleFileEntry[] = [
-        { path: '/src/app.ts', content: 'code' },
-        { path: '/src/utils/helper.ts', content: 'helper' },
-      ];
-
-      const { tree, fileEntries } = buildTreeFromEntries(entries);
-
-      // Should have src dir
-      expect(tree.children['src']).toBeDefined();
-      expect(tree.children['src'].type).toBe('dir');
-
-      // src/app.ts should be a file
-      expect(tree.children['src'].children!['app.ts']).toBeDefined();
-      expect(tree.children['src'].children!['app.ts'].type).toBe('file');
-      expect(tree.children['src'].children!['app.ts'].fileId).toBeTruthy();
-
-      // src/utils/helper.ts should exist
-      const utils = tree.children['src'].children!['utils'];
-      expect(utils).toBeDefined();
-      expect(utils.type).toBe('dir');
-      expect(utils.children!['helper.ts'].type).toBe('file');
-
-      expect(fileEntries).toHaveLength(2);
-    });
-
-    it('should create empty directory entries', () => {
-      const entries: BundleFileEntry[] = [{ path: '/data/scratch', type: 'directory' }];
-
-      const { tree, fileEntries } = buildTreeFromEntries(entries);
-
-      expect(tree.children['data']).toBeDefined();
-      expect(tree.children['data'].type).toBe('dir');
-      expect(tree.children['data'].children!['scratch']).toBeDefined();
-      expect(tree.children['data'].children!['scratch'].type).toBe('dir');
-
-      // No file entries for directories
-      expect(fileEntries).toHaveLength(0);
-    });
-
-    it('should handle mixed files and directories', () => {
-      const entries: BundleFileEntry[] = [
-        { path: '/readme.md', content: '# Hello' },
-        { path: '/logs', type: 'directory' },
-        { path: '/src/index.ts', content: 'main' },
-      ];
-
-      const { tree, fileEntries } = buildTreeFromEntries(entries);
-
-      expect(tree.children['readme.md'].type).toBe('file');
-      expect(tree.children['logs'].type).toBe('dir');
-      expect(tree.children['src'].children!['index.ts'].type).toBe('file');
-      expect(fileEntries).toHaveLength(2);
-    });
-
-    it('should set isBinary and mime on file nodes', () => {
-      const entries: BundleFileEntry[] = [
-        { path: '/image.png', content: 'base64data', isBinary: true, mime: 'image/png' },
-      ];
-
-      const { tree } = buildTreeFromEntries(entries);
-      const node = tree.children['image.png'];
-      expect(node.isBinary).toBe(true);
-      expect(node.mime).toBe('image/png');
-    });
-
-    it('should produce unique fileIds per file', () => {
-      const entries: BundleFileEntry[] = [
-        { path: '/a.txt', content: 'a' },
-        { path: '/b.txt', content: 'b' },
-        { path: '/c.txt', content: 'c' },
-      ];
-
-      const { fileEntries } = buildTreeFromEntries(entries);
-      const ids = fileEntries.map(e => e.fileId);
-      expect(new Set(ids).size).toBe(3);
-    });
-
-    it('should handle root-level file', () => {
-      const entries: BundleFileEntry[] = [{ path: '/config.json', content: '{}' }];
-
-      const { tree } = buildTreeFromEntries(entries);
-      expect(tree.children['config.json']).toBeDefined();
-      expect(tree.children['config.json'].type).toBe('file');
-    });
-
-    it('should return empty tree for empty entries', () => {
-      const { tree, fileEntries } = buildTreeFromEntries([]);
-      expect(Object.keys(tree.children)).toHaveLength(0);
-      expect(fileEntries).toHaveLength(0);
     });
   });
 });

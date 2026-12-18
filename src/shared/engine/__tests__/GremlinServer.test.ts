@@ -8,7 +8,14 @@ import { CachedStorageAdapter } from '../../services/storage/adapters/CachedStor
 import type { APIService } from '../../services/api/apiService';
 import type { EncryptionCore } from '../../services/encryption/encryptionCore';
 import { createVfsService } from '../../services/vfs/vfsService';
-import type { UnifiedStorage } from '../../services/storage/unifiedStorage';
+import { UnifiedStorage } from '../../services/storage/unifiedStorage';
+import type { StorageAdapter } from '../../services/storage/StorageAdapter';
+import {
+  createMockAdapter,
+  createMockEncryptionService,
+  createTestChat,
+  createTestProject,
+} from '../../services/storage/__tests__/testUtils';
 import type { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
 import { FILESYSTEM_TOOL_GROUP } from '../../services/tools/toolGroups';
 import type {
@@ -82,6 +89,7 @@ function makeStorageStub(): UnifiedStorage {
       async (_projectId: string, fields: Partial<Project>) => ({ ...fields }) as Project
     ),
     deleteProject: vi.fn(async () => {}),
+    updatePinnedChats: vi.fn(async (projectId: string) => mkProject(projectId)),
     getChats: vi.fn(async () => []),
     getChatsPage: vi.fn(async () => ({ chats: [] })),
     getChat: vi.fn(async () => null),
@@ -287,7 +295,7 @@ describe('GremlinServer', () => {
           contextWindowUsage: 1234,
           totalCost: 0.5,
           costUnreliable: true,
-          summary: 'not for the list',
+          summary: 'shown under the title',
           checkpointMessageIds: ['m1', 'm2'],
           pendingState: { type: 'forkMessage', content: { message: 'big' } },
         };
@@ -295,18 +303,22 @@ describe('GremlinServer', () => {
 
         const page = await server.handleRequest('listChats', { projectId: 'p1' });
 
-        expect(page.chats).toEqual([
-          {
-            id: 'c1',
-            projectId: 'p1',
-            name: 'chat-c1',
-            lastModifiedAt,
-            messageCount: 7,
-            contextWindowUsage: 1234,
-            totalCost: 0.5,
-            costUnreliable: true,
-          },
-        ]);
+        expect(page).toEqual({
+          chats: [
+            {
+              id: 'c1',
+              projectId: 'p1',
+              name: 'chat-c1',
+              summary: 'shown under the title',
+              lastModifiedAt,
+              messageCount: 7,
+              contextWindowUsage: 1234,
+              totalCost: 0.5,
+              costUnreliable: true,
+            },
+          ],
+          pinned: [],
+        });
       });
 
       it('backfills and persists messageCount only for chats missing it', async () => {
@@ -326,6 +338,255 @@ describe('GremlinServer', () => {
         expect(storage.getMessageCount).toHaveBeenCalledWith('uncounted');
         expect(storage.patchChat).toHaveBeenCalledTimes(1);
         expect(storage.patchChat).toHaveBeenCalledWith('uncounted', { messageCount: 9 });
+      });
+    });
+
+    describe('pinned chats', () => {
+      // Real storage over the in-memory adapter: pins live on the project
+      // record, so the lock, the merge and the key removal are under test too.
+      let pinStorage: UnifiedStorage;
+      let pinServer: GremlinServer;
+      const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+      const pinsOf = async (projectId: string) =>
+        (await pinStorage.getProject(projectId))?.pinnedChatIds;
+      const pin = (chatId: string, pinned = true) =>
+        pinServer.handleRequest('setChatPinned', { chatId, pinned });
+
+      beforeEach(async () => {
+        pinStorage = new UnifiedStorage(
+          createMockAdapter() as unknown as StorageAdapter,
+          createMockEncryptionService() as unknown as EncryptionCore
+        );
+        pinServer = new GremlinServer(makeBackendDepsStub(pinStorage));
+        await pinServer.handleRequest('init', {});
+        await pinStorage.saveProject(createTestProject({ id: 'p1' }));
+        await pinStorage.saveProject(createTestProject({ id: 'p2' }));
+        for (const [id, minute] of [
+          ['a', 1],
+          ['b', 2],
+          ['c', 3],
+        ] as const) {
+          await pinStorage.saveChat(
+            createTestChat({
+              id,
+              projectId: 'p1',
+              name: `chat ${id}`,
+              lastModifiedAt: at(minute),
+              messageCount: 1,
+            })
+          );
+        }
+        await pinStorage.saveChat(createTestChat({ id: 'elsewhere', projectId: 'p2' }));
+      });
+
+      it('setChatPinned moves the chat to the front, unpins, and drops the key with the last pin', async () => {
+        const lastUsedAt = (await pinStorage.getProject('p1'))?.lastUsedAt;
+        await pin('a');
+        await pin('c');
+        expect(await pinsOf('p1')).toEqual(['c', 'a']);
+
+        const repinned = await pin('a');
+        expect(repinned.pinnedChatIds).toEqual(['a', 'c']);
+        expect(repinned.name).toBe('Test Project');
+        // Neither the chat nor the project moves in its own list
+        expect(repinned.lastUsedAt).toEqual(lastUsedAt);
+        expect((await pinStorage.getChat('a'))?.lastModifiedAt).toEqual(at(1));
+
+        expect((await pin('a', false)).pinnedChatIds).toEqual(['c']);
+        expect(await pin('c', false)).not.toHaveProperty('pinnedChatIds');
+        expect(await pinStorage.getProject('p1')).not.toHaveProperty('pinnedChatIds');
+
+        await expect(pin('missing')).rejects.toMatchObject({ code: 'CHAT_NOT_FOUND' });
+      });
+
+      it('listChats sends the pins on the first page only, in pin order, and prunes stale ids', async () => {
+        await pin('a');
+        await pin('b');
+        // A deleted chat's id, and a chat that now belongs to another project
+        await pinStorage.updatePinnedChats('p1', ids => [...ids, 'gone', 'elsewhere']);
+        // On the page and pinned: still counted only once
+        await pinStorage.patchChat('b', {}, { unset: ['messageCount'] });
+        const countMessages = vi.spyOn(pinStorage, 'getMessageCount');
+
+        const first = await pinServer.handleRequest('listChats', { projectId: 'p1', limit: 2 });
+
+        expect(first.pinned?.map(row => row.id)).toEqual(['b', 'a']);
+        expect(first.pinned?.[0]).toMatchObject({ name: 'chat b', messageCount: 0 });
+        // Pages are unchanged: pinned chats keep their own place there too
+        expect(first.chats.map(row => row.id)).toEqual(['c', 'b']);
+        expect(countMessages).toHaveBeenCalledTimes(1);
+        expect(await pinsOf('p1')).toEqual(['b', 'a']);
+
+        const second = await pinServer.handleRequest('listChats', {
+          projectId: 'p1',
+          limit: 2,
+          before: first.nextCursor,
+        });
+        expect(second.chats.map(row => row.id)).toEqual(['a']);
+        expect(second).not.toHaveProperty('pinned');
+      });
+
+      it('deleteChat unpins the chat it deletes; deleteProject still runs with pins', async () => {
+        await pin('a');
+        await pin('b');
+
+        await pinServer.handleRequest('deleteChat', { chatId: 'c' });
+        expect(await pinsOf('p1')).toEqual(['b', 'a']);
+        await pinServer.handleRequest('deleteChat', { chatId: 'a' });
+        expect(await pinsOf('p1')).toEqual(['b']);
+
+        // deleteProject holds the project lock while deleting chats: no unpin there
+        await pinServer.handleRequest('deleteProject', { projectId: 'p1' });
+        expect(await pinStorage.getProject('p1')).toBeNull();
+        expect(await pinStorage.getChat('b')).toBeNull();
+      });
+
+      it('a failed prune or unpin fails neither listChats nor deleteChat', async () => {
+        await pin('a');
+        await pinStorage.updatePinnedChats('p1', ids => [...ids, 'gone']);
+        const writePins = vi
+          .spyOn(pinStorage, 'updatePinnedChats')
+          .mockRejectedValue(new Error('project write failed'));
+
+        const first = await pinServer.handleRequest('listChats', { projectId: 'p1' });
+        expect(first.pinned?.map(row => row.id)).toEqual(['a']);
+        expect(first.chats.map(row => row.id)).toEqual(['c', 'b', 'a']);
+
+        await expect(pinServer.handleRequest('deleteChat', { chatId: 'a' })).resolves.toEqual({
+          ok: true,
+        });
+        expect(writePins).toHaveBeenCalledTimes(2);
+        expect(await pinStorage.getChat('a')).toBeNull();
+        // Left for the next listChats to prune
+        expect(await pinsOf('p1')).toEqual(['a', 'gone']);
+      });
+    });
+
+    describe('searchChats', () => {
+      const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+      const chat = (id: string, minute: number, fields: Partial<Chat> = {}): Chat => ({
+        ...mkChat(id, 'p1'),
+        lastModifiedAt: at(minute),
+        messageCount: 1,
+        ...fields,
+      });
+      const idsOf = (result: { chats: { id: string }[] }) => result.chats.map(row => row.id);
+
+      it('returns pinned hits in pin order, then the rest newest first across pages', async () => {
+        const pinnedOld = chat('pinned-old', 1, { summary: 'Release\nnotes, take one' });
+        const pinnedNew = chat('pinned-new', 9, { name: 'Release notes v2' });
+        const pinnedMiss = chat('pinned-miss', 8, { name: 'Groceries' });
+        const pinnedChats = [pinnedOld, pinnedNew, pinnedMiss];
+        vi.mocked(storage.getProject).mockResolvedValue({
+          ...mkProject('p1'),
+          pinnedChatIds: ['pinned-old', 'pinned-miss', 'gone', 'pinned-new'],
+        });
+        vi.mocked(storage.getChat).mockImplementation(
+          async id => pinnedChats.find(pinned => pinned.id === id) ?? null
+        );
+        const firstPageEnd = { timestamp: at(5).toISOString(), id: 'title-hit' };
+        vi.mocked(storage.getChatsPage).mockImplementation(async (_projectId, page) =>
+          page.before === undefined
+            ? {
+                chats: [
+                  pinnedNew,
+                  chat('miss', 7),
+                  chat('title-hit', 5, { name: 'RELEASE   NOTES' }),
+                ],
+                nextCursor: firstPageEnd,
+              }
+            : {
+                chats: [
+                  chat('summary-hit', 4, {
+                    summary: 'drafted the release notes',
+                    messageCount: undefined,
+                  }),
+                  chat('uncounted-miss', 3, { messageCount: undefined }),
+                  // Rewritten mid-walk by a device whose clock runs behind:
+                  // its timestamp moved back below the cursor
+                  chat('title-hit', 2, { name: 'RELEASE   NOTES' }),
+                  pinnedOld,
+                ],
+              }
+        );
+        vi.mocked(storage.getMessageCount).mockResolvedValue(12);
+
+        const result = await server.handleRequest('searchChats', {
+          projectId: 'p1',
+          query: '  release  notes ',
+        });
+
+        expect(idsOf(result)).toEqual(['pinned-old', 'pinned-new', 'title-hit', 'summary-hit']);
+        expect(result.truncated).toBe(false);
+        expect(result.chats[3]).toEqual({
+          id: 'summary-hit',
+          projectId: 'p1',
+          name: 'chat-summary-hit',
+          summary: 'drafted the release notes',
+          lastModifiedAt: at(4),
+          messageCount: 12,
+        });
+        expect(storage.getChatsPage).toHaveBeenNthCalledWith(1, 'p1', {
+          limit: 500,
+          before: undefined,
+        });
+        expect(storage.getChatsPage).toHaveBeenNthCalledWith(2, 'p1', {
+          limit: 500,
+          before: firstPageEnd,
+        });
+        // Only returned rows get the messageCount backfill, and a search never prunes pins
+        expect(storage.getMessageCount).toHaveBeenCalledTimes(1);
+        expect(storage.getMessageCount).toHaveBeenCalledWith('summary-hit');
+        expect(storage.updatePinnedChats).not.toHaveBeenCalled();
+      });
+
+      it('stops one hit past the limit and says the result is truncated', async () => {
+        const hits = Array.from({ length: 5 }, (_, i) =>
+          chat(`hit-${i}`, 10 - i, { name: `needle ${i}` })
+        );
+        vi.mocked(storage.getChatsPage)
+          .mockResolvedValueOnce({
+            chats: hits.slice(0, 3),
+            nextCursor: { timestamp: at(8).toISOString(), id: 'hit-2' },
+          })
+          .mockResolvedValueOnce({ chats: hits.slice(3) });
+
+        const limited = await server.handleRequest('searchChats', {
+          projectId: 'p1',
+          query: 'needle',
+          limit: 2,
+        });
+
+        expect(idsOf(limited)).toEqual(['hit-0', 'hit-1']);
+        expect(limited.truncated).toBe(true);
+        // The third hit settled it: the second page is never read
+        expect(storage.getChatsPage).toHaveBeenCalledTimes(1);
+
+        // Drops the unread second page queued above
+        vi.mocked(storage.getChatsPage).mockReset().mockResolvedValue({ chats: hits });
+        const exact = await server.handleRequest('searchChats', {
+          projectId: 'p1',
+          query: 'needle',
+          limit: 5,
+        });
+        expect(idsOf(exact)).toHaveLength(5);
+        expect(exact.truncated).toBe(false);
+
+        const clamped = await server.handleRequest('searchChats', {
+          projectId: 'p1',
+          query: 'needle',
+          limit: 0,
+        });
+        expect(idsOf(clamped)).toEqual(['hit-0']);
+        expect(clamped.truncated).toBe(true);
+      });
+
+      it('answers a blank query with nothing, without reading storage', async () => {
+        expect(
+          await server.handleRequest('searchChats', { projectId: 'p1', query: ' \n\t ' })
+        ).toEqual({ chats: [], truncated: false });
+        expect(storage.getProject).not.toHaveBeenCalled();
+        expect(storage.getChatsPage).not.toHaveBeenCalled();
       });
     });
 

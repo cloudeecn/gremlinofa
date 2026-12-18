@@ -31,6 +31,7 @@ import type {
   Chat,
   ChatListCursor,
   ChatListPage,
+  ChatSearchResult,
   ChatAgentConfig,
   Message,
   MessageAttachment,
@@ -332,6 +333,20 @@ export class GremlinClient {
     page?: { limit?: number; before?: ChatListCursor }
   ): Promise<ChatListPage> {
     return this.request('listChats', { projectId, ...page });
+  }
+
+  /** Pin a chat to the top of its project's list, or unpin it. Returns the merged project. */
+  setChatPinned(chatId: string, pinned: boolean): Promise<Project> {
+    return this.request('setChatPinned', { chatId, pinned });
+  }
+
+  /** Chats whose title or summary contains `query`: pinned hits first, then newest first. */
+  searchChats(
+    projectId: string,
+    query: string,
+    opts?: { limit?: number }
+  ): Promise<ChatSearchResult> {
+    return this.request('searchChats', { projectId, query, limit: opts?.limit });
   }
 
   getChat(chatId: string): Promise<Chat | null> {

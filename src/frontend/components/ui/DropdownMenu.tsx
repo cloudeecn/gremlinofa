@@ -1,8 +1,8 @@
 import {
   createContext,
-  useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent,
@@ -10,10 +10,31 @@ import {
   type RefObject,
 } from 'react';
 import { useOverlay } from '../../hooks/useOverlay';
+import { useStableCallback } from '../../hooks/useStableCallback';
 
+/** Closes the menu after an action item, handing focus back to the trigger. */
 const CloseMenuContext = createContext<() => void>(() => {});
 
 const ITEM_SELECTOR = '[role^="menuitem"]:not(:disabled)';
+
+/** The panel's `mt-1` / `mb-1` */
+const PANEL_GAP = 4;
+
+/**
+ * The vertical stretch of the viewport where `element` can show: the window,
+ * cut by every ancestor that clips its overflow (a scrolling list).
+ */
+function visibleBounds(element: HTMLElement): { top: number; bottom: number } {
+  let top = 0;
+  let bottom = window.innerHeight;
+  for (let node = element.parentElement; node; node = node.parentElement) {
+    if (getComputedStyle(node).overflowY === 'visible') continue;
+    const rect = node.getBoundingClientRect();
+    top = Math.max(top, rect.top);
+    bottom = Math.min(bottom, rect.bottom);
+  }
+  return { top, bottom };
+}
 
 interface DropdownMenuProps {
   /** Accessible name and tooltip of the trigger */
@@ -28,9 +49,11 @@ interface DropdownMenuProps {
 }
 
 /**
- * Header action menu: an icon trigger and a right-aligned panel. Closes on
- * an item, a click outside, or Escape (through `useOverlay`, which returns
- * focus to the trigger). Arrow keys, Home and End move between items.
+ * Action menu: an icon trigger and a right-aligned panel. Closes on an item,
+ * a click outside, or Escape (through `useOverlay`, which returns focus to
+ * the trigger). Arrow keys, Home and End move between items. The panel opens
+ * downward unless the space below the trigger, inside any scrolling ancestor,
+ * is too short for it and the space above is larger.
  */
 export function DropdownMenu({ label, icon, buttonRef, className, children }: DropdownMenuProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -59,7 +82,27 @@ export function DropdownMenu({ label, icon, buttonRef, className, children }: Dr
     containerRef: panelRef,
   });
 
-  const close = useCallback(() => setIsOpen(false), []);
+  // The focused item unmounts with the panel. With focus on the trigger
+  // first, a dialog the action opens returns focus there when it closes.
+  const closeAfterAction = useStableCallback(() => {
+    triggerRef.current?.focus();
+    setIsOpen(false);
+  });
+
+  // Before paint, so the panel never shows on the wrong side. Set as a data
+  // attribute, not state: it needs the rendered panel's height, and state
+  // would cost a second render.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const trigger = triggerRef.current;
+    if (!isOpen || !panel || !trigger) return;
+    const bounds = visibleBounds(trigger);
+    const triggerRect = trigger.getBoundingClientRect();
+    const below = bounds.bottom - triggerRect.bottom;
+    const above = triggerRect.top - bounds.top;
+    const fitsBelow = below >= panel.offsetHeight + PANEL_GAP;
+    panel.dataset.side = !fitsBelow && above > below ? 'top' : 'bottom';
+  }, [isOpen, triggerRef]);
 
   const handleKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
@@ -99,9 +142,9 @@ export function DropdownMenu({ label, icon, buttonRef, className, children }: Dr
           aria-label={label}
           tabIndex={-1}
           onKeyDown={handleKeyDown}
-          className="absolute top-full right-0 z-30 mt-1 w-52 rounded-lg border border-gray-200 bg-white py-1 shadow-lg outline-none"
+          className="absolute top-full right-0 z-30 mt-1 w-52 rounded-lg border border-gray-200 bg-white py-1 shadow-lg outline-none data-[side=top]:top-auto data-[side=top]:bottom-full data-[side=top]:mt-0 data-[side=top]:mb-1"
         >
-          <CloseMenuContext.Provider value={close}>{children}</CloseMenuContext.Provider>
+          <CloseMenuContext.Provider value={closeAfterAction}>{children}</CloseMenuContext.Provider>
         </div>
       )}
     </div>
@@ -129,7 +172,7 @@ export function DropdownMenuItem({
   onSelect,
   children,
 }: DropdownMenuItemProps) {
-  const close = useContext(CloseMenuContext);
+  const closeAfterAction = useContext(CloseMenuContext);
   const isCheckbox = checked !== undefined;
   const colors = destructive ? 'text-red-600 hover:bg-red-50' : 'text-gray-700 hover:bg-gray-100';
 
@@ -140,7 +183,7 @@ export function DropdownMenuItem({
       aria-checked={isCheckbox ? checked : undefined}
       disabled={disabled}
       onClick={() => {
-        if (!isCheckbox) close();
+        if (!isCheckbox) closeAfterAction();
         onSelect();
       }}
       className={`flex w-full items-center gap-2 px-4 py-2 text-left text-sm outline-none focus-visible:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent ${colors}`}

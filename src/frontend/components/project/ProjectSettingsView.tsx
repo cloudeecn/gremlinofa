@@ -1496,6 +1496,34 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                     />
                   </div>
 
+                  {/* Send as File button in the new-chat box */}
+                  <div className="flex items-center justify-between">
+                    <div className="pr-3">
+                      <label
+                        htmlFor="showSendAsFileButton"
+                        className="cursor-pointer text-sm font-medium text-gray-900"
+                      >
+                        Send as File Button
+                      </label>
+                      <p className="text-xs text-gray-500">
+                        Adds 📄 next to 📎 in the new-chat box: it saves your message as a{' '}
+                        <code>/tmp</code> file and starts the chat with that file's path.
+                      </p>
+                      {form.showSendAsFileButton && !form.enabledTools.includes('filesystem') && (
+                        <p className="text-xs text-yellow-700 italic">
+                          ⚠️ Hidden until the Filesystem tool is on
+                        </p>
+                      )}
+                    </div>
+                    <input
+                      id="showSendAsFileButton"
+                      type="checkbox"
+                      checked={form.showSendAsFileButton}
+                      onChange={e => patch({ showSendAsFileButton: e.target.checked })}
+                      className="h-5 w-5 flex-shrink-0 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
+                    />
+                  </div>
+
                   {/* 1-Hour Anthropic Cache TTL */}
                   <div className="flex items-center justify-between">
                     <div>

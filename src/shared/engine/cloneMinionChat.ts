@@ -232,7 +232,7 @@ export async function cloneMinionChatToChat(
     agentConfig,
     clonedFromMinionChatId: minionChat.id,
     clonedFromChatId: minionChat.parentChatId,
-    // Set explicitly so `listChatsWithMessageCounts` skips its N+1 backfill.
+    // Set explicitly so `summarizeChats` (chat list rows) skips its N+1 backfill.
     messageCount: messages.length + (openToolUses.length > 0 ? 1 : 0),
     totalInputTokens: minionChat.totalInputTokens,
     totalOutputTokens: minionChat.totalOutputTokens,

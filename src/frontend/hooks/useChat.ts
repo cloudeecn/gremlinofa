@@ -278,8 +278,20 @@ export interface UseChatReturn {
    * Rejects with the change rolled back.
    */
   setActiveHook: (hookName: string | null) => Promise<void>;
-  /** Rejects (with the name rolled back) when the backend refuses it. */
-  updateChatName: (chatId: string, name: string) => Promise<void>;
+  /**
+   * Set the title and/or summary without touching the chat, so it keeps its
+   * place in the project list. A cleared summary goes in `unset`. Rejects with
+   * only these fields rolled back.
+   */
+  updateChatMetadata: (
+    chatId: string,
+    fields: { name?: string; summary?: string },
+    unset?: 'summary'[]
+  ) => Promise<void>;
+  /** Whether the chat is pinned to the top of its project's list. */
+  isPinned: boolean;
+  /** Pin or unpin the chat. Alerts on failure instead of rejecting. */
+  setPinned: (pinned: boolean) => Promise<void>;
   /**
    * Resolve pending tool calls with stop (error) or continue (execute). True
    * once the follow-up is handed off; false leaves it with the caller.
@@ -1396,25 +1408,51 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     callbacksRef.current.onChatMetadataChanged?.(merged.id, merged);
   };
 
-  const updateChatName = async (incomingChatId: string, name: string) => {
-    if (!verifyChatId(incomingChatId, 'updateChatName')) return;
-    if (!chat || !name.trim()) return;
+  const updateChatMetadata = async (
+    incomingChatId: string,
+    fields: { name?: string; summary?: string },
+    unset: 'summary'[] = []
+  ) => {
+    if (!verifyChatId(incomingChatId, 'updateChatMetadata')) return;
+    if (!chat) return;
 
-    const updatedChat = {
-      ...chat,
-      name: name.trim(),
-      lastModifiedAt: new Date(),
-    };
-    const touchedBefore = pickChatFields(chat, ['name', 'lastModifiedAt']);
+    const touchedBefore = pickChatFields(chat, [
+      ...(Object.keys(fields) as (keyof Chat)[]),
+      ...unset,
+    ]);
+    const updatedChat: Chat = { ...chat, ...fields };
+    for (const key of unset) delete updatedChat[key];
     setChat(updatedChat);
     callbacksRef.current.onChatMetadataChanged?.(chat.id, updatedChat);
-    // Patch only the name (+ touch) so a rename mid-loop doesn't clobber the
+
+    // No touch: editing the title or summary shouldn't move the chat to the
+    // top of the project list. Patching only these fields keeps a running
     // loop's token totals (and vice versa).
+    let merged: Chat;
     try {
-      await gremlinClient.patchChat(chat.id, { name: name.trim() }, { touch: true });
+      merged = await gremlinClient.patchChat(chat.id, fields, { unset });
     } catch (err) {
       setChat(prev => (prev ? { ...prev, ...touchedBefore } : prev));
       throw err;
+    }
+
+    if (!verifyChatId(chat.id, 'updateChatMetadata')) return;
+    setChat(merged);
+    callbacksRef.current.onChatMetadataChanged?.(merged.id, merged);
+  };
+
+  const isPinned = !!chat && !!project?.pinnedChatIds?.includes(chat.id);
+
+  const setPinned = async (pinned: boolean) => {
+    if (!chat) return;
+    try {
+      setProject(await gremlinClient.setChatPinned(chat.id, pinned));
+    } catch (err) {
+      console.debug('[useChat] setChatPinned failed: %o', err);
+      void showAlert(
+        pinned ? 'Chat not pinned' : 'Chat not unpinned',
+        err instanceof Error ? err.message : String(err)
+      );
     }
   };
 
@@ -1537,7 +1575,9 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     overrideModel,
     updateAgentConfig,
     setActiveHook,
-    updateChatName,
+    updateChatMetadata,
+    isPinned,
+    setPinned,
     resolvePendingToolCalls,
     rollbackToMessage,
     requestSoftStop,

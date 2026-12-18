@@ -12,8 +12,8 @@ import type {
   ToolResult,
   ToolStreamEvent,
 } from '../../protocol/types';
+import { MAX_CHAT_TITLE_LENGTH } from '../../protocol/chatSearch';
 
-const MAX_TITLE_LENGTH = 200;
 const DEFAULT_LIST_COUNT = 10;
 const MAX_LIST_COUNT = 50;
 
@@ -81,7 +81,7 @@ async function* executeMetadata(
         if (!title) {
           return { content: 'Error: title cannot be empty.', isError: true };
         }
-        chatMetadata.name = title.slice(0, MAX_TITLE_LENGTH);
+        chatMetadata.name = title.slice(0, MAX_CHAT_TITLE_LENGTH);
         updates.push(`title → "${chatMetadata.name}"`);
       }
 

@@ -6,7 +6,6 @@ import { showAlert, showConfirm, showDestructiveConfirm } from '../../lib/alerts
 import { formatTokenGroup, messagePreviewLine, userMessageText } from '../../lib/messageFormatters';
 import { clearDraft, useDraftPersistence } from '../../hooks/useDraftPersistence';
 import { useFileDropZone } from '../../hooks/useFileDropZone';
-import { useImeSafeEnter } from '../../hooks/useImeSafeEnter';
 import { useStableCallback } from '../../hooks/useStableCallback';
 import { useViewOptions } from '../../hooks/useViewOptions';
 import { processAttachments } from '../../lib/attachmentProcessor';
@@ -20,18 +19,16 @@ import { canUseAgy } from '../../../shared/protocol/apiDefinition';
 import { carriesFiles, extractCarriedInjection } from '../../../shared/protocol/carriedInjection';
 import ModelSelector from '../project/ModelSelector';
 import ChatSettingsPanel from './ChatSettingsPanel';
-import Modal from '../ui/Modal';
 import VfsPathPickerModal from '../vfs/VfsPathPickerModal';
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSeparator } from '../ui/DropdownMenu';
-import Spinner from '../ui/Spinner';
 import CarriedFilesStrip from './CarriedFilesStrip';
+import ChatTitleSummaryModal from './ChatTitleSummaryModal';
 import ChatInput from './ChatInput';
 import MessageList from './MessageList';
 import type { ChatInputHandle, MessageAction, MessageListHandle } from './types';
 import MinionChatView from './MinionChatView';
 import { MinionChatOverlayContext } from './MinionChatOverlayContext';
 
-const ignoreClose = () => {};
 /** agy chats are append-only (agy can't rewind its conversation); forking still works. */
 const AGY_CHAT_ACTIONS: ReadonlySet<MessageAction> = new Set(['fork']);
 const AGY_ONLY: readonly APIType[] = ['agy'];
@@ -69,10 +66,8 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     setMinionChatStack(stack => [...stack, id]);
   }, []);
   const minionChatOverlay = useMemo(() => ({ viewMinionChat: pushMinionChat }), [pushMinionChat]);
-  const [isRenamingChat, setIsRenamingChat] = useState(false);
-  const [renameChatText, setRenameChatText] = useState('');
-  const [isSavingRename, setIsSavingRename] = useState(false);
-  const renameIme = useImeSafeEnter();
+  // The title opens the modal in edit mode, the ⋯ menu in view mode
+  const [metadataModalMode, setMetadataModalMode] = useState<'view' | 'edit' | null>(null);
   const {
     options: { disableMath },
     toggle: toggleViewOption,
@@ -192,7 +187,9 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     overrideModel,
     updateAgentConfig,
     setActiveHook,
-    updateChatName,
+    updateChatMetadata,
+    isPinned,
+    setPinned,
     resolvePendingToolCalls,
     rollbackToMessage,
     requestSoftStop,
@@ -461,33 +458,6 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     }
   };
 
-  const handleStartRename = () => {
-    setRenameChatText(chat?.name || '');
-    setIsRenamingChat(true);
-  };
-
-  const handleSaveRename = async () => {
-    if (!renameChatText.trim()) {
-      setIsRenamingChat(false);
-      return;
-    }
-
-    setIsSavingRename(true);
-    try {
-      await updateChatName(chatId, renameChatText.trim());
-      setIsRenamingChat(false);
-    } catch (err) {
-      showAlert('Rename failed', err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsSavingRename(false);
-    }
-  };
-
-  const handleCancelRename = () => {
-    setIsRenamingChat(false);
-    setRenameChatText('');
-  };
-
   const handleClose = () => {
     if (chat) {
       navigate(`/project/${chat.projectId}`);
@@ -520,17 +490,26 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
             {/* Desktop: back arrow to project */}
             <button
               onClick={handleClose}
+              aria-label="Back to project"
               className={`-ml-2 flex h-11 w-11 items-center justify-center rounded-lg transition-colors hover:bg-gray-100 ${onMenuPress ? 'hidden md:flex' : ''}`}
             >
               <span className="text-2xl text-gray-700">←</span>
             </button>
             <div className="flex min-w-0 flex-1 flex-col justify-center">
-              <button
-                onClick={handleStartRename}
-                className="text-left transition-colors hover:text-blue-600"
-              >
-                <h1 className="truncate text-lg font-semibold text-gray-900">{chat.name}</h1>
-              </button>
+              <div className="flex min-w-0 items-center gap-1">
+                {isPinned && (
+                  <span className="shrink-0 text-sm" title="Pinned">
+                    <span aria-hidden="true">📌</span>
+                    <span className="sr-only">Pinned</span>
+                  </span>
+                )}
+                <button
+                  onClick={() => setMetadataModalMode('edit')}
+                  className="min-w-0 text-left transition-colors hover:text-blue-600"
+                >
+                  <h1 className="truncate text-lg font-semibold text-gray-900">{chat.name}</h1>
+                </button>
+              </div>
               <button
                 onClick={() => setShowModelSelector(true)}
                 className="truncate text-left text-xs text-gray-600 transition-colors hover:text-blue-600"
@@ -574,6 +553,12 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
                 </DropdownMenuItem>
               )}
               <DropdownMenuSeparator />
+              <DropdownMenuItem checked={isPinned} onSelect={() => void setPinned(!isPinned)}>
+                Pin to top
+              </DropdownMenuItem>
+              <DropdownMenuItem icon="📝" onSelect={() => setMetadataModalMode('view')}>
+                Title & summary…
+              </DropdownMenuItem>
               <DropdownMenuItem icon="⚙" onSelect={() => setShowChatSettings(true)}>
                 Chat Settings
               </DropdownMenuItem>
@@ -801,49 +786,13 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           />
         )}
 
-        {/* Rename Chat Modal. A save in flight can't be called back, so the
-            backdrop and Escape wait for it like Cancel does. */}
-        <Modal
-          isOpen={isRenamingChat}
-          onClose={isSavingRename ? ignoreClose : handleCancelRename}
-          ariaLabel="Rename chat"
-        >
-          <div className="w-full rounded-xl bg-white p-6 shadow-xl">
-            <h2 className="mb-4 text-lg font-semibold text-gray-900">Rename Chat</h2>
-            <input
-              type="text"
-              value={renameChatText}
-              onChange={e => setRenameChatText(e.target.value)}
-              placeholder="Enter chat name"
-              aria-label="Chat name"
-              className="mb-4 w-full rounded-lg border border-gray-300 px-4 py-2 text-base focus:ring-2 focus:ring-blue-500 focus:outline-none"
-              onCompositionEnd={renameIme.onCompositionEnd}
-              onKeyDown={e => {
-                if (renameIme.isImeEnter(e)) return;
-                if (e.key === 'Enter' && !isSavingRename) {
-                  handleSaveRename();
-                }
-              }}
-            />
-            <div className="flex justify-end gap-3">
-              <button
-                onClick={handleCancelRename}
-                disabled={isSavingRename}
-                className="rounded-lg border border-gray-300 px-4 py-2 text-gray-700 transition-colors hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50"
-              >
-                Cancel
-              </button>
-              <button
-                onClick={handleSaveRename}
-                disabled={isSavingRename}
-                className="flex items-center gap-2 rounded-lg bg-blue-600 px-4 py-2 text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-400"
-              >
-                {isSavingRename && <Spinner size={14} colorClass="border-white" />}
-                Save
-              </button>
-            </div>
-          </div>
-        </Modal>
+        <ChatTitleSummaryModal
+          isOpen={metadataModalMode !== null}
+          chat={chat}
+          initialMode={metadataModalMode ?? 'view'}
+          onSave={(fields, unset) => updateChatMetadata(chatId, fields, unset)}
+          onClose={() => setMetadataModalMode(null)}
+        />
 
         {/* Chat settings — a full-bleed overlay, not a route: a route change
             would tear down the live loop subscription mid-edit. */}

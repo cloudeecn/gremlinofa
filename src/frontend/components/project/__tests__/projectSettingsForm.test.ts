@@ -6,6 +6,7 @@ import {
   initProjectSettingsState,
   projectSettingsReducer,
   projectToForm,
+  type ProjectSettingsForm,
   type ProjectSettingsState,
 } from '../projectSettingsForm';
 
@@ -46,6 +47,7 @@ const fullProject: Project = {
   useGptPromptCacheBreakpoints: true,
   gptCacheTtl: '12h',
   noLineNumbers: true,
+  showSendAsFileButton: true,
   cacheRoutingScope: 'chat',
   flexTierEnabled: true,
   remoteVfsUrl: 'https://vfs.example.com',
@@ -70,20 +72,50 @@ const sparseProject: Project = {
 };
 
 describe('projectToForm -> formToProjectPatch', () => {
-  it('an untouched form writes back the project values unchanged', () => {
+  const formKeys = Object.keys(projectToForm(fullProject)) as Array<keyof ProjectSettingsForm>;
+  const sparsePatch = formToProjectPatch(projectToForm(sparseProject));
+
+  it('an untouched form writes every form field back unchanged', () => {
     const patch = formToProjectPatch(projectToForm(fullProject));
+    expect(Object.keys(patch).sort()).toEqual([...formKeys].sort());
     expect({ ...fullProject, ...patch }).toEqual(fullProject);
   });
 
-  it('keeps zero values instead of treating them as empty', () => {
-    const project = { ...fullProject, temperature: 0, thinkingKeepTurns: 0, maxOutputTokens: 0 };
-    const patch = formToProjectPatch(projectToForm(project));
-    expect(patch).toMatchObject({ temperature: 0, thinkingKeepTurns: 0, maxOutputTokens: 0 });
+  it('round-trips each field on its own, so no field reads or writes another', () => {
+    const variants: Array<[key: keyof ProjectSettingsForm, value: unknown]> = [
+      ...formKeys.map(key => [key, fullProject[key]] as [keyof ProjectSettingsForm, unknown]),
+      // Zero is a value, not an empty field
+      ['temperature', 0],
+      ['thinkingKeepTurns', 0],
+      ['maxOutputTokens', 0],
+      ['reasoningBudgetTokens', 0],
+      ['reasoningSummary', 'omit'],
+      ['sendMessageMetadata', true],
+      [
+        'toolOptions',
+        {
+          javascript: {
+            engine: 'v8-jail',
+            engineAccepted: 'v8-jail|isolate,seccomp',
+            loadLib: false,
+          },
+        },
+      ],
+    ];
+    for (const [key, value] of variants) {
+      const label = `${key}: ${JSON.stringify(value)}`;
+      const patch = formToProjectPatch(projectToForm({ ...sparseProject, [key]: value }));
+      expect.soft(patch[key], label).toEqual(value);
+      const othersChanged = formKeys.filter(
+        other =>
+          other !== key && JSON.stringify(patch[other]) !== JSON.stringify(sparsePatch[other])
+      );
+      expect.soft(othersChanged, `${label}: other fields changed`).toEqual([]);
+    }
   });
 
-  it('leaves absent opt-in fields absent and writes the documented defaults', () => {
-    const patch = formToProjectPatch(projectToForm(sparseProject));
-    expect({ ...sparseProject, ...patch }).toEqual({
+  it('leaves absent opt-in fields unset and writes the documented defaults', () => {
+    expect({ ...sparseProject, ...sparsePatch }).toStrictEqual({
       ...sparseProject,
       sendMessageMetadata: false,
       metadataTimestampMode: 'disabled',
@@ -92,50 +124,24 @@ describe('projectToForm -> formToProjectPatch', () => {
       metadataIncludeCost: false,
       metadataTemplate: '{{userMessage}}',
       metadataNewContext: false,
-    });
-    // Unset rather than written as false / [] / {}.
-    for (const key of [
-      'thinkingKeepTurns',
-      'pruneThinkingBeforeApiCall',
-      'enabledTools',
-      'toolOptions',
-      'disableStream',
-      'useGptPromptCacheBreakpoints',
-      'gptCacheTtl',
-      'cacheRoutingScope',
-      'remoteVfsUrl',
-    ] as const) {
-      expect(patch[key]).toBeUndefined();
-    }
-  });
-
-  it('round-trips reasoningSummary: omit unchanged', () => {
-    const project: Project = { ...fullProject, reasoningSummary: 'omit' };
-    const patch = formToProjectPatch(projectToForm(project));
-    expect(patch.reasoningSummary).toBe('omit');
-  });
-
-  it('covers every form field', () => {
-    const form = projectToForm(fullProject);
-    expect(Object.keys(formToProjectPatch(form)).sort()).toEqual(Object.keys(form).sort());
-  });
-
-  it('carries an accepted engine record through an untouched save', () => {
-    const project: Project = {
-      ...fullProject,
-      toolOptions: {
-        javascript: {
-          engine: 'v8-jail',
-          engineAccepted: 'v8-jail|isolate,seccomp',
-          loadLib: false,
-        },
-      },
-    };
-    const patch = formToProjectPatch(projectToForm(project));
-    expect(patch.toolOptions?.javascript).toEqual({
-      engine: 'v8-jail',
-      engineAccepted: 'v8-jail|isolate,seccomp',
-      loadLib: false,
+      // Unset rather than written as false / [] / {} / a default
+      thinkingKeepTurns: undefined,
+      pruneThinkingBeforeApiCall: undefined,
+      reasoningEffort: undefined,
+      reasoningSummary: undefined,
+      verbosity: undefined,
+      enabledTools: undefined,
+      toolOptions: undefined,
+      disableStream: undefined,
+      useAnthropicOneHourCache: undefined,
+      useGptPromptCacheBreakpoints: undefined,
+      gptCacheTtl: undefined,
+      noLineNumbers: undefined,
+      showSendAsFileButton: undefined,
+      cacheRoutingScope: undefined,
+      flexTierEnabled: undefined,
+      remoteVfsUrl: undefined,
+      remoteVfsPassword: undefined,
     });
   });
 
@@ -146,39 +152,37 @@ describe('projectToForm -> formToProjectPatch', () => {
   });
 });
 
-describe('formToProjectPatch numeric text', () => {
+describe('formToProjectPatch text fields', () => {
   const form = projectToForm(fullProject);
 
-  it('maps blank fields to their empty meaning', () => {
-    const patch = formToProjectPatch({
-      ...form,
-      temperature: '',
-      thinkingKeepTurns: '',
-      maxOutputTokens: '',
-      reasoningBudgetTokens: '',
-    });
-    expect(patch).toMatchObject({
-      temperature: null,
-      thinkingKeepTurns: undefined,
-      maxOutputTokens: 1536,
-      reasoningBudgetTokens: 1024,
-    });
+  it('parses numbers by the field: decimals for temperature, whole numbers elsewhere, else the empty meaning', () => {
+    const fields = {
+      temperature: { decimals: true, empty: null },
+      thinkingKeepTurns: { decimals: false, empty: undefined },
+      maxOutputTokens: { decimals: false, empty: 1536 },
+      reasoningBudgetTokens: { decimals: false, empty: 1024 },
+    } as const;
+    for (const [field, { decimals, empty }] of Object.entries(fields)) {
+      for (const text of ['', '   ', 'abc', '0', '12', '1.5', '-1']) {
+        const asNumber = text.trim() === '' ? NaN : Number(text);
+        const expected = Number.isNaN(asNumber)
+          ? empty
+          : decimals
+            ? asNumber
+            : Math.trunc(asNumber);
+        const patch = formToProjectPatch({ ...form, [field]: text });
+        expect.soft(patch[field as keyof typeof fields], `${field} "${text}"`).toBe(expected);
+      }
+    }
   });
 
-  it('never writes NaN', () => {
-    const patch = formToProjectPatch({
-      ...form,
-      temperature: 'abc',
-      thinkingKeepTurns: 'abc',
-      maxOutputTokens: 'abc',
-      reasoningBudgetTokens: 'abc',
-    });
-    expect(patch).toMatchObject({
-      temperature: null,
-      thinkingKeepTurns: undefined,
-      maxOutputTokens: 1536,
-      reasoningBudgetTokens: 1024,
-    });
+  it('reads a stored project without token limits as the defaults', () => {
+    const legacy = { ...sparseProject } as Partial<Project>;
+    delete legacy.maxOutputTokens;
+    delete legacy.reasoningBudgetTokens;
+    const form = projectToForm(legacy as Project);
+    expect(form.maxOutputTokens).toBe('1536');
+    expect(form.reasoningBudgetTokens).toBe('1024');
   });
 
   it('trims the remote VFS URL', () => {

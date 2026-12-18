@@ -131,12 +131,13 @@ function exportDroppedOptionIds(definitions: readonly ToolOptionDefinition[]): s
 
 /**
  * Strip a project for export. Drops id, createdAt and lastUsedAt (regenerated
- * on import), every credential (`remoteVfsPassword` plus the tool options the
- * registry marks `secret`) and every accepted record (`acceptedOptionIds`,
- * such as the javascript tool's `engineAccepted`). Bundles are plain JSON that
- * get shared around, so the importer re-enters passwords and accepts sandbox
- * layers in project settings. Import still accepts a bundle that carries
- * passwords; it drops accepted records whatever the bundle holds.
+ * on import), `pinnedChatIds` (a bundle carries no chats), every credential
+ * (`remoteVfsPassword` plus the tool options the registry marks `secret`) and
+ * every accepted record (`acceptedOptionIds`, such as the javascript tool's
+ * `engineAccepted`). Bundles are plain JSON that get shared around, so the
+ * importer re-enters passwords and accepts sandbox layers in project settings.
+ * Import still accepts a bundle that carries passwords; it drops accepted
+ * records whatever the bundle holds.
  */
 export function stripProjectForExport(
   project: Project,
@@ -154,6 +155,7 @@ export function stripProjectForExport(
     id: _id,
     createdAt: _ca,
     lastUsedAt: _lu,
+    pinnedChatIds: _pinnedChatIds,
     remoteVfsPassword: _remoteVfsPassword,
     ...rest
   } = serialized;
@@ -374,7 +376,11 @@ export async function runProjectImport(
       err instanceof Error ? err.message : 'Invalid bundle'
     );
   }
-  const bundleProject = bundle.project as Record<string, unknown>;
+  // The bundle's chats never come along, so neither do pins of them.
+  const { pinnedChatIds: _pinnedChatIds, ...bundleProject } = bundle.project as Record<
+    string,
+    unknown
+  >;
   const { toolOptions } = bundleProject;
 
   const projectId = generateUniqueId('proj');

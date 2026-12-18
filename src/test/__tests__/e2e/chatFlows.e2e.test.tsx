@@ -121,9 +121,10 @@ describe('End-to-End UI + Worker + Engine + Storage Flows', () => {
     fireEvent.click(screen.getByText('←'));
     await waitForFast(() => {
       expect(document.body.textContent).toContain('2 msgs');
-      expect(document.body.textContent).toContain('Recent Chats');
+      const headings = Array.from(document.querySelectorAll('h2'), h => h.textContent);
+      expect(headings).toContain('Recent');
     });
-    expect(screen.getByText('Recent Chats')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Recent' })).toBeInTheDocument();
     expect(screen.getByText('Plan our weekend trip')).toBeInTheDocument();
     expect(screen.getByText(/2 msgs/)).toBeInTheDocument();
 

@@ -51,6 +51,7 @@ export interface ProjectSettingsForm {
   useGptPromptCacheBreakpoints: boolean;
   gptCacheTtl: GptCacheTtl | undefined;
   noLineNumbers: boolean;
+  showSendAsFileButton: boolean;
   cacheRoutingScope: 'project' | 'chat';
   flexTierEnabled: boolean;
   remoteVfsUrl: string;
@@ -94,6 +95,7 @@ export function projectToForm(project: Project): ProjectSettingsForm {
     useGptPromptCacheBreakpoints: project.useGptPromptCacheBreakpoints || false,
     gptCacheTtl: project.gptCacheTtl,
     noLineNumbers: project.noLineNumbers || false,
+    showSendAsFileButton: project.showSendAsFileButton || false,
     cacheRoutingScope: project.cacheRoutingScope ?? 'project',
     flexTierEnabled: project.flexTierEnabled || false,
     remoteVfsUrl: project.remoteVfsUrl || '',
@@ -149,6 +151,7 @@ export function formToProjectPatch(
     useGptPromptCacheBreakpoints: form.useGptPromptCacheBreakpoints || undefined,
     gptCacheTtl: form.gptCacheTtl,
     noLineNumbers: form.noLineNumbers || undefined,
+    showSendAsFileButton: form.showSendAsFileButton || undefined,
     cacheRoutingScope: form.cacheRoutingScope === 'chat' ? 'chat' : undefined,
     flexTierEnabled: form.flexTierEnabled || undefined,
     remoteVfsUrl: serverMode ? undefined : form.remoteVfsUrl.trim() || undefined,

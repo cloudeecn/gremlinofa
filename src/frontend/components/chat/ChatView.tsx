@@ -16,6 +16,7 @@ import { attachmentByteSize, MAX_ATTACHMENTS } from '../../../shared/protocol/at
 import { hasChatAgentOverrides } from '../../../shared/protocol/types';
 import type { APIType, CarriedInjection, MessageAttachment } from '../../../shared/protocol/types';
 import { canUseAgy } from '../../../shared/protocol/apiDefinition';
+import { getManagedLoopFollowUpLock } from '../../../shared/engine/lib/managedLoopRewind';
 import { carriesFiles, extractCarriedInjection } from '../../../shared/protocol/carriedInjection';
 import ModelSelector from '../project/ModelSelector';
 import ChatSettingsPanel from './ChatSettingsPanel';
@@ -25,12 +26,12 @@ import CarriedFilesStrip from './CarriedFilesStrip';
 import ChatTitleSummaryModal from './ChatTitleSummaryModal';
 import ChatInput from './ChatInput';
 import MessageList from './MessageList';
+import ManagedLoopTailBanner from './ManagedLoopTailBanner';
+import { agyMessageActions } from './messageActions';
 import type { ChatInputHandle, MessageAction, MessageListHandle } from './types';
 import MinionChatView from './MinionChatView';
 import { MinionChatOverlayContext } from './MinionChatOverlayContext';
 
-/** agy chats are append-only (agy can't rewind its conversation); forking still works. */
-const AGY_CHAT_ACTIONS: ReadonlySet<MessageAction> = new Set(['fork']);
 const AGY_ONLY: readonly APIType[] = ['agy'];
 
 interface ChatViewProps {
@@ -183,6 +184,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     sendMessage,
     sendEditedMessage,
     editMessage,
+    rollbackBeforeMessage,
     forkChat,
     overrideModel,
     updateAgentConfig,
@@ -199,6 +201,34 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     chatId: chatId,
     callbacks,
   });
+
+  // Keyed on the lineage fields, not `chat`: every chat_updated during a
+  // stream replaces that object, and a new map would re-render every bubble
+  const agySessionId = chat?.agySessionId;
+  const agyForkFromSessionId = chat?.agyForkFromSessionId;
+  const activeHook = chat?.activeHook;
+  const actionsByMessageId = useMemo(
+    () => agyMessageActions({ agySessionId, agyForkFromSessionId }, messages, 'chat'),
+    [agySessionId, agyForkFromSessionId, messages]
+  );
+
+  // claude-agent / agy refuse a plain follow-up after a stopped, failed or
+  // unanswered turn. Derived here rather than pushed by the backend, so a
+  // model switch updates it at once.
+  const apiType = apiDefinitions.find(d => d.id === currentApiDefId)?.apiType;
+  const tailLock = useMemo(
+    () =>
+      getManagedLoopFollowUpLock(
+        apiType,
+        { agySessionId, agyForkFromSessionId, activeHook },
+        messages
+      ),
+    [apiType, agySessionId, agyForkFromSessionId, activeHook, messages]
+  );
+  // A running loop's tail is the message it is answering
+  const managedLoopLock = !snapshotLoading && loopPhase === 'idle' ? tailLock : null;
+  const showIncompleteTailBanner =
+    !managedLoopLock && !snapshotLoading && isLockedByIncompleteTail && messages.length > 0;
 
   // Handle message actions. Stable identity so MessageList/MessageBubble memo holds
   // while the handler still sees the latest messages and useChat commands.
@@ -222,7 +252,14 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           // protect list from the forked-at message's stamp, same as the clone.
           return;
         }
-        const forkedChat = await forkChat(chatId, messageId);
+        // The backend refuses (CHAT_BUSY) to fork an agy chat mid-turn
+        let forkedChat: { id: string } | null;
+        try {
+          forkedChat = await forkChat(chatId, messageId);
+        } catch (err) {
+          void showAlert('Fork failed', err instanceof Error ? err.message : String(err));
+          return;
+        }
         if (forkedChat) {
           navigate(`/chat/${forkedChat.id}`);
         }
@@ -416,6 +453,15 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
     resolvePendingToolsFromBanner('continue')
   );
   const handleContinueAfterToolStop = useStableCallback(() => continueAfterToolStop());
+
+  const handleRollBackBeforeLockedMessage = async (messageId: string) => {
+    const confirmed = await showDestructiveConfirm(
+      'Roll Back',
+      'This will delete your last message and everything after it.',
+      'Roll Back'
+    );
+    if (confirmed) await rollbackBeforeMessage(chatId, messageId);
+  };
 
   const handleModelSelect = async (apiDefId: string | null, modelId: string | null) => {
     try {
@@ -657,16 +703,33 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           currentApiDefId={currentApiDefId}
           currentModelId={currentModelId}
           isClaudeAgentChat={!!chat?.claudeAgentSessionId}
-          actions={chat?.agySessionId || chat?.agyForkFromSessionId ? AGY_CHAT_ACTIONS : undefined}
+          actionsByMessageId={actionsByMessageId}
           pendingToolCount={unresolvedToolCalls?.length}
           onPendingToolReject={handlePendingToolReject}
           onPendingToolAccept={handlePendingToolAccept}
-          suspendedAfterTools={showContinueBanner}
+          // The managed-loop banner below carries Continue for an unanswered tail
+          suspendedAfterTools={showContinueBanner && !managedLoopLock}
           onContinueAfterToolStop={handleContinueAfterToolStop}
           disableMath={disableMath}
           dummyHookStatus={dummyHookStatus}
           snapshotLoading={snapshotLoading}
         />
+
+        {/* Managed-loop tail banner. Replaces the incomplete-tail banner on
+            claude-agent / agy chats; hidden while an edit is open, since
+            sending the edit resolves it. */}
+        {managedLoopLock && !editing && (
+          <ManagedLoopTailBanner
+            kind={managedLoopLock.kind}
+            onEdit={() => void handleMessageAction('edit', managedLoopLock.humanMessageId)}
+            onRollBack={() =>
+              void handleRollBackBeforeLockedMessage(managedLoopLock.humanMessageId)
+            }
+            onContinue={
+              managedLoopLock.kind === 'unanswered' ? handleContinueAfterToolStop : undefined
+            }
+          />
+        )}
 
         {/* Incomplete tail banner — chat is locked from continuation until
             the user resolves the partial assistant message left behind by a
@@ -674,7 +737,7 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
             context-menu / message-list flows: Delete removes the incomplete
             message; Roll Back to Last Checkpoint removes everything past the
             last checkpoint. */}
-        {!snapshotLoading && isLockedByIncompleteTail && messages.length > 0 && (
+        {showIncompleteTailBanner && (
           <div className="border-t border-yellow-300 bg-yellow-50 px-4 py-3 text-sm text-yellow-900">
             <div className="mb-2 font-medium">Last message was aborted.</div>
             <div className="mb-3 text-xs text-yellow-800">
@@ -757,7 +820,11 @@ export default function ChatView({ chatId, onMenuPress }: ChatViewProps) {
           onChange={setInputMessage}
           onSend={handleSendMessage}
           // Sending an edit truncates the locked tail first, so it may go through
-          sendDisabled={isLoading || snapshotLoading || (isLockedByIncompleteTail && !editing)}
+          sendDisabled={
+            isLoading ||
+            snapshotLoading ||
+            ((isLockedByIncompleteTail || !!managedLoopLock) && !editing)
+          }
           attachments={attachments}
           onFilesAdded={handleFilesAdded}
           onRemoveAttachment={handleRemoveAttachment}

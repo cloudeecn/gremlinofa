@@ -96,12 +96,15 @@ describe.each<DbLayout>(['server', 'storage-backend'])(
         'chat_a',
         'chat_b',
       ]);
+      // minion_1a hangs off minion_1, not off a chat
       expect(readLines(path.join(outDir, 'minion_chats.jsonl')).map(chat => chat.id)).toEqual([
         'minion_1',
+        'minion_1a',
       ]);
       expect(fs.readdirSync(path.join(outDir, 'messages')).sort()).toEqual([
         'chat_a.jsonl',
         'minion_1.jsonl',
+        'minion_1a.jsonl',
       ]);
       const chatMessages = readLines(path.join(outDir, 'messages', 'chat_a.jsonl'));
       expect(chatMessages.map(message => message.id)).toEqual(['msg_a1', 'msg_a2']);
@@ -109,11 +112,14 @@ describe.each<DbLayout>(['server', 'storage-backend'])(
       expect(readLines(path.join(outDir, 'messages', 'minion_1.jsonl'))[0].content.content).toBe(
         'minion says hi'
       );
+      expect(readLines(path.join(outDir, 'messages', 'minion_1a.jsonl'))[0].content.content).toBe(
+        'nested minion says hi'
+      );
       expect(summary).toMatchObject({
         projectName: 'Main Project',
         chats: 2,
-        minionChats: 1,
-        messages: 3,
+        minionChats: 2,
+        messages: 4,
         attachments: 1,
         apiDefinitions: 0,
       });
@@ -190,8 +196,8 @@ describe.each<DbLayout>(['server', 'storage-backend'])(
       expect(idsByTable).toEqual({
         projects: [PROJECT_ID],
         chats: ['chat_a', 'chat_b'],
-        minion_chats: ['minion_1'],
-        messages: ['msg_a1', 'msg_a2', 'msg_m1'],
+        minion_chats: ['minion_1', 'minion_1a'],
+        messages: ['msg_a1', 'msg_a2', 'msg_m1', 'msg_m1a'],
         attachments: ['att_1'],
         vfs_meta: [`vfs_meta_${PROJECT_ID}`],
         vfs_files: [
@@ -214,7 +220,8 @@ describe.each<DbLayout>(['server', 'storage-backend'])(
         fixture.encryption
       );
       expect(imported.errors).toEqual([]);
-      expect(imported.imported).toBe(17);
+      expect(imported.imported).toBe(19);
+      expect(await target.query(Tables.MINION_CHATS, { parentId: 'minion_1' })).toHaveLength(1);
       const message = await target.get(Tables.MESSAGES, 'msg_a1');
       expect(
         JSON.parse(await fixture.encryption.decryptWithDecompression(message!.encryptedData))

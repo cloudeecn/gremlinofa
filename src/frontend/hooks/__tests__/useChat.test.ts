@@ -1,6 +1,6 @@
 import { renderHook, act } from '@testing-library/react';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { useChat } from '../useChat';
+import { useChat, type UseChatReturn } from '../useChat';
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
 import * as alerts from '../../lib/alerts';
 import { ProtocolError } from '../../../shared/protocol/protocolError';
@@ -10,6 +10,7 @@ import type {
   Project,
   Message,
   APIDefinition,
+  APIType,
   ToolUseBlock,
 } from '../../../shared/protocol/types';
 import type { LoopEvent } from '../../../shared/protocol/protocol';
@@ -200,10 +201,11 @@ describe('useChat', () => {
 
   /** Drive the standard "snapshot" sequence so the hook lands in the loaded state. */
   function emitInitialSnapshot(
-    messages: Message<unknown>[] = [mockUserMessage, mockAssistantMessage]
+    messages: Message<unknown>[] = [mockUserMessage, mockAssistantMessage],
+    chat: Chat = mockChat
   ) {
     if (!activeSession) throw new Error('no active session');
-    activeSession.fireEvent({ type: 'chat_updated', chat: mockChat });
+    activeSession.fireEvent({ type: 'chat_updated', chat });
     for (const msg of messages) {
       activeSession.fireEvent({ type: 'message_created', message: msg });
     }
@@ -223,6 +225,7 @@ describe('useChat', () => {
     vi.mocked(gremlinClient.saveChat).mockResolvedValue(undefined);
     vi.mocked(gremlinClient.saveMessage).mockResolvedValue(undefined);
     vi.mocked(gremlinClient.deleteMessageAndAfter).mockResolvedValue(undefined);
+    vi.mocked(gremlinClient.patchChat).mockResolvedValue(mockChat);
     vi.mocked(gremlinClient.cloneChat).mockResolvedValue({
       newChatId: 'chat_forked',
     });
@@ -474,146 +477,6 @@ describe('useChat', () => {
     });
   });
 
-  describe('updateAgentConfig', () => {
-    const mount = async () => {
-      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await flush();
-      expect(hook.result.current.chat).toBeTruthy();
-      return hook;
-    };
-
-    it('patches the layer and adopts the backend’s merged row', async () => {
-      // `chat_updated` overwrites `chat` wholesale from the backend, so an
-      // optimistic-only write can flicker back during a live loop. Adopting
-      // the merged return is what closes that race.
-      const merged = { ...mockChat, agentConfig: { temperature: 0.2 }, name: 'Renamed elsewhere' };
-      vi.mocked(gremlinClient.patchChat).mockResolvedValue(merged as never);
-
-      const { result } = await mount();
-      await act(async () => {
-        await result.current.updateAgentConfig({ temperature: 0.2 });
-      });
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        { agentConfig: { temperature: 0.2 } },
-        { touch: true }
-      );
-      expect(result.current.chat?.agentConfig).toEqual({ temperature: 0.2 });
-      // The merged row won, not the optimistic one.
-      expect(result.current.chat?.name).toBe('Renamed elsewhere');
-    });
-
-    it('rolls the layer back and rejects when the patch fails', async () => {
-      vi.mocked(gremlinClient.patchChat).mockRejectedValueOnce(new Error('offline'));
-
-      const { result } = await mount();
-      await act(async () => {
-        await expect(result.current.updateAgentConfig({ temperature: 0.2 })).rejects.toThrow(
-          'offline'
-        );
-      });
-
-      expect(result.current.chat?.agentConfig).toBeUndefined();
-    });
-
-    it('clears the layer through unset, not an undefined field', async () => {
-      // The JSON wire drops undefined-valued keys, so `{ agentConfig: undefined }`
-      // would be a silent no-op patch instead of a clear.
-      const merged = { ...mockChat };
-      vi.mocked(gremlinClient.patchChat).mockResolvedValue(merged as never);
-
-      const { result } = await mount();
-      await act(async () => {
-        await result.current.updateAgentConfig(undefined);
-      });
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        {},
-        { touch: true, unset: ['agentConfig'] }
-      );
-      expect(result.current.chat?.agentConfig).toBeUndefined();
-    });
-
-    it('does not resurrect a cleared layer on a later chat_updated', async () => {
-      vi.mocked(gremlinClient.patchChat).mockResolvedValue({ ...mockChat } as never);
-      const { result } = await mount();
-      await act(async () => {
-        await result.current.updateAgentConfig(undefined);
-      });
-
-      act(() => {
-        activeSession?.fireEvent({
-          type: 'chat_updated',
-          chat: { ...mockChat, agentConfig: undefined },
-        } as never);
-      });
-
-      expect(result.current.chat?.agentConfig).toBeUndefined();
-    });
-
-    it('exposes the project so the panel has something to inherit from', async () => {
-      const { result } = await mount();
-      expect(result.current.project?.id).toBe('proj_123');
-    });
-  });
-
-  describe('setActiveHook', () => {
-    const mount = async () => {
-      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await flush();
-      expect(hook.result.current.chat).toBeTruthy();
-      return hook;
-    };
-
-    it('attaches a hook by name and adopts the merged row', async () => {
-      vi.mocked(gremlinClient.patchChat).mockResolvedValue({
-        ...mockChat,
-        activeHook: 'example',
-      } as never);
-
-      const { result } = await mount();
-      await act(async () => {
-        await result.current.setActiveHook('example');
-      });
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        { activeHook: 'example' },
-        { touch: true }
-      );
-      expect(result.current.chat?.activeHook).toBe('example');
-    });
-
-    it('detaches through unset', async () => {
-      vi.mocked(gremlinClient.patchChat).mockResolvedValue({ ...mockChat } as never);
-
-      const { result } = await mount();
-      await act(async () => {
-        await result.current.setActiveHook(null);
-      });
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        {},
-        { touch: true, unset: ['activeHook'] }
-      );
-      expect(result.current.chat?.activeHook).toBeUndefined();
-    });
-
-    it('rolls back and rejects when the patch fails', async () => {
-      vi.mocked(gremlinClient.patchChat).mockRejectedValueOnce(new Error('offline'));
-
-      const { result } = await mount();
-      await act(async () => {
-        await expect(result.current.setActiveHook('example')).rejects.toThrow('offline');
-      });
-
-      expect(result.current.chat?.activeHook).toBeUndefined();
-    });
-  });
-
   describe('sendMessage', () => {
     it('delegates to GremlinSession.send and transitions loopPhase to pending', async () => {
       const { result } = renderHook(() =>
@@ -696,589 +559,953 @@ describe('useChat', () => {
 
       expect(activeSession?.send).not.toHaveBeenCalled();
     });
+  });
 
-    it('refuses to send when the chat is locked by an incomplete tail', async () => {
-      const incompleteAssistant: Message<unknown> = {
-        ...mockAssistantMessage,
-        id: 'msg_assistant_partial',
-        incomplete: true,
+  // ==========================================================================
+  // Edits, rollbacks and forks
+  //
+  // Every cut goes through one path: delete the message and everything after
+  // it, then patch the context-window figure plus the provider's rewind. The
+  // tests below drive histories through the hook and compare what reaches the
+  // backend with an oracle written from the rewind rules, per provider.
+  // ==========================================================================
+
+  describe('edits, rollbacks and forks', () => {
+    type AssistantTurn = {
+      id: string;
+      role: 'assistant';
+      /** The provider's turn id: agy's messageId, claude-agent's SDK uuid. */
+      stamp?: string;
+      /** claude-agent's owning session; absent on turns stamped before sessions were. */
+      session?: string;
+      /** A turn the provider didn't finish: an error reply, or the hard-abort partial. */
+      failed?: 'error' | 'incomplete';
+      contextWindowUsage?: number;
+    };
+    /** A provider-neutral transcript turn; each provider stamps it its own way. */
+    type Turn = { id: string; role: 'user'; text?: string } | AssistantTurn;
+
+    interface RewindProvider {
+      name: string;
+      modelFamily: APIType;
+      /** A row on this provider with a live session named `sessionId`. */
+      live(row: Chat, sessionId: string): Chat;
+      stampMetadata(turn: AssistantTurn): Message<unknown>['metadata'];
+      /**
+       * The provider's rule for rewinding `row` to keep only `kept`: the
+       * fields a rewind writes and the ones it clears.
+       */
+      rewind(row: Chat, kept: Turn[]): { fields: Partial<Chat>; unset: (keyof Chat)[] };
+    }
+
+    const isAssistant = (turn: Turn): turn is AssistantTurn => turn.role === 'assistant';
+    /** Failed turns are never anchors; unstamped ones can't be resumed after. */
+    const lastAnchor = (kept: Turn[]) =>
+      kept.filter(isAssistant).findLast(turn => turn.stamp && !turn.failed);
+    const noRewind = { fields: {}, unset: [] };
+    const SESSION_FIELDS = [
+      'agySessionId',
+      'agyForkFromSessionId',
+      'agyForkFromMessageId',
+      'claudeAgentSessionId',
+      'claudeAgentResumeAt',
+    ] as const;
+    const withoutSessions = (row: Chat): Chat => {
+      const bare = { ...row };
+      for (const key of SESSION_FIELDS) delete bare[key];
+      return bare;
+    };
+
+    const agy: RewindProvider = {
+      name: 'agy',
+      modelFamily: 'agy',
+      live: (row, sessionId) => ({ ...withoutSessions(row), agySessionId: sessionId }),
+      stampMetadata: turn => (turn.stamp ? { agyMessageId: turn.stamp } : undefined),
+      rewind(row, kept) {
+        // Stamps pair with the live session, or with the pending fork's source
+        const current = row.agySessionId ?? row.agyForkFromSessionId;
+        if (!current) return noRewind;
+        const anchor = lastAnchor(kept);
+        // A kept finished turn without a stamp: the fork would drop it from
+        // agy's context while the transcript still shows it
+        const afterAnchor = anchor ? kept.slice(kept.indexOf(anchor) + 1) : kept;
+        if (afterAnchor.some(turn => isAssistant(turn) && !turn.stamp && !turn.failed)) {
+          return noRewind;
+        }
+        return {
+          fields: { agyForkFromSessionId: current, agyForkFromMessageId: anchor?.stamp ?? null },
+          unset: ['agySessionId'],
+        };
+      },
+    };
+
+    const claudeAgent: RewindProvider = {
+      name: 'claude-agent',
+      modelFamily: 'anthropic',
+      live: (row, sessionId) => ({ ...withoutSessions(row), claudeAgentSessionId: sessionId }),
+      stampMetadata: turn =>
+        turn.stamp
+          ? {
+              claudeAgentMessageUuid: turn.stamp,
+              ...(turn.session ? { claudeAgentSessionId: turn.session } : {}),
+            }
+          : undefined,
+      rewind(row, kept) {
+        if (!row.claudeAgentSessionId) return noRewind;
+        const anchor = lastAnchor(kept);
+        // Nothing to resume: the next send opens a fresh session
+        if (!anchor) return { fields: {}, unset: ['claudeAgentResumeAt', 'claudeAgentSessionId'] };
+        return {
+          fields: {
+            claudeAgentResumeAt: anchor.stamp,
+            ...(anchor.session ? { claudeAgentSessionId: anchor.session } : {}),
+          },
+          unset: [],
+        };
+      },
+    };
+
+    const plain: RewindProvider = {
+      name: 'chatgpt',
+      modelFamily: 'chatgpt',
+      live: row => withoutSessions(row),
+      stampMetadata: () => undefined,
+      rewind: () => noRewind,
+    };
+
+    const toMessage = (provider: RewindProvider, turn: Turn): Message<unknown> => {
+      const timestamp = new Date('2024-01-01');
+      if (!isAssistant(turn)) {
+        return {
+          id: turn.id,
+          role: 'user',
+          content: { type: 'text', content: turn.text ?? `text of ${turn.id}` },
+          timestamp,
+        };
+      }
+      const stopReason = turn.failed && turn.failed !== 'incomplete' ? turn.failed : undefined;
+      return {
+        id: turn.id,
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: `reply ${turn.id}`,
+          modelFamily: provider.modelFamily,
+          ...(stopReason ? { stopReason } : {}),
+        },
+        timestamp,
+        ...(turn.failed === 'incomplete' ? { incomplete: true } : {}),
+        metadata: {
+          ...(turn.contextWindowUsage !== undefined
+            ? { contextWindowUsage: turn.contextWindowUsage }
+            : {}),
+          ...provider.stampMetadata(turn),
+        },
       };
+    };
 
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+    /** The figure a cut leaves: the newest kept assistant's usage, else 0. */
+    const contextAfter = (kept: Turn[]) =>
+      kept.filter(isAssistant).findLast(turn => turn.contextWindowUsage !== undefined)
+        ?.contextWindowUsage ?? 0;
+
+    /** `row` after the backend applies a cut's patch. */
+    const patched = (row: Chat, fields: Partial<Chat>, unset: (keyof Chat)[]): Chat => {
+      const next: Chat = { ...row, ...fields };
+      for (const key of unset) delete next[key];
+      return next;
+    };
+
+    const sessionState = (chat: Chat | null) =>
+      Object.fromEntries(
+        [...SESSION_FIELDS, 'contextWindowUsage' as const]
+          .filter(key => chat?.[key] !== undefined)
+          .map(key => [key, chat![key]])
       );
 
-      await flush();
-      expect(result.current.chat).toBeTruthy();
+    /** The calls a cut of `history` at `cut` makes, in order. */
+    function expectedCut(provider: RewindProvider, row: Chat, history: Turn[], cut: number) {
+      const kept = history.slice(0, cut);
+      const { fields, unset } = provider.rewind(row, kept);
+      return {
+        calls: [
+          ['deleteMessageAndAfter', 'chat_123', history[cut].id],
+          [
+            'patchChat',
+            'chat_123',
+            { contextWindowUsage: contextAfter(kept), ...fields },
+            { touch: true, unset: [...unset].sort() },
+          ],
+        ],
+        row: patched(row, { contextWindowUsage: contextAfter(kept), ...fields }, unset),
+      };
+    }
 
-      act(() => {
-        emitInitialSnapshot([mockUserMessage, incompleteAssistant]);
-        // Phase 1.7: backend pushes the lock state via lock_state_changed
-        // immediately before snapshot_complete. Tests drive it explicitly.
-        activeSession!.fireEvent({ type: 'lock_state_changed', locked: true });
+    /**
+     * Records every backend call the hook makes, in order, and fails the next
+     * call of a method on request (after recording it).
+     */
+    function recordBackend() {
+      const calls: unknown[][] = [];
+      const failures = new Map<string, Error>();
+      const record = (method: string, args: unknown[]) => {
+        calls.push([method, ...args]);
+        const err = failures.get(method);
+        failures.delete(method);
+        if (err) throw err;
+      };
+      vi.mocked(gremlinClient.deleteMessageAndAfter).mockImplementation(async (...args) =>
+        record('deleteMessageAndAfter', args)
+      );
+      // The order of the unset keys means nothing on the wire
+      vi.mocked(gremlinClient.patchChat).mockImplementation(async (chatId, fields, opts) => {
+        record('patchChat', [
+          chatId,
+          fields,
+          opts && { ...opts, unset: [...(opts.unset ?? [])].sort() },
+        ]);
+        return { ...mockChat, ...fields };
       });
+      vi.mocked(gremlinClient.cloneChat).mockImplementation(async (...args) => {
+        record('cloneChat', args);
+        return { newChatId: 'chat_forked' };
+      });
+      activeSession!.send.mockImplementation(async (...args: unknown[]) => record('send', args));
+      return {
+        failNext(method: string, err: Error) {
+          failures.set(method, err);
+        },
+        /** The calls since the last take. */
+        take: () => calls.splice(0),
+      };
+    }
 
-      expect(result.current.isLockedByIncompleteTail).toBe(true);
+    async function mountOn(row: Chat, messages: Message<unknown>[]) {
+      vi.mocked(gremlinClient.getChat).mockResolvedValue(row);
+      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
+      await flush();
+      act(() => emitInitialSnapshot(messages, row));
+      return { ...hook, backend: recordBackend() };
+    }
 
-      expect(await result.current.sendMessage('chat_123', 'Test')).toBe(false);
+    /** Bring the hook back to the backend's state, the way a reconnect replay does. */
+    function replay(row: Chat, messages: Message<unknown>[]) {
+      act(() => {
+        activeSession!.fireEvent({ type: 'reconnect_start' });
+        emitInitialSnapshot(messages, row);
+      });
+    }
 
-      expect(activeSession?.send).not.toHaveBeenCalled();
-      expect(alerts.showAlert).toHaveBeenCalledWith(
+    type Hook = { current: UseChatReturn };
+    /** The four ways to cut, each aimed at the cut index it produces. */
+    const cutOps: {
+      name: string;
+      appliesAt: (history: Turn[], cut: number) => boolean;
+      run: (hook: Hook, history: Turn[], cut: number) => Promise<unknown>;
+      /** Sends the edited text once the cut lands. */
+      sends?: string;
+      failureTitle: string;
+    }[] = [
+      {
+        name: 'edit',
+        appliesAt: () => true,
+        run: (hook, history, cut) => hook.current.editMessage('chat_123', history[cut].id, ''),
+        failureTitle: 'Edit failed',
+      },
+      {
+        name: 'roll back to before',
+        appliesAt: () => true,
+        run: (hook, history, cut) =>
+          hook.current.rollbackBeforeMessage('chat_123', history[cut].id),
+        failureTitle: 'Roll back failed',
+      },
+      {
+        name: 'roll back to the message before',
+        appliesAt: (_history, cut) => cut > 0,
+        run: (hook, history, cut) =>
+          hook.current.rollbackToMessage('chat_123', history[cut - 1].id),
+        failureTitle: 'Roll back failed',
+      },
+      {
+        name: 'edit and send',
+        appliesAt: (history, cut) => history[cut].role === 'user',
+        run: (hook, history, cut) =>
+          hook.current.sendEditedMessage('chat_123', history[cut].id, 'edited text'),
+        sends: 'edited text',
+        failureTitle: 'Edit failed',
+      },
+    ];
+
+    /**
+     * Every rewind case in one transcript: an unstamped turn (agy's legacy
+     * block; claude-agent skips it), a turn stamped before claude-agent
+     * stamped sessions, a failed stamped turn, and an unanswered user tail.
+     */
+    const history: Turn[] = [
+      { id: 'u1', role: 'user' },
+      { id: 'a1', role: 'assistant', contextWindowUsage: 40 },
+      { id: 'u2', role: 'user' },
+      { id: 'a2', role: 'assistant', stamp: 's2', contextWindowUsage: 100 },
+      { id: 'u3', role: 'user' },
+      {
+        id: 'a3',
+        role: 'assistant',
+        stamp: 's3',
+        session: 'sess-B',
+        failed: 'error',
+        contextWindowUsage: 130,
+      },
+      { id: 'u4', role: 'user' },
+      { id: 'a4', role: 'assistant', stamp: 's4', session: 'sess-B', contextWindowUsage: 150 },
+      { id: 'u5', role: 'user' },
+    ];
+    const ids = (turns: { id: string }[]) => turns.map(turn => turn.id);
+
+    // The way to cut only picks the index, the same on every provider, so every
+    // way runs on agy; the other providers roll back to before each message
+    const rollBackBefore = cutOps[1];
+    it.each([
+      { provider: agy, ops: cutOps },
+      { provider: claudeAgent, ops: [rollBackBefore] },
+      { provider: plain, ops: [rollBackBefore] },
+    ])(
+      '$provider.name: cutting back one message at a time deletes, then patches the rewind its rule gives',
+      async ({ provider, ops }) => {
+        const live = provider.live(mockChat, `${provider.name}-1`);
+        const messages = history.map(turn => toMessage(provider, turn));
+        const { result, backend } = await mountOn(live, messages);
+
+        for (const op of ops) {
+          // Newest first, each cut on the transcript and row the last one left
+          let row = live;
+          replay(row, messages);
+          backend.take();
+          for (let cut = history.length - 1; cut >= 0; cut--) {
+            if (!op.appliesAt(history, cut)) continue;
+            const label = `${provider.name}: ${op.name}, cut at ${history[cut].id}`;
+            const expected = expectedCut(provider, row, history, cut);
+            mockCallbacks.onChatMetadataChanged.mockClear();
+            mockCallbacks.onMessagesRemovedOnAndAfter.mockClear();
+
+            let outcome: unknown;
+            await act(async () => {
+              outcome = await op.run(result, history, cut);
+            });
+
+            expect
+              .soft(backend.take(), label)
+              .toEqual([
+                ...expected.calls,
+                ...(op.sends
+                  ? [['send', op.sends, undefined, undefined, { afterEdit: true }]]
+                  : []),
+              ]);
+            expect.soft(ids(result.current.messages), label).toEqual(ids(history.slice(0, cut)));
+            expect
+              .soft(sessionState(result.current.chat), label)
+              .toEqual(sessionState(expected.row));
+            expect
+              .soft(mockCallbacks.onMessagesRemovedOnAndAfter, label)
+              .toHaveBeenLastCalledWith('chat_123', history[cut].id);
+            // The chat list hears about the cut row before the backend answers
+            const [notifiedId, notified] = mockCallbacks.onChatMetadataChanged.mock.lastCall ?? [];
+            expect.soft(notifiedId, label).toBe('chat_123');
+            expect.soft(sessionState(notified ?? null), label).toEqual(sessionState(expected.row));
+            if (op.sends) {
+              expect.soft(outcome, label).toBe('sent');
+              expect.soft(result.current.loopPhase, label).toBe('pending');
+            }
+
+            // The backend echoes the patched row, and the loop an edit started ends
+            row = expected.row;
+            act(() => {
+              activeSession!.fireEvent({ type: 'chat_updated', chat: row });
+              if (op.sends) {
+                activeSession!.fireEvent({
+                  type: 'loop_ended',
+                  loopId: 'edit',
+                  status: 'complete',
+                });
+              }
+            });
+          }
+        }
+      }
+    );
+
+    it.each([
+      // agy can't fork past an unstamped turn, so the session stays as it was before stamping
+      { provider: agy, after: { agySessionId: 'agy-1', contextWindowUsage: 40 } },
+      // claude-agent has nothing to resume at and opens a fresh session
+      { provider: claudeAgent, after: { contextWindowUsage: 40 } },
+    ])(
+      '$provider.name: deleting the aborted tail of a chat from before turns were stamped',
+      async ({ provider, after }) => {
+        const turns: Turn[] = [
+          { id: 'u1', role: 'user' },
+          { id: 'a1', role: 'assistant', contextWindowUsage: 40 },
+          { id: 'u2', role: 'user' },
+          { id: 'a2', role: 'assistant', failed: 'incomplete' },
+        ];
+        const row = provider.live(mockChat, `${provider.name}-1`);
+        const { result, backend } = await mountOn(
+          row,
+          turns.map(turn => toMessage(provider, turn))
+        );
+
+        // The incomplete-tail banner's Delete Message
+        await act(() => result.current.editMessage('chat_123', 'a2', ''));
+
+        const expected = expectedCut(provider, row, turns, 3);
+        expect(backend.take()).toEqual(expected.calls);
+        expect(sessionState(result.current.chat)).toEqual(after);
+        expect(sessionState(expected.row)).toEqual(after);
+      }
+    );
+
+    it('a refused delete puts everything back; a refused rewind keeps the cut and sends nothing', async () => {
+      const cut = history.findIndex(turn => turn.id === 'u4');
+      const kept = history.slice(0, cut);
+      const { result, backend } = await mountOn(mockChat, []);
+      // Only a refused patch depends on whether the chat has a rewind to lose
+      const cases = cutOps.flatMap(op => [
+        { op, provider: agy, failing: 'deleteMessageAndAfter' },
+        { op, provider: agy, failing: 'patchChat' },
+        { op, provider: plain, failing: 'patchChat' },
+        ...(op.sends ? [{ op, provider: agy, failing: 'send' }] : []),
+      ]);
+
+      for (const { op, provider, failing } of cases) {
+        const row = provider.live(mockChat, `${provider.name}-1`);
+        const { fields, unset } = provider.rewind(row, kept);
+        const rewinds = Object.keys(fields).length + unset.length > 0;
+        const cutCalls = expectedCut(provider, row, history, cut);
+        const label = `${provider.name}: ${op.name}, ${failing} refused`;
+        replay(
+          row,
+          history.map(turn => toMessage(provider, turn))
+        );
+        backend.take();
+        vi.mocked(alerts.showAlert).mockClear();
+        backend.failNext(
+          failing,
+          failing === 'send' ? new ProtocolError('CHAT_BUSY', 'busy') : new Error('offline')
+        );
+
+        let outcome: unknown;
+        await act(async () => {
+          outcome = await op.run(result, history, cut);
+        });
+
+        const sendCall = ['send', op.sends, undefined, undefined, { afterEdit: true }];
+        const showAlert = vi.mocked(alerts.showAlert).mock.calls;
+        if (failing === 'deleteMessageAndAfter') {
+          expect.soft(backend.take(), label).toEqual(cutCalls.calls.slice(0, 1));
+          expect.soft(ids(result.current.messages), label).toEqual(ids(history));
+          expect.soft(sessionState(result.current.chat), label).toEqual(sessionState(row));
+          expect.soft(showAlert, label).toEqual([[op.failureTitle, 'offline']]);
+          if (op.sends) expect.soft(outcome, label).toBe('untouched');
+        } else if (failing === 'patchChat') {
+          // The backend holds the cut, so the transcript does too; the row's
+          // fields go back to what the backend kept
+          expect.soft(ids(result.current.messages), label).toEqual(ids(kept));
+          expect.soft(sessionState(result.current.chat), label).toEqual(sessionState(row));
+          if (rewinds) {
+            // The provider still holds the deleted turns: don't send on top
+            expect.soft(backend.take(), label).toEqual(cutCalls.calls);
+            expect
+              .soft(showAlert, label)
+              .toEqual([
+                [
+                  op.failureTitle,
+                  "The messages were deleted, but the model's session was not rewound: offline",
+                ],
+              ]);
+            if (op.sends) expect.soft(outcome, label).toBe('truncated');
+          } else {
+            // Only the context-window figure was lost
+            expect
+              .soft(backend.take(), label)
+              .toEqual([...cutCalls.calls, ...(op.sends ? [sendCall] : [])]);
+            expect.soft(showAlert, label).toEqual([]);
+            if (op.sends) expect.soft(outcome, label).toBe('sent');
+          }
+        } else {
+          expect.soft(backend.take(), label).toEqual([...cutCalls.calls, sendCall]);
+          expect.soft(ids(result.current.messages), label).toEqual(ids(kept));
+          expect.soft(sessionState(result.current.chat), label).toEqual(sessionState(cutCalls.row));
+          expect
+            .soft(showAlert, label)
+            .toEqual([
+              ['Message not sent', expect.stringContaining('already has a reply running')],
+            ]);
+          expect.soft(outcome, label).toBe('truncated');
+          expect.soft(result.current.loopPhase, label).toBe('idle');
+        }
+      }
+    });
+
+    it.each([agy, claudeAgent])(
+      '$name: stop, roll back before the stopped turn, edit and resend, roll back the new reply, fork',
+      async provider => {
+        const firstSession = `${provider.name}-1`;
+        const secondSession = `${provider.name}-2`;
+        const turns: Turn[] = [
+          { id: 'u1', role: 'user' },
+          {
+            id: 'a1',
+            role: 'assistant',
+            stamp: 's1',
+            session: firstSession,
+            contextWindowUsage: 40,
+          },
+          { id: 'u2', role: 'user' },
+          {
+            id: 'a2',
+            role: 'assistant',
+            stamp: 's2',
+            session: firstSession,
+            contextWindowUsage: 80,
+          },
+        ];
+        let row = provider.live(mockChat, firstSession);
+        const { result, backend } = await mountOn(
+          row,
+          turns.map(turn => toMessage(provider, turn))
+        );
+        const fire = (...events: LoopEvent[]) =>
+          act(() => events.forEach(event => activeSession!.fireEvent(event)));
+        const arrive = (...arrived: Turn[]) => {
+          turns.push(...arrived);
+          fire(
+            ...arrived.map(turn => ({
+              type: 'message_created' as const,
+              message: toMessage(provider, turn),
+            }))
+          );
+        };
+        /** Cut, check the calls against the rule, then echo the row like the backend does. */
+        const cutAt = async (
+          step: string,
+          cutId: string,
+          run: () => Promise<unknown>,
+          sends?: string
+        ) => {
+          const cut = turns.findIndex(turn => turn.id === cutId);
+          const expected = expectedCut(provider, row, turns, cut);
+          await act(async () => {
+            await run();
+          });
+          expect
+            .soft(backend.take(), step)
+            .toEqual([
+              ...expected.calls,
+              ...(sends ? [['send', sends, undefined, undefined, { afterEdit: true }]] : []),
+            ]);
+          turns.splice(cut);
+          expect.soft(ids(result.current.messages), step).toEqual(ids(turns));
+          expect.soft(sessionState(result.current.chat), step).toEqual(sessionState(expected.row));
+          row = expected.row;
+          fire({ type: 'chat_updated', chat: row });
+        };
+
+        // A third message, hard-stopped mid-reply: the partial turn is stamped but unfinished
+        await act(() => result.current.sendMessage('chat_123', 'third'));
+        expect(backend.take()).toEqual([['send', 'third', undefined, undefined]]);
+        fire({ type: 'loop_started', loopId: 'loop_1' });
+        arrive(
+          { id: 'u3', role: 'user', text: 'third' },
+          { id: 'a3', role: 'assistant', stamp: 's3', session: firstSession, failed: 'incomplete' }
+        );
+        fire({ type: 'loop_ended', loopId: 'loop_1', status: 'aborted' });
+        expect(result.current.loopPhase).toBe('idle');
+
+        // The tail banner's Roll back to before it
+        await cutAt('roll back before u3', 'u3', () =>
+          result.current.rollbackBeforeMessage('chat_123', 'u3')
+        );
+
+        // Edit u2 while the rewind waits for the next send: an agy fork keeps
+        // its source and only moves the fork point
+        await cutAt(
+          'edit u2 and send',
+          'u2',
+          () => result.current.sendEditedMessage('chat_123', 'u2', 'second, again'),
+          'second, again'
+        );
+        if (provider === agy) {
+          expect(result.current.chat).toMatchObject({
+            agyForkFromSessionId: firstSession,
+            agyForkFromMessageId: 's1',
+          });
+        }
+
+        // The reply lands on the session the send opened
+        row = provider.live(row, secondSession);
+        arrive(
+          { id: 'u2b', role: 'user', text: 'second, again' },
+          {
+            id: 'a2b',
+            role: 'assistant',
+            stamp: 's5',
+            session: secondSession,
+            contextWindowUsage: 60,
+          }
+        );
+        fire(
+          { type: 'chat_updated', chat: row },
+          { type: 'loop_ended', loopId: 'loop_2', status: 'complete' }
+        );
+
+        // Older stamps still address the new session, so this rollback rewinds too
+        await cutAt('roll back to a1', 'u2b', () =>
+          result.current.rollbackToMessage('chat_123', 'a1')
+        );
+        expect(result.current.chat).toMatchObject(
+          provider === agy
+            ? { agyForkFromSessionId: secondSession, agyForkFromMessageId: 's1' }
+            : { claudeAgentResumeAt: 's1', claudeAgentSessionId: firstSession }
+        );
+
+        let forked: { id: string } | null = null;
+        await act(async () => {
+          forked = await result.current.forkChat('chat_123', 'a1');
+        });
+        expect(forked).toEqual({ id: 'chat_forked' });
+        expect(backend.take()).toEqual([['cloneChat', 'chat_123', 'a1', 'reply a1']]);
+      }
+    );
+
+    it('edits that cannot cut: other chats, empty text, gone or last messages, carried files, the tail lock, no model', async () => {
+      const injection: CarriedInjection = {
+        mode: 'inline',
+        before: [{ path: '/a.md', display: '=== /a.md ===\nalpha' }],
+        after: [],
+        endMarker: true,
+      };
+      const messages = [mockUserMessage, mockAssistantMessage];
+      const { result, backend } = await mountOn(mockChat, messages);
+      const hook = () => result.current;
+      const call = async <T>(run: () => Promise<T>) => {
+        let answer: T | undefined;
+        await act(async () => {
+          answer = await run();
+        });
+        return answer;
+      };
+
+      // A stale view of another chat changes nothing
+      expect(await call(() => hook().sendEditedMessage('chat_other', 'msg_user_1', 'x'))).toBe(
+        'untouched'
+      );
+      await call(() => hook().editMessage('chat_other', 'msg_user_1', ''));
+      await call(() => hook().rollbackBeforeMessage('chat_other', 'msg_user_1'));
+      await call(() => hook().rollbackToMessage('chat_other', 'msg_user_1'));
+      expect(await call(() => hook().forkChat('chat_other', 'msg_user_1'))).toBeNull();
+      // Nothing to send, nothing after the last message, nothing to cut
+      expect(await call(() => hook().sendEditedMessage('chat_123', 'msg_user_1', '  '))).toBe(
+        'untouched'
+      );
+      await call(() => hook().rollbackToMessage('chat_123', 'msg_assistant_1'));
+      await call(() => hook().rollbackToMessage('chat_123', 'msg_gone'));
+      await call(() => hook().editMessage('chat_123', 'msg_gone', ''));
+      expect(backend.take()).toEqual([]);
+      expect(hook().messages).toEqual(messages);
+
+      // An edit of a message that is gone goes out as a new message
+      expect(await call(() => hook().sendEditedMessage('chat_123', 'msg_gone', 'Still here'))).toBe(
+        'sent'
+      );
+      expect(backend.take()).toEqual([['send', 'Still here', undefined, undefined]]);
+      expect(hook().messages).toEqual(messages);
+
+      // Carried files ride along with an edit, and count as content without text
+      replay(mockChat, messages);
+      await call(() =>
+        hook().sendEditedMessage('chat_123', 'msg_user_1', 'Hello again', undefined, injection)
+      );
+      const cutFromFirst = [
+        ['deleteMessageAndAfter', 'chat_123', 'msg_user_1'],
+        ['patchChat', 'chat_123', { contextWindowUsage: 0 }, { touch: true, unset: [] }],
+      ];
+      expect(backend.take()).toEqual([
+        ...cutFromFirst,
+        ['send', 'Hello again', undefined, injection, { afterEdit: true }],
+      ]);
+      replay(mockChat, messages);
+      expect(await call(() => hook().sendMessage('chat_123', '', undefined, injection))).toBe(true);
+      expect(backend.take()).toEqual([['send', '', undefined, injection]]);
+
+      // An aborted tail locks plain sends; an edit goes through, since it deletes the tail
+      const partial = { ...mockAssistantMessage, id: 'msg_assistant_partial', incomplete: true };
+      replay(mockChat, [mockUserMessage, partial]);
+      act(() => activeSession!.fireEvent({ type: 'lock_state_changed', locked: true }));
+      expect(hook().isLockedByIncompleteTail).toBe(true);
+      expect(await call(() => hook().sendMessage('chat_123', 'Test'))).toBe(false);
+      expect(alerts.showAlert).toHaveBeenLastCalledWith(
         'Chat Locked',
         expect.stringContaining('aborted')
       );
-    });
-  });
-
-  describe('editMessage', () => {
-    it('truncates messages and calls deleteMessageAndAfter', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      act(() => {
-        emitInitialSnapshot();
-      });
-
-      expect(result.current.messages).toHaveLength(2);
-
-      await act(async () => {
-        await result.current.editMessage('chat_123', 'msg_assistant_1', '');
-      });
-
-      expect(gremlinClient.deleteMessageAndAfter).toHaveBeenCalledWith(
-        'chat_123',
-        'msg_assistant_1'
-      );
-      expect(mockCallbacks.onMessagesRemovedOnAndAfter).toHaveBeenCalled();
-      // Edited message + everything after dropped from local state.
-      expect(result.current.messages.find(m => m.id === 'msg_assistant_1')).toBeUndefined();
-    });
-
-    it('recalculates context window usage from the previous assistant message', async () => {
-      const messages: Message<unknown>[] = [
-        mockUserMessage,
-        {
-          ...mockAssistantMessage,
-          id: 'msg_assistant_1',
-          metadata: { ...mockAssistantMessage.metadata!, contextWindowUsage: 100 },
-        },
-        {
-          ...mockAssistantMessage,
-          id: 'msg_assistant_2',
-          metadata: { ...mockAssistantMessage.metadata!, contextWindowUsage: 150 },
-        },
-      ];
-
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      act(() => {
-        emitInitialSnapshot(messages);
-      });
-
-      expect(result.current.messages).toHaveLength(3);
-
-      // Edit the last assistant — should pick up CWU from msg_assistant_1
-      await act(async () => {
-        await result.current.editMessage('chat_123', 'msg_assistant_2', '');
-      });
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        expect.objectContaining({ contextWindowUsage: 100 }),
-        expect.objectContaining({ touch: true })
-      );
-    });
-
-    it('ignores mismatched chatId', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      await result.current.editMessage('chat_different', 'msg_1', '');
-
-      expect(gremlinClient.deleteMessageAndAfter).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('rollbackToMessage', () => {
-    it('keeps target message and deletes everything after', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      await act(async () => {
-        await result.current.rollbackToMessage('chat_123', 'msg_user_1');
-      });
-
-      // Target message kept, assistant message deleted
-      expect(result.current.messages).toHaveLength(1);
-      expect(result.current.messages[0].id).toBe('msg_user_1');
-      expect(gremlinClient.deleteMessageAndAfter).toHaveBeenCalledWith(
-        'chat_123',
-        'msg_assistant_1'
-      );
-      expect(mockCallbacks.onMessagesRemovedOnAndAfter).toHaveBeenCalledWith(
-        'chat_123',
-        'msg_assistant_1'
-      );
-    });
-
-    it('is a no-op when target is the last message', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      await act(async () => {
-        await result.current.rollbackToMessage('chat_123', 'msg_assistant_1');
-      });
-
-      expect(result.current.messages).toHaveLength(2);
-      expect(gremlinClient.deleteMessageAndAfter).not.toHaveBeenCalled();
-    });
-
-    it('ignores mismatched chatId', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      await result.current.rollbackToMessage('chat_different', 'msg_user_1');
-
-      expect(gremlinClient.deleteMessageAndAfter).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('sendEditedMessage', () => {
-    it('deletes the edited message and everything after it, then sends', async () => {
-      const order: string[] = [];
-      vi.mocked(gremlinClient.deleteMessageAndAfter).mockImplementation(async () => {
-        order.push('delete');
-      });
-
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-      activeSession!.send.mockImplementation(async () => {
-        order.push('send');
-      });
-
-      let outcome: string | undefined;
-      await act(async () => {
-        outcome = await result.current.sendEditedMessage('chat_123', 'msg_user_1', 'Hello again');
-      });
-
-      expect(outcome).toBe('sent');
-      expect(gremlinClient.deleteMessageAndAfter).toHaveBeenCalledWith('chat_123', 'msg_user_1');
-      expect(activeSession?.send).toHaveBeenCalledWith('Hello again', undefined, undefined);
-      expect(order).toEqual(['delete', 'send']);
-      expect(result.current.messages).toHaveLength(0);
-      expect(result.current.loopPhase).toBe('pending');
-    });
-
-    it('puts the messages back and reports untouched when the truncation fails', async () => {
-      vi.mocked(gremlinClient.patchChat).mockRejectedValueOnce(new Error('storage offline'));
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      let outcome: string | undefined;
-      await act(async () => {
-        outcome = await result.current.sendEditedMessage('chat_123', 'msg_user_1', 'Hello again');
-      });
-
-      expect(outcome).toBe('untouched');
-      expect(result.current.messages.map(m => m.id)).toEqual(['msg_user_1', 'msg_assistant_1']);
-      expect(result.current.chat?.contextWindowUsage).toBe(150);
-      expect(gremlinClient.deleteMessageAndAfter).not.toHaveBeenCalled();
-      expect(activeSession?.send).not.toHaveBeenCalled();
-      expect(alerts.showAlert).toHaveBeenCalledWith('Edit failed', 'storage offline');
-    });
-
-    it('reports truncated when the old message is gone but the loop does not start', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-      activeSession!.send.mockRejectedValueOnce(new ProtocolError('CHAT_BUSY', 'busy'));
-
-      let outcome: string | undefined;
-      await act(async () => {
-        outcome = await result.current.sendEditedMessage('chat_123', 'msg_user_1', 'Hello again');
-      });
-
-      expect(outcome).toBe('truncated');
-      expect(result.current.loopPhase).toBe('idle');
-    });
-
-    it('goes through on a chat locked by an incomplete tail, which the edit deletes', async () => {
-      const incompleteAssistant: Message<unknown> = {
-        ...mockAssistantMessage,
-        id: 'msg_assistant_partial',
-        incomplete: true,
-      };
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => {
-        emitInitialSnapshot([mockUserMessage, incompleteAssistant]);
-        activeSession!.fireEvent({ type: 'lock_state_changed', locked: true });
-      });
-      expect(result.current.isLockedByIncompleteTail).toBe(true);
-
-      await act(async () => {
-        await result.current.sendEditedMessage('chat_123', 'msg_user_1', 'Try again');
-      });
-
-      expect(activeSession?.send).toHaveBeenCalledWith('Try again', undefined, undefined);
+      vi.mocked(alerts.showAlert).mockClear();
+      expect(
+        await call(() => hook().sendEditedMessage('chat_123', 'msg_user_1', 'Try again'))
+      ).toBe('sent');
+      // The refused plain send reached nothing
+      expect(backend.take()).toEqual([
+        ...cutFromFirst,
+        ['send', 'Try again', undefined, undefined, { afterEdit: true }],
+      ]);
       expect(alerts.showAlert).not.toHaveBeenCalled();
-    });
+      act(() => activeSession!.fireEvent({ type: 'lock_state_changed', locked: false }));
 
-    it('sends as a new message when the edited one is gone', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      let outcome: string | undefined;
-      await act(async () => {
-        outcome = await result.current.sendEditedMessage('chat_123', 'msg_gone', 'Still here');
-      });
-
-      expect(outcome).toBe('sent');
-      expect(gremlinClient.deleteMessageAndAfter).not.toHaveBeenCalled();
-      expect(activeSession?.send).toHaveBeenCalledWith('Still here', undefined, undefined);
-      expect(result.current.messages).toHaveLength(2);
-    });
-  });
-
-  describe('carried injected files', () => {
-    const injection: CarriedInjection = {
-      mode: 'inline',
-      before: [{ path: '/a.md', display: '=== /a.md ===\nalpha' }],
-      after: [],
-      endMarker: true,
-    };
-
-    it('hands the carried files to the session with the edited message', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      await act(async () => {
-        await result.current.sendEditedMessage(
-          'chat_123',
-          'msg_user_1',
-          'Hello again',
-          undefined,
-          injection
-        );
-      });
-
-      expect(activeSession?.send).toHaveBeenCalledWith('Hello again', undefined, injection);
-    });
-
-    it('treats carried files as content when there is no text', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-      expect(result.current.messages).toHaveLength(2);
-
-      let sent: boolean | undefined;
-      await act(async () => {
-        sent = await result.current.sendMessage('chat_123', '', undefined, injection);
-      });
-
-      expect(sent).toBe(true);
-      expect(activeSession?.send).toHaveBeenCalledWith('', undefined, injection);
-    });
-  });
-
-  describe('forkChat', () => {
-    it('calls cloneChat and returns the new chat id', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-      act(() => emitInitialSnapshot());
-
-      const forkedChat = await result.current.forkChat('chat_123', 'msg_user_1');
-
-      expect(gremlinClient.cloneChat).toHaveBeenCalledWith('chat_123', 'msg_user_1', 'Hello');
-      expect(forkedChat?.id).toBe('chat_forked');
-    });
-
-    it('ignores mismatched chatId', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      const forkedChat = await result.current.forkChat('chat_different', 'msg_1');
-
-      expect(forkedChat).toBeNull();
-      expect(gremlinClient.cloneChat).not.toHaveBeenCalled();
-    });
-  });
-
-  describe('overrideModel', () => {
-    it('updates chat with new API definition and model', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      await result.current.overrideModel('chat_123', 'api_new', 'gpt-3.5');
-
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        expect.objectContaining({ apiDefinitionId: 'api_new', modelId: 'gpt-3.5' }),
-        expect.objectContaining({ touch: true })
-      );
-      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenCalled();
-    });
-
-    it('rolls the override back and rejects when the patch fails', async () => {
-      vi.mocked(gremlinClient.patchChat).mockRejectedValueOnce(new Error('offline'));
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      await act(async () => {
-        await expect(
-          result.current.overrideModel('chat_123', 'api_new', 'gpt-3.5')
-        ).rejects.toThrow('offline');
-      });
-
-      expect(result.current.chat?.apiDefinitionId).toBeNull();
-      expect(result.current.chat?.modelId).toBeNull();
-    });
-
-    it('ignores mismatched chatId', async () => {
-      const { result } = renderHook(() =>
-        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
-      );
-
-      await flush();
-      expect(result.current.chat).toBeTruthy();
-
-      const callsBefore = vi.mocked(gremlinClient.patchChat).mock.calls.length;
-      await result.current.overrideModel('chat_different', 'api_new', 'gpt-3.5');
-      expect(vi.mocked(gremlinClient.patchChat).mock.calls.length).toBe(callsBefore);
-    });
-  });
-
-  describe('updateChatMetadata', () => {
-    const mount = async () => {
-      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await flush();
-      expect(hook.result.current.chat).toBeTruthy();
-      return hook;
-    };
-
-    it('shows the edit at once, clears a summary through unset, and adopts the merged row', async () => {
-      vi.mocked(gremlinClient.getChat).mockResolvedValue({ ...mockChat, summary: 'Old summary' });
-      let resolvePatch: (chat: Chat) => void = () => {};
-      vi.mocked(gremlinClient.patchChat).mockReturnValueOnce(
-        new Promise(resolve => {
-          resolvePatch = resolve;
-        })
-      );
-      const { result } = await mount();
-
-      let save!: Promise<void>;
-      act(() => {
-        save = result.current.updateChatMetadata('chat_123', { name: 'New Name' }, ['summary']);
-      });
-
-      // No touch: the chat keeps its place in the project list
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        { name: 'New Name' },
-        { unset: ['summary'] }
-      );
-      expect(result.current.chat?.name).toBe('New Name');
-      expect(result.current.chat).not.toHaveProperty('summary');
-      expect(result.current.chat?.lastModifiedAt).toEqual(mockChat.lastModifiedAt);
-      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenLastCalledWith(
-        'chat_123',
-        expect.objectContaining({ name: 'New Name' })
-      );
-
-      const merged = { ...mockChat, name: 'New Name', totalInputTokens: 900 };
-      await act(async () => {
-        resolvePatch(merged);
-        await save;
-      });
-
-      expect(result.current.chat).toEqual(merged);
-      expect(mockCallbacks.onChatMetadataChanged).toHaveBeenLastCalledWith('chat_123', merged);
-    });
-
-    it('rolls back only the edited fields, keeping what changed meanwhile', async () => {
-      vi.mocked(gremlinClient.getChat).mockResolvedValue({ ...mockChat, summary: 'Old summary' });
-      let rejectPatch: (err: Error) => void = () => {};
-      vi.mocked(gremlinClient.patchChat).mockReturnValueOnce(
-        new Promise((_resolve, reject) => {
-          rejectPatch = reject;
-        })
-      );
-      const { result } = await mount();
-
-      let save!: Promise<void>;
-      act(() => {
-        save = result.current.updateChatMetadata('chat_123', { summary: 'New summary' });
-      });
-      expect(gremlinClient.patchChat).toHaveBeenCalledWith(
-        'chat_123',
-        { summary: 'New summary' },
-        { unset: [] }
-      );
-      expect(result.current.chat?.summary).toBe('New summary');
-      // A loop's totals and an agent's retitle land while the save is in flight
-      act(() => {
+      // The project's model was cleared: nothing is sent or cut
+      replay(mockChat, messages);
+      backend.take();
+      act(() =>
         activeSession!.fireEvent({
-          type: 'chat_updated',
-          chat: {
-            ...mockChat,
-            name: 'Agent title',
-            summary: 'New summary',
-            totalInputTokens: 900,
-          },
-        });
-      });
-      await act(async () => {
-        rejectPatch(new Error('offline'));
-        await expect(save).rejects.toThrow('offline');
-      });
-
-      expect(result.current.chat?.summary).toBe('Old summary');
-      expect(result.current.chat?.name).toBe('Agent title');
-      expect(result.current.chat?.totalInputTokens).toBe(900);
-    });
-
-    it('ignores a call for another chat', async () => {
-      const { result } = await mount();
-
-      await act(async () => {
-        await result.current.updateChatMetadata('chat_different', { name: 'New Name' });
-      });
-
-      expect(gremlinClient.patchChat).not.toHaveBeenCalled();
-      expect(result.current.chat?.name).toBe('Test Chat');
+          type: 'project_updated',
+          project: { ...mockProject, modelId: null },
+        })
+      );
+      expect(await call(() => hook().sendMessage('chat_123', 'Test'))).toBe(false);
+      expect(await call(() => hook().sendEditedMessage('chat_123', 'msg_user_1', 'x'))).toBe(
+        'untouched'
+      );
+      expect(vi.mocked(alerts.showAlert).mock.calls).toEqual([
+        ['Configuration Required', 'Please configure a model for this chat or project.'],
+        ['Configuration Required', 'Please configure a model for this chat or project.'],
+      ]);
+      expect(backend.take()).toEqual([]);
+      expect(hook().messages).toEqual(messages);
     });
   });
 
-  describe('pinning', () => {
-    const mount = async () => {
-      const hook = renderHook(() => useChat({ chatId: 'chat_123', callbacks: mockCallbacks }));
-      await flush();
-      expect(hook.result.current.project).toBeTruthy();
-      return hook;
-    };
+  // ==========================================================================
+  // Chat row setters
+  // ==========================================================================
 
-    it('follows the project and adopts the one setChatPinned returns', async () => {
+  describe('chat row setters', () => {
+    type Hook = UseChatReturn;
+    interface RowSetter {
+      name: string;
+      /** The row the hook holds before the call. */
+      start: Partial<Chat>;
+      run: (hook: Hook) => Promise<void>;
+      /** patchChat's fields and options. */
+      patch: [Partial<Chat>, object];
+      /** What the chat shows from the moment of the call (undefined = cleared). */
+      shows: Partial<Chat>;
+      /** Cleared by deleting the key, not by setting it to undefined. */
+      deletes?: (keyof Chat)[];
+      /** Fields a failure puts back. */
+      touches: (keyof Chat)[];
+      /** Takes the backend's merged row once the patch resolves. */
+      adoptsMerged: boolean;
+      /** Tells the callbacks before the backend answers. */
+      notifiesAtOnce?: boolean;
+      /** The same call aimed at another chat. */
+      forOtherChat?: (hook: Hook) => Promise<void>;
+    }
+
+    const setters: RowSetter[] = [
+      {
+        name: 'overrideModel',
+        start: {},
+        run: hook => hook.overrideModel('chat_123', 'api_new', 'gpt-3.5'),
+        patch: [{ apiDefinitionId: 'api_new', modelId: 'gpt-3.5' }, { touch: true }],
+        shows: { apiDefinitionId: 'api_new', modelId: 'gpt-3.5' },
+        touches: ['apiDefinitionId', 'modelId', 'lastModifiedAt'],
+        adoptsMerged: false,
+        notifiesAtOnce: true,
+        forOtherChat: hook => hook.overrideModel('chat_other', 'api_new', 'gpt-3.5'),
+      },
+      {
+        name: 'updateAgentConfig',
+        start: {},
+        run: hook => hook.updateAgentConfig({ temperature: 0.2 }),
+        patch: [{ agentConfig: { temperature: 0.2 } }, { touch: true }],
+        shows: { agentConfig: { temperature: 0.2 } },
+        touches: ['agentConfig'],
+        adoptsMerged: true,
+      },
+      {
+        // The JSON wire drops undefined, so a clear has to be an unset
+        name: 'updateAgentConfig(undefined)',
+        start: { agentConfig: { temperature: 0.5 } },
+        run: hook => hook.updateAgentConfig(undefined),
+        patch: [{}, { touch: true, unset: ['agentConfig'] }],
+        shows: { agentConfig: undefined },
+        touches: ['agentConfig'],
+        adoptsMerged: true,
+      },
+      {
+        name: 'setActiveHook',
+        start: {},
+        run: hook => hook.setActiveHook('example'),
+        patch: [{ activeHook: 'example' }, { touch: true }],
+        shows: { activeHook: 'example' },
+        touches: ['activeHook'],
+        adoptsMerged: true,
+      },
+      {
+        name: 'setActiveHook(null)',
+        start: { activeHook: 'example' },
+        run: hook => hook.setActiveHook(null),
+        patch: [{}, { touch: true, unset: ['activeHook'] }],
+        shows: { activeHook: undefined },
+        touches: ['activeHook'],
+        adoptsMerged: true,
+      },
+      {
+        // No touch: the Title & summary sheet doesn't move the chat in the project list
+        name: 'updateChatMetadata(name, clear summary)',
+        start: { summary: 'Old summary' },
+        run: hook => hook.updateChatMetadata('chat_123', { name: 'New Name' }, ['summary']),
+        patch: [{ name: 'New Name' }, { unset: ['summary'] }],
+        shows: { name: 'New Name', summary: undefined, lastModifiedAt: mockChat.lastModifiedAt },
+        deletes: ['summary'],
+        touches: ['name', 'summary'],
+        adoptsMerged: true,
+        notifiesAtOnce: true,
+        forOtherChat: hook => hook.updateChatMetadata('chat_other', { name: 'New Name' }),
+      },
+      {
+        name: 'updateChatMetadata(summary)',
+        start: { summary: 'Old summary' },
+        run: hook => hook.updateChatMetadata('chat_123', { summary: 'New summary' }),
+        patch: [{ summary: 'New summary' }, { unset: [] }],
+        shows: { summary: 'New summary', lastModifiedAt: mockChat.lastModifiedAt },
+        touches: ['summary'],
+        adoptsMerged: true,
+      },
+    ];
+
+    const pick = (chat: Chat | null, keys: string[]) =>
+      Object.fromEntries(keys.map(key => [key, (chat as Record<string, unknown> | null)?.[key]]));
+
+    it('every setter shows its edit at once, keeps what lands meanwhile, and puts back only its own fields on failure', async () => {
+      const { result } = renderHook(() =>
+        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+      );
+      await flush();
+      // The agent panel inherits from the project
+      expect(result.current.project?.id).toBe('proj_123');
+
+      for (const setter of setters) {
+        for (const outcome of ['saved', 'refused'] as const) {
+          const label = `${setter.name}, ${outcome}`;
+          const start: Chat = { ...mockChat, ...setter.start };
+          act(() => activeSession!.fireEvent({ type: 'chat_updated', chat: start }));
+          vi.mocked(gremlinClient.patchChat).mockClear();
+          let settle!: { resolve: (chat: Chat) => void; reject: (err: Error) => void };
+          vi.mocked(gremlinClient.patchChat).mockReturnValueOnce(
+            new Promise<Chat>((resolve, reject) => (settle = { resolve, reject }))
+          );
+
+          let call!: Promise<void>;
+          act(() => {
+            call = setter.run(result.current);
+          });
+          expect
+            .soft(gremlinClient.patchChat, label)
+            .toHaveBeenCalledWith('chat_123', ...setter.patch);
+          const shownKeys = Object.keys(setter.shows);
+          expect.soft(pick(result.current.chat, shownKeys), label).toEqual(setter.shows);
+          for (const key of setter.deletes ?? []) {
+            expect.soft(result.current.chat, label).not.toHaveProperty(key);
+          }
+          if (setter.notifiesAtOnce) {
+            const [chatId, notified] = mockCallbacks.onChatMetadataChanged.mock.lastCall!;
+            expect.soft(chatId, label).toBe('chat_123');
+            expect.soft(pick(notified, shownKeys), label).toEqual(setter.shows);
+          }
+
+          // A running loop's totals and an agent's retitle land while the save is in flight
+          const meanwhile: Chat = {
+            ...result.current.chat!,
+            totalInputTokens: 900,
+            ...(shownKeys.includes('name') ? {} : { name: 'Agent title' }),
+          };
+          act(() => activeSession!.fireEvent({ type: 'chat_updated', chat: meanwhile }));
+
+          if (outcome === 'saved') {
+            const merged: Chat = { ...meanwhile, totalOutputTokens: 77 };
+            await act(async () => {
+              settle.resolve(merged);
+              await call;
+            });
+            expect
+              .soft(result.current.chat, label)
+              .toEqual(setter.adoptsMerged ? merged : meanwhile);
+            expect
+              .soft(mockCallbacks.onChatMetadataChanged, label)
+              .toHaveBeenLastCalledWith('chat_123', result.current.chat);
+          } else {
+            await act(async () => {
+              settle.reject(new Error('offline'));
+              await expect(call).rejects.toThrow('offline');
+            });
+            expect
+              .soft(result.current.chat, label)
+              .toEqual({ ...meanwhile, ...pick(start, setter.touches) });
+          }
+        }
+
+        if (setter.forOtherChat) {
+          const before = result.current.chat;
+          vi.mocked(gremlinClient.patchChat).mockClear();
+          await act(() => setter.forOtherChat!(result.current));
+          expect
+            .soft(gremlinClient.patchChat, `${setter.name} for another chat`)
+            .not.toHaveBeenCalled();
+          expect.soft(result.current.chat, `${setter.name} for another chat`).toBe(before);
+        }
+      }
+    });
+
+    it('pin state follows the project, from setChatPinned and from pushes, and never touches the chat', async () => {
       vi.mocked(gremlinClient.getProject).mockResolvedValue({
         ...mockProject,
         pinnedChatIds: ['chat_123'],
       });
-      const { result } = await mount();
+      const { result } = renderHook(() =>
+        useChat({ chatId: 'chat_123', callbacks: mockCallbacks })
+      );
+      await flush();
       expect(result.current.isPinned).toBe(true);
 
-      vi.mocked(gremlinClient.setChatPinned).mockResolvedValueOnce({
-        ...mockProject,
-        pinnedChatIds: ['chat_other'],
-      });
-      await act(async () => {
-        await result.current.setPinned(false);
-      });
-      expect(gremlinClient.setChatPinned).toHaveBeenLastCalledWith('chat_123', false);
+      const setPinned = async (pinned: boolean, pinnedChatIds: string[] | Error) => {
+        if (pinnedChatIds instanceof Error) {
+          vi.mocked(gremlinClient.setChatPinned).mockRejectedValueOnce(pinnedChatIds);
+        } else {
+          vi.mocked(gremlinClient.setChatPinned).mockResolvedValueOnce({
+            ...mockProject,
+            pinnedChatIds,
+          });
+        }
+        await act(() => result.current.setPinned(pinned));
+        expect(gremlinClient.setChatPinned).toHaveBeenLastCalledWith('chat_123', pinned);
+      };
+
+      await setPinned(false, new Error('offline'));
+      expect(alerts.showAlert).toHaveBeenLastCalledWith('Chat not unpinned', 'offline');
+      expect(result.current.isPinned).toBe(true);
+
+      await setPinned(false, ['chat_other']);
       expect(result.current.isPinned).toBe(false);
       expect(result.current.project?.pinnedChatIds).toEqual(['chat_other']);
 
-      vi.mocked(gremlinClient.setChatPinned).mockResolvedValueOnce({
-        ...mockProject,
-        pinnedChatIds: ['chat_123', 'chat_other'],
-      });
-      await act(async () => {
-        await result.current.setPinned(true);
-      });
-      expect(gremlinClient.setChatPinned).toHaveBeenLastCalledWith('chat_123', true);
+      await setPinned(true, new Error('offline'));
+      expect(alerts.showAlert).toHaveBeenLastCalledWith('Chat not pinned', 'offline');
+      expect(result.current.isPinned).toBe(false);
+
+      await setPinned(true, ['chat_123', 'chat_other']);
       expect(result.current.isPinned).toBe(true);
 
-      // A pin change pushed by the backend shows up too
-      act(() => {
-        activeSession!.fireEvent({ type: 'project_updated', project: mockProject });
-      });
+      // A pin change from another tab arrives as a project push
+      act(() => activeSession!.fireEvent({ type: 'project_updated', project: mockProject }));
       expect(result.current.isPinned).toBe(false);
-      // Pinning never touches the chat
       expect(gremlinClient.patchChat).not.toHaveBeenCalled();
-    });
-
-    it('alerts and keeps the pin state when setChatPinned fails', async () => {
-      vi.mocked(gremlinClient.setChatPinned).mockRejectedValueOnce(new Error('offline'));
-      const { result } = await mount();
-
-      await act(async () => {
-        await result.current.setPinned(true);
-      });
-
-      expect(alerts.showAlert).toHaveBeenCalledWith('Chat not pinned', 'offline');
-      expect(result.current.isPinned).toBe(false);
     });
   });
 

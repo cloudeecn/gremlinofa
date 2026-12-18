@@ -5,6 +5,9 @@ import type { DummyHookStatus } from '../../hooks/useChat';
 
 export type MessageAction = 'fork' | 'edit' | 'rollback';
 
+/** Per-message action sets by message id. Each Set is a module constant, so bubble memo holds. */
+export type MessageActionsById = ReadonlyMap<string, ReadonlySet<MessageAction>>;
+
 export interface MessageBubbleProps {
   message: Message<unknown>;
   /** The stored chat the message belongs to; enables the request-context view. */
@@ -73,6 +76,8 @@ export interface MessageListProps {
   onAction?: (action: MessageAction, messageId: string) => void;
   /** Actions this list supports; all of them when omitted. Keep the Set stable (module const). */
   actions?: ReadonlySet<MessageAction>;
+  /** Per-message overrides of `actions`; a message missing from the map gets `actions`. */
+  actionsByMessageId?: MessageActionsById;
   onDeleteMessage?: (messageId: string) => void;
   isLoading: boolean;
   streamingGroups: RenderingBlockGroup[];

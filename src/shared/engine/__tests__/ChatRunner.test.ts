@@ -1,24 +1,31 @@
 /**
- * ChatRunner happy-path + abort + lock tests.
+ * ChatRunner with the agentic loop scripted by the test.
  *
- * The agentic loop itself is mocked — these tests verify the runner's
- * adaptation layer: registry register/end, message persistence, event
- * shape, incomplete-tail rejection, and abort propagation. The
- * `agenticLoopGenerator.test.ts` suite covers the actual loop semantics.
+ * `runAgenticLoop` is replaced by a generator each test scripts, so these
+ * tests cover the runner's side: registry register/end, message persistence,
+ * event shape, the incomplete-tail lock, the managed-loop follow-up guard and
+ * its provider rewinds, and session bookkeeping when a provider reports a
+ * session. `agenticLoopGenerator.test.ts` covers the loop itself.
+ *
+ * The event-adaptation tests run on a vi.fn storage stub; the guard and the
+ * session bookkeeping run on a real UnifiedStorage over an in-memory adapter
+ * and check the stored rows and messages.
  */
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach } from 'vitest';
 import { ChatRunner } from '../ChatRunner';
 import { LoopRegistry } from '../LoopRegistry';
+import { buildAgenticLoopOptionsForContext } from '../buildLoopOptions';
 import type { BackendDeps } from '../backendDeps';
 import type { APIService } from '../../services/api/apiService';
 import type { EncryptionCore } from '../../services/encryption/encryptionCore';
 import type { VfsService } from '../../services/vfs/vfsService';
 import { UnifiedStorage } from '../../services/storage/unifiedStorage';
-import {
-  createMockAdapter,
-  createMockEncryptionService,
-} from '../../services/storage/__tests__/testUtils';
+import type {
+  QueryFilters,
+  RecordMetadata,
+  StorageAdapter,
+} from '../../services/storage/StorageAdapter';
 import type { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
 import type {
   AgenticLoopEvent,
@@ -29,13 +36,14 @@ import type {
   CarriedInjection,
   Chat,
   Message,
+  MinionChat,
   Model,
   Project,
 } from '../../protocol/types';
-import type { LoopEvent } from '../../protocol/protocol';
+import type { LoopEvent, RunLoopParams } from '../../protocol/protocol';
 
-// Mock the heavy dependencies. The runner only sees `runAgenticLoop` as
-// an opaque generator, so we can drive it from the test.
+// The runner only sees `runAgenticLoop` as an opaque generator, so each test
+// scripts the events and result it yields.
 const runAgenticLoopMock = vi.fn();
 vi.mock('../../services/agentic/agenticLoopGenerator', async () => {
   const real = await vi.importActual<typeof import('../../services/agentic/agenticLoopGenerator')>(
@@ -47,18 +55,14 @@ vi.mock('../../services/agentic/agenticLoopGenerator', async () => {
   };
 });
 
-// `buildAgenticLoopOptionsForContext` builds the agentic loop options. We
-// don't care what's in them for these tests — just stub the helper so it
-// doesn't try to load tool prompts / VFS / encryptionService. The signature
-// gained a `deps` parameter in Phase 1 so the runner can thread the
-// injected backend bundle through to the loop.
+// Options are forwarded to the scripted loop unread, so skip tool prompts /
+// VFS / encryption. The chat the runner hands over (`ctx.chat`) is what the
+// guard tests read: the row the provider request would be built from.
 vi.mock('../buildLoopOptions', async () => {
   const real = await vi.importActual<typeof import('../buildLoopOptions')>('../buildLoopOptions');
   return {
     ...real,
     buildAgenticLoopOptionsForContext: vi.fn(async (deps, _ctx, signal, loopId, parentLoopId) => ({
-      // Only the fields the test cares about — the runner forwards this
-      // straight to the (mocked) runAgenticLoop.
       apiDef: { id: 'api_1' },
       model: { id: 'm1', name: 'M1', apiType: 'chatgpt' },
       projectId: 'p1',
@@ -79,8 +83,7 @@ vi.mock('../buildLoopOptions', async () => {
   };
 });
 
-// `messageMetadata`'s `generateMessageWithMetadata` writes the user
-// message text — pass it through unchanged for these tests.
+// Stored user messages carry the typed text unchanged.
 vi.mock('../messageMetadata', () => ({
   generateMessageWithMetadata: (text: string) => text,
 }));
@@ -137,6 +140,21 @@ const mkAssistantMessage = (id: string, text: string, incomplete?: boolean): Mes
   ...(incomplete ? { incomplete: true } : {}),
 });
 
+const NO_TOKENS = {
+  inputTokens: 0,
+  outputTokens: 0,
+  reasoningTokens: 0,
+  cacheCreationTokens: 0,
+  cacheReadTokens: 0,
+  webSearchCount: 0,
+  cost: 0,
+  costUnreliable: false,
+};
+
+function completeResult(messages: Message<unknown>[] = []): AgenticLoopResult {
+  return { status: 'complete', messages, tokens: NO_TOKENS };
+}
+
 function makeStorageStub(): UnifiedStorage {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const stub: any = {
@@ -180,12 +198,9 @@ function makeStorageStub(): UnifiedStorage {
 }
 
 /**
- * Build a stub `BackendDeps` bundle. Only `storage` is meaningfully
- * exercised — the rest are placeholder shells the runner forwards into
- * the (mocked) buildAgenticLoopOptionsForContext. `loopRegistry` is the
- * one passed in by the test (each `describe` block constructs a fresh
- * one) so register/end calls actually flow through to the same instance
- * the test is asserting on.
+ * The backend bundle. Only `storage`, `loopRegistry` and
+ * `apiService.deleteProviderSession` (agy session retirement) are exercised;
+ * the rest go to the stubbed options builder unread.
  */
 function makeBackendDepsStub(storage: UnifiedStorage, loopRegistry: LoopRegistry): BackendDeps {
   return {
@@ -205,11 +220,7 @@ const mkUserMessage = (id: string, text: string): Message<unknown> => ({
   timestamp: new Date(),
 });
 
-/**
- * Build a fake `runAgenticLoop` generator that yields a fixed sequence of
- * events and returns a final result. The runner adapts these into protocol
- * LoopEvents.
- */
+/** A scripted `runAgenticLoop`: yields `events`, then returns `finalResult`. */
 function fakeLoopGen(
   events: AgenticLoopEvent[],
   finalResult: AgenticLoopResult
@@ -237,137 +248,6 @@ describe('ChatRunner', () => {
     runAgenticLoopMock.mockReset();
   });
 
-  describe('claude-agent session persistence', () => {
-    const emptyResult = {
-      status: 'complete' as const,
-      messages: [],
-      tokens: {
-        inputTokens: 0,
-        outputTokens: 0,
-        reasoningTokens: 0,
-        cacheCreationTokens: 0,
-        cacheReadTokens: 0,
-        webSearchCount: 0,
-        cost: 0,
-        costUnreliable: false,
-      },
-    };
-
-    const runWithTurn = async (chat: Chat, sessionId: string) => {
-      vi.mocked(storage.getChat).mockResolvedValue(chat);
-      vi.mocked(storage.getProject).mockResolvedValue(mkProject('p1'));
-      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
-      vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
-      vi.mocked(storage.getMessages).mockResolvedValue([]);
-      runAgenticLoopMock.mockImplementation(() =>
-        fakeLoopGen([{ type: 'claude_agent_turn', sessionId } as AgenticLoopEvent], emptyResult)
-      );
-
-      const events: LoopEvent[] = [];
-      const gen = runner.run(
-        { chatId: chat.id, mode: 'send', content: 'hi' },
-        new AbortController(),
-        'loop_gc'
-      );
-      for await (const ev of gen) events.push(ev);
-      return events;
-    };
-
-    it('persists a changed session id and deletes nothing', async () => {
-      // An id only changes when the send forked off a session another record
-      // resumes through, so the predecessor is live by definition.
-      const chat = { ...mkChat('c1', 'p1'), claudeAgentSessionId: 'sess-old' };
-      await runWithTurn(chat, 'sess-new');
-
-      expect(deps.apiService.deleteProviderSession).not.toHaveBeenCalled();
-      expect(storage.patchChat).toHaveBeenCalledWith(
-        'c1',
-        expect.objectContaining({ claudeAgentSessionId: 'sess-new' }),
-        undefined
-      );
-    });
-
-    it('keeps a shared ancestor and still persists the new id', async () => {
-      const chat = {
-        ...mkChat('c1', 'p1'),
-        claudeAgentSessionId: 'sess-old',
-        claudeAgentProtectedSessionIds: ['sess-old'],
-      };
-      const events = await runWithTurn(chat, 'sess-new');
-
-      expect(deps.apiService.deleteProviderSession).not.toHaveBeenCalled();
-      expect(storage.patchChat).toHaveBeenCalledWith(
-        'c1',
-        expect.objectContaining({ claudeAgentSessionId: 'sess-new' }),
-        undefined
-      );
-      expect(events.some(e => e.type === 'chat_updated')).toBe(true);
-    });
-
-    it('writes nothing when the session id is unchanged and no rewind is pending', async () => {
-      const chat = { ...mkChat('c1', 'p1'), claudeAgentSessionId: 'sess-same' };
-      await runWithTurn(chat, 'sess-same');
-      expect(deps.apiService.deleteProviderSession).not.toHaveBeenCalled();
-      expect(storage.patchChat).not.toHaveBeenCalledWith(
-        'c1',
-        expect.objectContaining({ claudeAgentSessionId: 'sess-same' }),
-        expect.anything()
-      );
-    });
-
-    describe('agy_turn', () => {
-      const runWithAgyTurn = async (chat: Chat, sessionId: string) => {
-        vi.mocked(storage.getChat).mockResolvedValue(chat);
-        vi.mocked(storage.getProject).mockResolvedValue(mkProject('p1'));
-        vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
-        vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
-        vi.mocked(storage.getMessages).mockResolvedValue([]);
-        runAgenticLoopMock.mockImplementation(() =>
-          fakeLoopGen([{ type: 'agy_turn', sessionId } as AgenticLoopEvent], emptyResult)
-        );
-        const events: LoopEvent[] = [];
-        for await (const ev of runner.run(
-          { chatId: chat.id, mode: 'send', content: 'hi' },
-          new AbortController(),
-          'loop_agy'
-        )) {
-          events.push(ev);
-        }
-        return events;
-      };
-
-      it('persists the session id on the chat row', async () => {
-        const events = await runWithAgyTurn(mkChat('c1', 'p1'), 'agy-sess');
-        expect(storage.patchChat).toHaveBeenCalledWith('c1', { agySessionId: 'agy-sess' });
-        expect(events.some(e => e.type === 'chat_updated')).toBe(true);
-      });
-
-      it('writes nothing when the chat already carries that session', async () => {
-        await runWithAgyTurn({ ...mkChat('c1', 'p1'), agySessionId: 'agy-sess' }, 'agy-sess');
-        expect(storage.patchChat).not.toHaveBeenCalledWith('c1', { agySessionId: 'agy-sess' });
-      });
-
-      it('clears agyForkFromSessionId once the forked session id arrives', async () => {
-        const events = await runWithAgyTurn(
-          { ...mkChat('c1', 'p1'), agyForkFromSessionId: 'agy-parent' },
-          'agy-forked'
-        );
-        expect(storage.patchChat).toHaveBeenCalledWith(
-          'c1',
-          { agySessionId: 'agy-forked' },
-          { unset: ['agyForkFromSessionId'] }
-        );
-        const updated = events
-          .filter(
-            (e): e is Extract<LoopEvent, { type: 'chat_updated' }> => e.type === 'chat_updated'
-          )
-          .at(-1);
-        expect(updated?.chat.agySessionId).toBe('agy-forked');
-        expect(updated?.chat.agyForkFromSessionId).toBeUndefined();
-      });
-    });
-  });
-
   describe('happy path', () => {
     beforeEach(() => {
       vi.mocked(storage.getChat).mockResolvedValue(mkChat('c1', 'p1'));
@@ -392,18 +272,8 @@ describe('ChatRunner', () => {
             { type: 'streaming_end' },
           ],
           {
-            status: 'complete',
-            messages: [assistantMsg],
-            tokens: {
-              inputTokens: 10,
-              outputTokens: 5,
-              reasoningTokens: 0,
-              cacheCreationTokens: 0,
-              cacheReadTokens: 0,
-              webSearchCount: 0,
-              cost: 0.001,
-              costUnreliable: false,
-            },
+            ...completeResult([assistantMsg]),
+            tokens: { ...NO_TOKENS, inputTokens: 10, outputTokens: 5, cost: 0.001 },
           }
         )
       );
@@ -471,20 +341,7 @@ describe('ChatRunner', () => {
           // Capture the registry contents while the loop is running.
           registryDuringRun = registry.list();
           yield { type: 'streaming_start' as const };
-          return {
-            status: 'complete' as const,
-            messages: [],
-            tokens: {
-              inputTokens: 0,
-              outputTokens: 0,
-              reasoningTokens: 0,
-              cacheCreationTokens: 0,
-              cacheReadTokens: 0,
-              webSearchCount: 0,
-              cost: 0,
-              costUnreliable: false,
-            },
-          };
+          return completeResult();
         }
         return gen();
       });
@@ -503,39 +360,15 @@ describe('ChatRunner', () => {
     });
 
     it('updates chat totals on tokens_consumed and yields chat_updated', async () => {
+      const tokens = { ...NO_TOKENS, inputTokens: 100, outputTokens: 50, cost: 0.05 };
       runAgenticLoopMock.mockImplementation(() =>
         fakeLoopGen(
           [
             { type: 'streaming_start' },
-            {
-              type: 'tokens_consumed',
-              tokens: {
-                inputTokens: 100,
-                outputTokens: 50,
-                reasoningTokens: 0,
-                cacheCreationTokens: 0,
-                cacheReadTokens: 0,
-                webSearchCount: 0,
-                cost: 0.05,
-                costUnreliable: false,
-              },
-            },
+            { type: 'tokens_consumed', tokens },
             { type: 'streaming_end' },
           ],
-          {
-            status: 'complete',
-            messages: [],
-            tokens: {
-              inputTokens: 100,
-              outputTokens: 50,
-              reasoningTokens: 0,
-              cacheCreationTokens: 0,
-              cacheReadTokens: 0,
-              webSearchCount: 0,
-              cost: 0.05,
-              costUnreliable: false,
-            },
-          }
+          { ...completeResult(), tokens }
         )
       );
 
@@ -571,16 +404,6 @@ describe('ChatRunner', () => {
   });
 
   describe('chat list fields', () => {
-    const noTokens = {
-      inputTokens: 0,
-      outputTokens: 0,
-      reasoningTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      webSearchCount: 0,
-      cost: 0,
-      costUnreliable: false,
-    };
     const storedChat = { ...mkChat('c1', 'p1'), messageCount: 1, contextWindowUsage: 1234 };
 
     beforeEach(() => {
@@ -617,7 +440,7 @@ describe('ChatRunner', () => {
         fakeLoopGen([{ type: 'message_created', message: reply }], {
           status: 'complete',
           messages: [reply],
-          tokens: noTokens,
+          tokens: NO_TOKENS,
         })
       );
 
@@ -661,7 +484,7 @@ describe('ChatRunner', () => {
         fakeLoopGen([{ type: 'message_created', message: reply }], {
           status: 'complete',
           messages: [reply],
-          tokens: noTokens,
+          tokens: NO_TOKENS,
         })
       );
 
@@ -681,9 +504,7 @@ describe('ChatRunner', () => {
         mkUserMessage('u1', 'one'),
         mkAssistantMessage('a1', 'two'),
       ]);
-      runAgenticLoopMock.mockImplementation(() =>
-        fakeLoopGen([], { status: 'complete', messages: [], tokens: noTokens })
-      );
+      runAgenticLoopMock.mockImplementation(() => fakeLoopGen([], completeResult()));
 
       await drain(
         runner.run(
@@ -702,7 +523,7 @@ describe('ChatRunner', () => {
         fakeLoopGen([], {
           status: 'error',
           messages: [],
-          tokens: noTokens,
+          tokens: NO_TOKENS,
           error: new Error('boom'),
         })
       );
@@ -714,39 +535,6 @@ describe('ChatRunner', () => {
       for (const [, fields] of vi.mocked(storage.patchChat).mock.calls) {
         expect(fields).not.toHaveProperty('contextWindowUsage');
       }
-    });
-  });
-
-  describe('incomplete-tail lock', () => {
-    beforeEach(() => {
-      vi.mocked(storage.getChat).mockResolvedValue(mkChat('c1', 'p1'));
-      vi.mocked(storage.getProject).mockResolvedValue(mkProject('p1'));
-      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
-      vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
-    });
-
-    it('throws ChatIncompleteTailError when last message is incomplete', async () => {
-      vi.mocked(storage.getMessages).mockResolvedValue([
-        mkAssistantMessage('m_partial', 'half a thought', true),
-      ]);
-
-      const gen = runner.run(
-        { chatId: 'c1', mode: 'send', content: 'hi' },
-        new AbortController(),
-        'loop_lock_1'
-      );
-
-      await expect(async () => {
-        for await (const _ev of gen) {
-          // drain
-        }
-      }).rejects.toMatchObject({ code: 'CHAT_INCOMPLETE_TAIL' });
-
-      // runAgenticLoop must NOT have been called — the lock should fire
-      // before the loop is started.
-      expect(runAgenticLoopMock).not.toHaveBeenCalled();
-      // And the registry should never have registered the loop.
-      expect(registry.list()).toEqual([]);
     });
   });
 
@@ -787,76 +575,6 @@ describe('ChatRunner', () => {
     });
   });
 
-  describe('retry mode', () => {
-    beforeEach(() => {
-      vi.mocked(storage.getChat).mockResolvedValue(mkChat('c1', 'p1'));
-      vi.mocked(storage.getProject).mockResolvedValue(mkProject('p1'));
-      vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
-      vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
-
-      // Bare-bones loop generator — these tests only care about the events
-      // ChatRunner emits *before* runAgenticLoop runs.
-      runAgenticLoopMock.mockImplementation(() =>
-        fakeLoopGen([{ type: 'streaming_start' }, { type: 'streaming_end' }], {
-          status: 'complete',
-          messages: [],
-          tokens: {
-            inputTokens: 0,
-            outputTokens: 0,
-            reasoningTokens: 0,
-            cacheCreationTokens: 0,
-            cacheReadTokens: 0,
-            webSearchCount: 0,
-            cost: 0,
-            costUnreliable: false,
-          },
-        })
-      );
-    });
-
-    it('truncates downstream messages and yields messages_truncated when there is something to drop', async () => {
-      const userMsg = mkUserMessage('msg_user_1', 'first turn');
-      const assistantMsg = mkAssistantMessage('msg_assistant_1', 'first answer');
-      vi.mocked(storage.getMessages).mockResolvedValue([userMsg, assistantMsg]);
-
-      const events: LoopEvent[] = [];
-      const gen = runner.run(
-        { chatId: 'c1', mode: 'retry', fromMessageId: 'msg_user_1' },
-        new AbortController(),
-        'loop_retry_1'
-      );
-      for await (const ev of gen) {
-        events.push(ev);
-      }
-
-      // Storage delete fired against the message right after the anchor.
-      expect(storage.deleteMessageAndAfter).toHaveBeenCalledWith('c1', 'msg_assistant_1');
-
-      // The truncation event must reach subscribers so live views can drop
-      // the deleted assistant turn from React state.
-      const truncated = events.find(e => e.type === 'messages_truncated');
-      expect(truncated).toEqual({ type: 'messages_truncated', afterMessageId: 'msg_user_1' });
-    });
-
-    it('does not yield messages_truncated when retrying the last message (nothing to drop)', async () => {
-      const userMsg = mkUserMessage('msg_user_only', 'lone turn');
-      vi.mocked(storage.getMessages).mockResolvedValue([userMsg]);
-
-      const events: LoopEvent[] = [];
-      const gen = runner.run(
-        { chatId: 'c1', mode: 'retry', fromMessageId: 'msg_user_only' },
-        new AbortController(),
-        'loop_retry_2'
-      );
-      for await (const ev of gen) {
-        events.push(ev);
-      }
-
-      expect(storage.deleteMessageAndAfter).not.toHaveBeenCalled();
-      expect(events.find(e => e.type === 'messages_truncated')).toBeUndefined();
-    });
-  });
-
   describe('carried injected files', () => {
     const fileA = { path: '/a.md', content: 'alpha' };
     const fileB = { path: '/b.md', content: 'beta' };
@@ -873,22 +591,7 @@ describe('ChatRunner', () => {
       vi.mocked(storage.getAPIDefinition).mockResolvedValue(mkAPIDef('api_1'));
       vi.mocked(storage.getModel).mockResolvedValue(mkModel('m1'));
       vi.mocked(storage.getMessages).mockResolvedValue([]);
-      runAgenticLoopMock.mockImplementation(() =>
-        fakeLoopGen([], {
-          status: 'complete',
-          messages: [],
-          tokens: {
-            inputTokens: 0,
-            outputTokens: 0,
-            reasoningTokens: 0,
-            cacheCreationTokens: 0,
-            cacheReadTokens: 0,
-            webSearchCount: 0,
-            cost: 0,
-            costUnreliable: false,
-          },
-        })
-      );
+      runAgenticLoopMock.mockImplementation(() => fakeLoopGen([], completeResult()));
     });
 
     const send = async (content: string, carried?: CarriedInjection) => {
@@ -980,68 +683,706 @@ describe('ChatRunner', () => {
   });
 });
 
+type Provider = 'agy' | 'claude-agent' | 'chatgpt';
+
+const SESSION_KEYS = [
+  'agySessionId',
+  'agyForkFromSessionId',
+  'agyForkFromMessageId',
+  'claudeAgentSessionId',
+  'claudeAgentResumeAt',
+] as const;
+
+/** The provider-session fields a row carries (null kept, absent left out). */
+function sessionFields(chat: Chat | null | undefined): Partial<Chat> {
+  const fields: Record<string, unknown> = {};
+  for (const key of SESSION_KEYS) {
+    if (chat?.[key] !== undefined) fields[key] = chat[key];
+  }
+  return fields;
+}
+
+/** The chat the runner handed to the loop's options builder, if it got that far. */
+function loopChatSince(buildsBefore: number): Partial<Chat> | undefined {
+  const calls = vi.mocked(buildAgenticLoopOptionsForContext).mock.calls;
+  return calls.length > buildsBefore ? sessionFields(calls.at(-1)?.[1].chat) : undefined;
+}
+
+/** Drain the detached agy session retirement; it only awaits the in-memory adapter. */
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+interface StoredRow extends RecordMetadata {
+  id: string;
+  encryptedData: string;
+}
+
 /**
- * Regression: a user edit (rename) made WHILE a loop runs must survive the
- * loop's final persist. The runner used to write the whole in-memory chat back
- * at the end, clobbering any concurrent edit; it now patches only the fields it
- * owns. Driven against a REAL UnifiedStorage so the read-merge-write actually
- * happens.
+ * A StorageAdapter over plain maps, with identity "encryption" below it. The
+ * shared mock adapter records every call, more than the guard matrix's few
+ * thousand storage calls can afford.
  */
-describe('ChatRunner surgical persistence', () => {
+function createMapAdapter(): StorageAdapter {
+  const tables = new Map<string, Map<string, StoredRow>>();
+  const table = (name: string) => {
+    let rows = tables.get(name);
+    if (!rows) tables.set(name, (rows = new Map()));
+    return rows;
+  };
+  const select = (name: string, filters: QueryFilters = {}) => {
+    if (filters.limit !== undefined) throw new Error('createMapAdapter: paged query');
+    const rows = [...table(name).values()].filter(
+      row => filters.parentId === undefined || row.parentId === filters.parentId
+    );
+    const direction = filters.orderDirection === 'desc' ? -1 : 1;
+    if (filters.orderDirection) {
+      rows.sort((a, b) => {
+        const [x, y] = [a.timestamp ?? '', b.timestamp ?? ''];
+        return x === y ? 0 : x < y ? -direction : direction;
+      });
+    }
+    return rows;
+  };
+  const adapter: Partial<StorageAdapter> = {
+    initialize: async () => {},
+    save: async (name, id, encryptedData, metadata) => {
+      table(name).set(id, { id, encryptedData, ...metadata });
+    },
+    get: async (name, id) => table(name).get(id) ?? null,
+    query: async (name, filters) => select(name, filters),
+    delete: async (name, id) => {
+      table(name).delete(id);
+    },
+    deleteMany: async (name, filters) => {
+      for (const row of select(name, filters)) table(name).delete(row.id);
+    },
+    count: async (name, filters) => select(name, filters).length,
+    clearAll: async () => tables.clear(),
+  };
+  return adapter as StorageAdapter;
+}
+
+const identity = async (text: string) => text;
+const PLAIN_ENCRYPTION = {
+  isInitialized: () => true,
+  encrypt: identity,
+  decrypt: identity,
+  encryptWithCompression: identity,
+  decryptWithDecompression: identity,
+} as unknown as EncryptionCore;
+
+async function createMemoryStorage(): Promise<UnifiedStorage> {
+  const storage = new UnifiedStorage(createMapAdapter(), PLAIN_ENCRYPTION);
+  await storage.initialize();
+  await storage.saveProject(mkProject('p1'));
+  for (const apiType of ['agy', 'claude-agent', 'chatgpt'] as const) {
+    await storage.saveAPIDefinition({ ...mkAPIDef(`api_${apiType}`), apiType });
+    await storage.saveModels(`api_${apiType}`, [{ ...mkModel('m1'), apiType }]);
+  }
+  return storage;
+}
+
+describe('ChatRunner on in-memory storage', () => {
   let storage: UnifiedStorage;
   let registry: LoopRegistry;
+  let deps: BackendDeps;
   let runner: ChatRunner;
+  let loopSeq = 0;
+
+  // The guard matrix runs a few hundred loops; formatting their debug lines
+  // costs more than running them.
+  let silenceDebug: { mockRestore(): void };
+  beforeAll(() => {
+    silenceDebug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  });
+  afterAll(() => silenceDebug.mockRestore());
 
   beforeEach(async () => {
-    const adapter = createMockAdapter();
-    const encryption = createMockEncryptionService() as unknown as EncryptionCore;
-    storage = new UnifiedStorage(adapter, encryption);
-    await storage.initialize();
-
-    await storage.saveProject(mkProject('p1'));
-    await storage.saveChat({ ...mkChat('c1', 'p1'), name: 'Original', totalInputTokens: 0 });
-    await storage.saveAPIDefinition(mkAPIDef('api_1'));
-    await storage.saveModels('api_1', [mkModel('m1')]);
-
+    storage = await createMemoryStorage();
     registry = new LoopRegistry();
-    runner = new ChatRunner(makeBackendDepsStub(storage, registry), registry);
+    deps = makeBackendDepsStub(storage, registry);
+    runner = new ChatRunner(deps, registry);
     runAgenticLoopMock.mockReset();
   });
 
-  it('keeps a concurrent rename and still records the loop token totals', async () => {
-    const assistantMsg = mkAssistantMessage('msg_a1', 'hi');
-    const tokens = {
-      inputTokens: 10,
-      outputTokens: 5,
-      reasoningTokens: 0,
-      cacheCreationTokens: 0,
-      cacheReadTokens: 0,
-      webSearchCount: 0,
-      cost: 0.001,
-      costUnreliable: false,
+  const retireCalls = () => vi.mocked(deps.apiService.deleteProviderSession).mock.calls;
+
+  const seedChat = async (
+    id: string,
+    provider: Provider,
+    row: Partial<Chat> = {},
+    messages: Message<unknown>[] = []
+  ) => {
+    await storage.saveChat({ ...mkChat(id, 'p1'), apiDefinitionId: `api_${provider}`, ...row });
+    for (const message of messages) await storage.saveMessage(id, message);
+  };
+
+  /** Run to the end; a refusal or failure comes back as `error`. */
+  const drain = async (params: RunLoopParams, controller = new AbortController()) => {
+    const events: LoopEvent[] = [];
+    try {
+      for await (const event of runner.run(params, controller, `loop_${++loopSeq}`)) {
+        events.push(event);
+      }
+      return { events, error: undefined };
+    } catch (error) {
+      return { events, error: error as Error & { code?: string } };
+    }
+  };
+
+  describe('managed-loop follow-up guard', () => {
+    // One letter per message:
+    //   H  a human message
+    //   A  a finished reply with its provider stamp: a rewind anchor
+    //   L  a finished reply without a stamp (agy: from before turns were stamped)
+    //   S  a stopped reply, F  a failed one; both stamped, neither an anchor
+    //   I  the hard-abort partial
+    // Each tail on its own, then each kind of turn before an unanswered or a
+    // stopped tail. Retrying at every index judges every prefix as a tail.
+    const HISTORIES = [
+      ...['', 'A', 'S', 'F', 'I'].map(tail => `H${tail}`),
+      ...['A', 'L', 'S'].flatMap(before => [`H${before}H`, `H${before}HS`]),
+    ];
+    // An API provider replays our transcript, so only the hard-abort partial locks it.
+    const API_PROVIDER_HISTORIES = ['H', 'HS', 'HI'];
+    // A DUMMY hook only matters on a human tail: with and without a turn before it.
+    const HOOKED_HISTORIES = ['H', 'HAH'];
+    const LIVE_ROW: Record<Provider, Partial<Chat>> = {
+      agy: { agySessionId: 'agy-live' },
+      'claude-agent': { claudeAgentSessionId: 'ca-live' },
+      chatgpt: {},
     };
+    const STOP_REASON: Record<string, string> = { S: 'aborted', I: 'aborted', F: 'error' };
+
+    function historyOf(provider: Provider, kinds: string): Message<unknown>[] {
+      return [...kinds].map((kind, i): Message<unknown> => {
+        const timestamp = new Date(Date.UTC(2026, 0, 1, 0, i));
+        if (kind === 'H') return { ...mkUserMessage(`m${i}`, `ask ${i}`), timestamp };
+        const stamp =
+          provider === 'agy'
+            ? { agyMessageId: `step-${i}` }
+            : { claudeAgentMessageUuid: `uuid-${i}`, claudeAgentSessionId: `ca-${i}` };
+        return {
+          id: `m${i}`,
+          role: 'assistant',
+          content: {
+            type: 'text',
+            content: `answer ${i}`,
+            modelFamily: provider,
+            stopReason: STOP_REASON[kind] ?? 'end_turn',
+          },
+          timestamp,
+          ...(kind === 'I' ? { incomplete: true } : {}),
+          ...(kind === 'L' ? {} : { metadata: stamp }),
+        };
+      });
+    }
+
+    interface GuardRequest {
+      label: string;
+      params: Omit<RunLoopParams, 'chatId'>;
+      retryAt?: number;
+    }
+    const requestsFor = (kinds: string): GuardRequest[] => [
+      { label: 'send', params: { mode: 'send', content: 'next' } },
+      // resend follows send's rule; once per tail kind is enough.
+      ...(kinds.length <= 2
+        ? [{ label: 'resend', params: { mode: 'resend' as const, content: 'next' } }]
+        : []),
+      { label: 'edit-send', params: { mode: 'send', content: 'edited', afterEdit: true } },
+      { label: 'continue', params: { mode: 'continue' } },
+      ...[...kinds].map((_, i) => ({
+        label: `retry@${i}`,
+        params: { mode: 'retry' as const, fromMessageId: `m${i}` },
+        retryAt: i,
+      })),
+    ];
+
+    const anchorBefore = (kinds: string, cut: number) => kinds.slice(0, cut).lastIndexOf('A');
+    /** agy can't rewind past an unstamped turn: agy would drop it while the transcript keeps it. */
+    const agyBlockedBefore = (kinds: string, cut: number) =>
+      kinds.slice(anchorBefore(kinds, cut) + 1, cut).includes('L');
+
+    /**
+     * The guard's contract. A stopped, failed or unanswered tail refuses a
+     * plain send unless it follows an edit. continue / retry re-send an
+     * unanswered human message after rewinding the provider to before it,
+     * and refuse a stopped or failed tail. A retry that drops later turns
+     * rewinds to keep its anchor. A DUMMY hook's `user` stop leaves a human
+     * tail on purpose, and legacy agy history that can't be rewound keeps the
+     * old behaviour. Returns the refusal, or where the provider is rewound to.
+     */
+    function expectedGuard(
+      provider: Provider,
+      kinds: string,
+      hooked: boolean,
+      request: GuardRequest
+    ): { refused?: string; rewindBefore?: number } {
+      if (kinds.endsWith('I')) return { refused: 'CHAT_INCOMPLETE_TAIL' };
+      if (provider === 'chatgpt') return {};
+      const judged = request.retryAt === undefined ? kinds : kinds.slice(0, request.retryAt + 1);
+      const tail = judged.at(-1);
+      const unanswered = tail === 'H' && !hooked;
+      let lockedHuman: number | undefined;
+      if (unanswered) lockedHuman = judged.length - 1;
+      if (tail === 'S' || tail === 'F') lockedHuman = judged.lastIndexOf('H');
+      if (lockedHuman !== undefined && provider === 'agy' && agyBlockedBefore(kinds, lockedHuman)) {
+        lockedHuman = undefined;
+      }
+
+      if (request.params.mode === 'send' || request.params.mode === 'resend') {
+        return lockedHuman !== undefined && !request.params.afterEdit
+          ? { refused: 'CHAT_UNANSWERED_TAIL' }
+          : {};
+      }
+      if (lockedHuman !== undefined) {
+        return unanswered ? { rewindBefore: lockedHuman } : { refused: 'CHAT_UNANSWERED_TAIL' };
+      }
+      if (request.retryAt !== undefined && request.retryAt < kinds.length - 1) {
+        return { rewindBefore: request.retryAt + 1 };
+      }
+      return {};
+    }
+
+    /** The row's session fields after a rewind to before message `cut`. */
+    function rewoundRow(provider: Provider, kinds: string, cut: number | undefined): Partial<Chat> {
+      if (cut === undefined || provider === 'chatgpt') return LIVE_ROW[provider];
+      const anchor = anchorBefore(kinds, cut);
+      if (provider === 'claude-agent') {
+        return anchor >= 0
+          ? { claudeAgentSessionId: `ca-${anchor}`, claudeAgentResumeAt: `uuid-${anchor}` }
+          : {};
+      }
+      if (agyBlockedBefore(kinds, cut)) return LIVE_ROW.agy;
+      return {
+        agyForkFromSessionId: 'agy-live',
+        agyForkFromMessageId: anchor >= 0 ? `step-${anchor}` : null,
+      };
+    }
+
+    it('refuses, rewinds or runs every provider x history x request by one rule', async () => {
+      runAgenticLoopMock.mockImplementation(() => fakeLoopGen([], completeResult()));
+      let caseIndex = 0;
+      for (const provider of ['agy', 'claude-agent', 'chatgpt'] as const) {
+        for (const kinds of provider === 'chatgpt' ? API_PROVIDER_HISTORIES : HISTORIES) {
+          const hookVariants =
+            provider !== 'chatgpt' && HOOKED_HISTORIES.includes(kinds) ? [false, true] : [false];
+          for (const hooked of hookVariants) {
+            for (const request of requestsFor(kinds)) {
+              const chatId = `c${++caseIndex}`;
+              const history = historyOf(provider, kinds);
+              await seedChat(
+                chatId,
+                provider,
+                { ...LIVE_ROW[provider], ...(hooked ? { activeHook: 'gate' } : {}) },
+                history
+              );
+              const loopRuns = runAgenticLoopMock.mock.calls.length;
+              const builds = vi.mocked(buildAgenticLoopOptionsForContext).mock.calls.length;
+
+              const { events, error } = await drain({ chatId, ...request.params });
+
+              const truncated = events.find(e => e.type === 'messages_truncated');
+              const actual = {
+                refused: error && (error.code ?? error.message),
+                ran: runAgenticLoopMock.mock.calls.length > loopRuns,
+                loopSaw: loopChatSince(builds),
+                row: sessionFields(await storage.getChat(chatId)),
+                stored: (await storage.getMessages(chatId)).map(m =>
+                  /^m\d$/.test(m.id) ? m.id : `+${m.content.content}`
+                ),
+                truncatedAfter: truncated?.afterMessageId,
+                running: registry.list().length,
+              };
+
+              const { refused, rewindBefore } = expectedGuard(provider, kinds, hooked, request);
+              const ids = history.map(m => m.id);
+              const kept = request.retryAt === undefined ? ids : ids.slice(0, request.retryAt + 1);
+              const sent = 'content' in request.params ? [`+${request.params.content}`] : [];
+              const row = refused ? LIVE_ROW[provider] : rewoundRow(provider, kinds, rewindBefore);
+              const label = `${provider}${hooked ? '+hook' : ''} ${kinds} ${request.label}`;
+              expect.soft(actual, label).toEqual({
+                refused,
+                ran: !refused,
+                loopSaw: refused ? undefined : row,
+                row,
+                stored: refused ? ids : [...kept, ...sent],
+                truncatedAfter:
+                  !refused && kept.length < ids.length ? ids[kept.length - 1] : undefined,
+                running: 0,
+              });
+            }
+          }
+        }
+      }
+    });
+  });
+
+  interface ManagedProviderScript {
+    apiType: 'agy' | 'claude-agent';
+    live(session: string): Partial<Chat>;
+    /** The row a rewind writes: back to `anchor` in `session`, or a fresh start (null). */
+    rewound(session: string, anchor: string | null): Partial<Chat>;
+    /** The session a turn reports after a rewind to a kept turn of `session`; `next` if it opens one. */
+    resumedIn(session: string, next: string): string;
+    stamp(turnId: string, session: string): Message<unknown>['metadata'];
+    turnEvents(session: string, reply: Message<unknown>): AgenticLoopEvent[];
+    /** Scan for, and delete, the session a turn replaced once no row names it. */
+    retiresReplacedSession: boolean;
+  }
+
+  const MANAGED_PROVIDERS: ManagedProviderScript[] = [
+    {
+      apiType: 'agy',
+      live: session => ({ agySessionId: session }),
+      rewound: (session, anchor) => ({
+        agyForkFromSessionId: session,
+        agyForkFromMessageId: anchor,
+      }),
+      // A fork is a new session.
+      resumedIn: (_session, next) => next,
+      stamp: turnId => ({ agyMessageId: turnId }),
+      // agy reports the session it opened before any output.
+      turnEvents: (session, reply) => [
+        { type: 'agy_turn', sessionId: session },
+        { type: 'message_created', message: reply },
+      ],
+      retiresReplacedSession: true,
+    },
+    {
+      apiType: 'claude-agent',
+      live: session => ({ claudeAgentSessionId: session }),
+      rewound: (session, anchor) =>
+        anchor ? { claudeAgentSessionId: session, claudeAgentResumeAt: anchor } : {},
+      // The SDK resumes the anchor's session in place, so only the resume
+      // mark tells the row a rewind is pending.
+      resumedIn: session => session,
+      stamp: (turnId, session) => ({
+        claudeAgentMessageUuid: turnId,
+        claudeAgentSessionId: session,
+      }),
+      turnEvents: (session, reply) => [
+        { type: 'message_created', message: reply },
+        { type: 'claude_agent_turn', sessionId: session },
+      ],
+      // Intended difference: a claude-agent session only changes when a send
+      // forks off one another record resumes through, so nothing is deleted.
+      retiresReplacedSession: false,
+    },
+  ];
+
+  describe.each(MANAGED_PROVIDERS)('$apiType session bookkeeping', provider => {
+    it('keeps transcript, row and provider session in step through stop, refusal, continue and retry', async () => {
+      const trace: string[] = [];
+      const patchChat = storage.patchChat.bind(storage);
+      vi.spyOn(storage, 'patchChat').mockImplementation(async (chatId, fields, opts) => {
+        const unset = opts?.unset ?? [];
+        if (
+          'agyForkFromSessionId' in fields ||
+          'claudeAgentResumeAt' in fields ||
+          unset.includes('agySessionId') ||
+          unset.includes('claudeAgentSessionId')
+        ) {
+          trace.push('rewind');
+        } else if (fields.agySessionId || fields.claudeAgentSessionId) {
+          trace.push(`adopt ${fields.agySessionId ?? fields.claudeAgentSessionId}`);
+        }
+        return patchChat(chatId, fields, opts);
+      });
+      const deleteMessageAndAfter = storage.deleteMessageAndAfter.bind(storage);
+      vi.spyOn(storage, 'deleteMessageAndAfter').mockImplementation(async (chatId, messageId) => {
+        trace.push('truncate');
+        return deleteMessageAndAfter(chatId, messageId);
+      });
+      const getProjects = storage.getProjects.bind(storage);
+      vi.spyOn(storage, 'getProjects').mockImplementation(async () => {
+        trace.push('scan');
+        return getProjects();
+      });
+      vi.mocked(deps.apiService.deleteProviderSession).mockImplementation(
+        async (_apiType, sessionId) => {
+          trace.push(`retire ${sessionId}`);
+        }
+      );
+
+      let lastError: string | undefined;
+      const step = async (
+        params: Omit<RunLoopParams, 'chatId'>,
+        turn?: { session: string; reply: string; hardStop?: boolean }
+      ) => {
+        trace.length = 0;
+        if (turn) {
+          // Built when the loop starts, so it sorts after the message just sent.
+          runAgenticLoopMock.mockImplementationOnce(() => {
+            const reply: Message<unknown> = {
+              id: `a-${turn.reply}`,
+              role: 'assistant',
+              content: {
+                type: 'text',
+                content: turn.reply,
+                modelFamily: provider.apiType,
+                stopReason: turn.hardStop ? 'aborted' : 'end_turn',
+              },
+              timestamp: new Date(),
+              ...(turn.hardStop
+                ? { incomplete: true }
+                : { metadata: provider.stamp(turn.reply, turn.session) }),
+            };
+            return fakeLoopGen(provider.turnEvents(turn.session, reply), {
+              ...completeResult([reply]),
+              status: turn.hardStop ? 'aborted' : 'complete',
+            });
+          });
+        }
+        const builds = vi.mocked(buildAgenticLoopOptionsForContext).mock.calls.length;
+        const { events, error } = await drain({ chatId: 'c1', ...params });
+        await settle();
+        const updates = events.filter(e => e.type === 'chat_updated');
+        lastError = error?.message;
+        return {
+          refused: error && (error.code ?? error.message),
+          loopSaw: loopChatSince(builds),
+          row: sessionFields(await storage.getChat('c1')),
+          lastUpdate: updates.length ? sessionFields(updates.at(-1)?.chat) : undefined,
+          stored: (await storage.getMessages('c1')).map(m => m.content.content),
+          trace: [...trace],
+        };
+      };
+      const retiring = (session: string) =>
+        provider.retiresReplacedSession ? ['scan', `retire ${session}`] : [];
+
+      await seedChat('c1', provider.apiType);
+
+      expect
+        .soft(
+          await step({ mode: 'send', content: 'one' }, { session: 'S1', reply: 't1' }),
+          'first send'
+        )
+        .toEqual({
+          refused: undefined,
+          loopSaw: {},
+          row: provider.live('S1'),
+          lastUpdate: provider.live('S1'),
+          stored: ['one', 't1'],
+          trace: ['adopt S1'],
+        });
+
+      expect
+        .soft(
+          await step(
+            { mode: 'send', content: 'two' },
+            { session: 'S1', reply: 't2', hardStop: true }
+          ),
+          'hard-stopped send on the same session writes no session'
+        )
+        .toEqual({
+          refused: undefined,
+          loopSaw: provider.live('S1'),
+          row: provider.live('S1'),
+          lastUpdate: provider.live('S1'),
+          stored: ['one', 't1', 'two', 't2'],
+          trace: [],
+        });
+
+      expect.soft(await step({ mode: 'send', content: 'three' }), 'send on the partial').toEqual({
+        refused: 'CHAT_INCOMPLETE_TAIL',
+        loopSaw: undefined,
+        row: provider.live('S1'),
+        lastUpdate: undefined,
+        stored: ['one', 't1', 'two', 't2'],
+        trace: [],
+      });
+
+      // Discarding the partial leaves "two" unanswered.
+      await storage.deleteSingleMessage('a-t2');
+      expect
+        .soft(await step({ mode: 'resend', content: 'three' }), 'resend on the unanswered tail')
+        .toEqual({
+          refused: 'CHAT_UNANSWERED_TAIL',
+          loopSaw: undefined,
+          row: provider.live('S1'),
+          lastUpdate: undefined,
+          stored: ['one', 't1', 'two'],
+          trace: [],
+        });
+      expect.soft(lastError).toMatch(/Edit your last message, or roll back/);
+
+      const continuedIn = provider.resumedIn('S1', 'S2');
+      expect
+        .soft(
+          await step({ mode: 'continue' }, { session: continuedIn, reply: 't3' }),
+          'continue re-sends "two" once'
+        )
+        .toEqual({
+          refused: undefined,
+          loopSaw: provider.rewound('S1', 't1'),
+          row: provider.live(continuedIn),
+          lastUpdate: provider.live(continuedIn),
+          stored: ['one', 't1', 'two', 't3'],
+          trace: ['rewind', `adopt ${continuedIn}`, ...retiring('S1')],
+        });
+
+      const [first] = await storage.getMessages('c1');
+      expect
+        .soft(
+          await step({ mode: 'retry', fromMessageId: first.id }, { session: 'S3', reply: 't4' }),
+          'retry from the first message starts over'
+        )
+        .toEqual({
+          refused: undefined,
+          loopSaw: provider.rewound(continuedIn, null),
+          row: provider.live('S3'),
+          lastUpdate: provider.live('S3'),
+          stored: ['one', 't4'],
+          trace: ['truncate', 'rewind', 'adopt S3', ...retiring(continuedIn)],
+        });
+
+      expect
+        .soft(
+          await step({ mode: 'send', content: 'four' }, { session: 'S3', reply: 't5' }),
+          'plain follow-up'
+        )
+        .toEqual({
+          refused: undefined,
+          loopSaw: provider.live('S3'),
+          row: provider.live('S3'),
+          lastUpdate: provider.live('S3'),
+          stored: ['one', 't4', 'four', 't5'],
+          trace: [],
+        });
+    });
+  });
+
+  describe('agy fork source retirement', () => {
+    const forkTurn = (session: string) =>
+      runAgenticLoopMock.mockImplementationOnce(() =>
+        fakeLoopGen([{ type: 'agy_turn', sessionId: session }], completeResult())
+      );
+    const minionChat = (id: string, parentChatId: string, row: Partial<MinionChat>) =>
+      storage.saveMinionChat({
+        id,
+        parentChatId,
+        projectId: 'p1',
+        createdAt: new Date(0),
+        lastModifiedAt: new Date(0),
+        ...row,
+      });
+
+    it('retires a consumed source only when no chat or minion chat names it', async () => {
+      await seedChat('holder', 'agy', { agySessionId: 'src-chat-live' });
+      await seedChat('clone', 'agy', {
+        agyForkFromSessionId: 'src-chat-fork',
+        agyForkFromMessageId: 'step-1',
+      });
+      await minionChat('m1', 'holder', { agyForkFromSessionId: 'src-minion-fork' });
+      await minionChat('m2', 'm1', { agySessionId: 'src-nested-minion' });
+      await minionChat('m3', 'standalone', { agySessionId: 'src-standalone-minion' });
+      const sources = [
+        'src-chat-live',
+        'src-chat-fork',
+        'src-minion-fork',
+        'src-nested-minion',
+        'src-standalone-minion',
+        'src-orphan',
+      ];
+
+      for (const [i, source] of sources.entries()) {
+        await seedChat(`c${i}`, 'agy', {
+          agyForkFromSessionId: source,
+          agyForkFromMessageId: i % 2 ? null : `step-${i}`,
+        });
+        forkTurn(`fork-${i}`);
+        await drain({ chatId: `c${i}`, mode: 'send', content: 'hi' });
+        expect
+          .soft(sessionFields(await storage.getChat(`c${i}`)), `row that consumed ${source}`)
+          .toEqual({ agySessionId: `fork-${i}` });
+      }
+      // A fork point left without a source clears on the live session, and
+      // there is no source to retire.
+      await seedChat('stray', 'agy', { agySessionId: 'agy-live', agyForkFromMessageId: 'step-1' });
+      forkTurn('agy-live');
+      await drain({ chatId: 'stray', mode: 'send', content: 'hi' });
+      expect
+        .soft(sessionFields(await storage.getChat('stray')), 'row with a stray fork point')
+        .toEqual({ agySessionId: 'agy-live' });
+      await settle();
+
+      expect(retireCalls()).toEqual([['agy', 'src-orphan', {}]]);
+    });
+
+    it('aborts a turn whose chat was deleted mid-fork and retires only the session it opened', async () => {
+      await seedChat('c1', 'agy', {
+        agyForkFromSessionId: 'agy-src',
+        agyForkFromMessageId: 'step-1',
+      });
+      runAgenticLoopMock.mockImplementationOnce(() =>
+        (async function* () {
+          await storage.deleteChat('c1');
+          yield { type: 'agy_turn', sessionId: 'agy-fork' } as AgenticLoopEvent;
+          return completeResult();
+        })()
+      );
+      const controller = new AbortController();
+
+      const { events, error } = await drain(
+        { chatId: 'c1', mode: 'send', content: 'hi' },
+        controller
+      );
+      await settle();
+
+      expect(error).toMatchObject({ code: 'CHAT_NOT_FOUND' });
+      // The abort hands the parked session back to agy's pool before it is retired.
+      expect(controller.signal.aborted).toBe(true);
+      expect(events.at(-1)).toMatchObject({ type: 'loop_ended', status: 'error' });
+      expect(registry.list()).toEqual([]);
+      // The deleted row's own fork source is the chat delete's to retire.
+      expect(retireCalls()).toEqual([['agy', 'agy-fork', {}]]);
+    });
+
+    it('retires the consumed source even when the consumer stops at the row update', async () => {
+      await seedChat('c1', 'agy', {
+        agyForkFromSessionId: 'agy-src',
+        agyForkFromMessageId: 'step-1',
+      });
+      forkTurn('agy-fork');
+
+      const gen = runner.run(
+        { chatId: 'c1', mode: 'send', content: 'hi' },
+        new AbortController(),
+        'loop_closed'
+      );
+      for (;;) {
+        const next = await gen.next();
+        if (next.done) throw new Error('no row update');
+        if (next.value.type === 'chat_updated' && next.value.chat.agySessionId) break;
+      }
+      // A streaming consumer that goes away closes the generator here.
+      void gen.return(undefined as never);
+      await settle();
+
+      expect(retireCalls()).toEqual([['agy', 'agy-src', {}]]);
+    });
+  });
+
+  // A rename made while a loop runs must survive the loop's final persist: the
+  // runner patches only the fields it owns instead of writing its whole copy.
+  it('keeps a concurrent rename and still records the loop token totals', async () => {
+    await seedChat('c1', 'chatgpt', { name: 'Original', totalInputTokens: 0 });
+    const assistantMsg = mkAssistantMessage('msg_a1', 'hi');
+    const tokens = { ...NO_TOKENS, inputTokens: 10, outputTokens: 5, cost: 0.001 };
 
     runAgenticLoopMock.mockImplementation(() => {
       async function* gen() {
         yield { type: 'streaming_start' } as AgenticLoopEvent;
         yield { type: 'message_created', message: assistantMsg } as AgenticLoopEvent;
         yield { type: 'tokens_consumed', tokens, isToolCost: false } as AgenticLoopEvent;
-        // Simulate the user renaming the chat mid-run (after the loop already
-        // snapshotted it at start). A whole-object final save would lose this.
+        // After the loop snapshotted the chat at start.
         await storage.patchChat('c1', { name: 'Renamed' }, { touch: true });
         return { status: 'complete', messages: [assistantMsg], tokens } as AgenticLoopResult;
       }
       return gen();
     });
 
-    const gen = runner.run(
-      { chatId: 'c1', mode: 'send', content: 'hi' },
-      new AbortController(),
-      'loop_x'
-    );
-    for await (const _ev of gen) {
-      // drain
-    }
+    await drain({ chatId: 'c1', mode: 'send', content: 'hi' });
 
     const finalChat = await storage.getChat('c1');
     expect(finalChat?.name).toBe('Renamed');

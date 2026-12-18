@@ -8,7 +8,7 @@
  * between minionTool, agenticLoopGenerator, and storage.
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import { minionTool, SAVEPOINT_START, continueTokenFor } from '../minionTool';
 import type {
   APIDefinition,
@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
     sendMessageStream: vi.fn(),
     extractToolUseBlocks: vi.fn(),
     shouldPrependPrefill: vi.fn(() => false),
+    deleteProviderSession: vi.fn(() => Promise.resolve()),
   },
   storage: {} as Record<string, ReturnType<typeof vi.fn>>,
   toolRegistry: {
@@ -56,6 +57,7 @@ vi.mock('../../api/apiService', () => ({
     sendMessageStream = mocks.apiService.sendMessageStream;
     extractToolUseBlocks = mocks.apiService.extractToolUseBlocks;
     shouldPrependPrefill = mocks.apiService.shouldPrependPrefill;
+    deleteProviderSession = mocks.apiService.deleteProviderSession;
   },
   apiService: mocks.apiService,
 }));
@@ -117,6 +119,19 @@ mocks.storage.saveMinionMessage = vi.fn((chatId: string, msg: Message<unknown>) 
   return Promise.resolve();
 }) as ReturnType<typeof vi.fn>;
 mocks.storage.getAttachments = vi.fn(() => Promise.resolve([])) as ReturnType<typeof vi.fn>;
+// The agy session GC walks every project, chat and minion chat for references.
+mocks.storage.getProjects = vi.fn(() =>
+  Promise.resolve([...mockStorageData.projects.values()])
+) as ReturnType<typeof vi.fn>;
+// The parent chat every fixture minion hangs off.
+mocks.storage.getChats = vi.fn((projectId: string) =>
+  Promise.resolve(projectId === 'proj_test' ? [{ id: 'chat_test' }] : [])
+) as ReturnType<typeof vi.fn>;
+mocks.storage.getMinionChats = vi.fn((parentChatId: string) =>
+  Promise.resolve(
+    [...mockStorageData.minionChats.values()].filter(c => c.parentChatId === parentChatId)
+  )
+) as ReturnType<typeof vi.fn>;
 mocks.storage.deleteMessagesAfter = vi.fn((chatId: string, messageId: string) => {
   const messages = mockStorageData.minionMessages.get(chatId) ?? [];
   const idx = messages.findIndex(m => m.id === messageId);
@@ -303,6 +318,16 @@ function setupMockData() {
 }
 
 describe('Minion Integration', () => {
+  // The engine's per-step debug logging costs about as much as the run it
+  // logs. Drop this spy to see it while debugging a test.
+  let quietDebug: ReturnType<typeof vi.spyOn>;
+  beforeAll(() => {
+    quietDebug = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  });
+  afterAll(() => {
+    quietDebug.mockRestore();
+  });
+
   beforeEach(() => {
     vi.clearAllMocks();
     setupMockData();
@@ -1231,55 +1256,49 @@ describe('Minion Integration', () => {
     });
 
     it('returns error when max iterations reached', async () => {
-      // Silence 999 iterations of per-step debug logging so Vitest IPC doesn't dominate runtime.
-      const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => {});
-      try {
-        // Setup: API keeps returning tool_use forever
-        const toolUseBlocks = [
-          {
-            type: 'tool_use' as const,
-            id: 'toolu_1',
-            name: 'memory',
-            input: { command: 'view', path: '/' },
-          },
-        ];
+      // Setup: API keeps returning tool_use forever
+      const toolUseBlocks = [
+        {
+          type: 'tool_use' as const,
+          id: 'toolu_1',
+          name: 'memory',
+          input: { command: 'view', path: '/' },
+        },
+      ];
 
-        const mockResult = {
-          textContent: '',
-          fullContent: toolUseBlocks,
-          stopReason: 'tool_use',
-          inputTokens: 10,
-          outputTokens: 5,
-        };
+      const mockResult = {
+        textContent: '',
+        fullContent: toolUseBlocks,
+        stopReason: 'tool_use',
+        inputTokens: 10,
+        outputTokens: 5,
+      };
 
-        // Return tool_use result every time
-        vi.mocked(apiService.sendMessageStream).mockImplementation(
-          () => createMockStream([], mockResult) as never
-        );
-        vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
+      // Return tool_use result every time
+      vi.mocked(apiService.sendMessageStream).mockImplementation(
+        () => createMockStream([], mockResult) as never
+      );
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue(toolUseBlocks);
 
-        // executeClientSideTool returns normal result (no breakLoop)
-        vi.mocked(executeClientSideTool).mockImplementation(() =>
-          mockToolGenerator({
-            content: 'Files listed',
-            isError: false,
-          })
-        );
+      // executeClientSideTool returns normal result (no breakLoop)
+      vi.mocked(executeClientSideTool).mockImplementation(() =>
+        mockToolGenerator({
+          content: 'Files listed',
+          isError: false,
+        })
+      );
 
-        const toolOptions = DEFAULT_MINION_OPTIONS;
-        const context = createMinionContext();
+      const toolOptions = DEFAULT_MINION_OPTIONS;
+      const context = createMinionContext();
 
-        const result = await collectToolResult(
-          minionTool.execute({ message: 'Infinite loop test' }, toolOptions, context)
-        );
+      const result = await collectToolResult(
+        minionTool.execute({ message: 'Infinite loop test' }, toolOptions, context)
+      );
 
-        expect(result.isError).toBe(true);
-        expect(result.content).toMatch(
-          /^Minion reached maximum iterations \(50\)\n<minionChatId>minion_\w+<\/minionChatId>$/
-        );
-      } finally {
-        debugSpy.mockRestore();
-      }
+      expect(result.isError).toBe(true);
+      expect(result.content).toMatch(
+        /^Minion reached maximum iterations \(50\)\n<minionChatId>minion_\w+<\/minionChatId>$/
+      );
     });
 
     it('returns error when stop reason is max_tokens (truncated)', async () => {
@@ -2396,42 +2415,6 @@ describe('Minion Integration', () => {
       const sent = vi.mocked(apiService.sendMessageStream).mock.calls[0][0] as Message<unknown>[];
       expect(sent.filter(m => m.role === 'user').pop()?.content.content).toBe('Second message');
       expect(mockStorageData.minionChats.get('minion_retry')?.totalInputTokens).toBe(200 - 80 + 90);
-    });
-
-    it('rewinds a claude-agent session to the savepoint only once the retry gets past validation', async () => {
-      const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
-      mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType: 'claude-agent' });
-      const { chat, messages } = setupChatWithSavepoint();
-      messages[1].metadata = { claudeAgentMessageUuid: 'uuid-1', claudeAgentSessionId: 'sess-1' };
-      messages[3].metadata = {
-        ...messages[3].metadata,
-        claudeAgentMessageUuid: 'uuid-2',
-        claudeAgentSessionId: 'sess-1',
-      };
-      // A run that threw skips the failure rewind, leaving the session on its turn.
-      chat.claudeAgentSessionId = 'sess-1';
-
-      const model = mockStorageData.models.get('api_test:claude-3-sonnet')!;
-      mockStorageData.models.clear();
-      const failed = await collectToolResult(
-        minionTool.execute({ action: 'retry', minionChatId: 'minion_retry' }, toolOptions, context)
-      );
-      expect(failed.isError).toBe(true);
-      const afterRefusal = mockStorageData.minionChats.get('minion_retry')!;
-      expect(afterRefusal.claudeAgentSessionId).toBe('sess-1');
-      expect(afterRefusal.claudeAgentResumeAt).toBeUndefined();
-
-      mockStorageData.models.set('api_test:claude-3-sonnet', model);
-      setupMockStream();
-      const retried = await collectToolResult(
-        minionTool.execute({ action: 'retry', minionChatId: 'minion_retry' }, toolOptions, context)
-      );
-      expect(retried.isError).toBeUndefined();
-      const sendOptions = vi.mocked(apiService.sendMessageStream).mock.calls[0][3];
-      expect(sendOptions).toMatchObject({
-        claudeAgentSessionId: 'sess-1',
-        claudeAgentResumeAt: 'uuid-1',
-      });
     });
 
     it('a retry refused by the model list, a missing file or the project tools keeps the failed run for the next retry', async () => {
@@ -3982,51 +3965,6 @@ describe('Minion Integration', () => {
       ]);
     }
 
-    it('does nothing for an agy minion: the next message lands after the failed run', async () => {
-      // agy holds the conversation and cannot rewind it, so dropping our copy
-      // of the failed run would only make the two transcripts disagree.
-      seedFailedRun('minion_agy', { agySessionId: 'agy-sess' });
-      setupMockStream();
-
-      const result = await collectToolResult(
-        minionTool.execute(
-          { message: 'New instruction', minionChatId: 'minion_agy' },
-          toolOptions,
-          context
-        )
-      );
-
-      expect(result.isError).toBeUndefined();
-      expect(storage.deleteMessagesAfter).not.toHaveBeenCalledWith('minion_agy', expect.anything());
-      expect(vi.mocked(apiService.sendMessageStream).mock.calls.at(-1)![3]).toMatchObject({
-        agySessionId: 'agy-sess',
-      });
-    });
-
-    it.each([
-      ['action: retry', { action: 'retry' }, toolOptions],
-      [
-        'a continue token',
-        { minionChatId: 'abcd1234@minion_agy_retry', message: 'Again' },
-        { ...toolOptions, continueTokens: true },
-      ],
-    ])('refuses %s on an agy minion and deletes nothing', async (_label, input, options) => {
-      seedFailedRun('minion_agy_retry', { agySessionId: 'agy-sess' });
-      setupMockStream();
-
-      const result = await collectToolResult(
-        minionTool.execute({ minionChatId: 'minion_agy_retry', ...input }, options, context)
-      );
-
-      expect(result.isError).toBe(true);
-      expect(result.content).toContain("runs on agy, whose conversation can't be rolled back");
-      expect(storage.deleteMessagesAfter).not.toHaveBeenCalledWith(
-        'minion_agy_retry',
-        expect.anything()
-      );
-      expect(apiService.sendMessageStream).not.toHaveBeenCalled();
-    });
-
     it('stores the agy session id on the minion chat as soon as the turn opens it', async () => {
       seedFailedRun('minion_agy_new', { savepoint: undefined });
       const mockStream = createMockStream(
@@ -4047,42 +3985,6 @@ describe('Minion Integration', () => {
       );
 
       expect(mockStorageData.minionChats.get('minion_agy_new')?.agySessionId).toBe('agy-new');
-    });
-
-    it('refuses switching a minion chat with non-agy history onto an agy model', async () => {
-      mockStorageData.apiDefinitions.set('api_agy', {
-        ...mockStorageData.apiDefinitions.get('api_test')!,
-        id: 'api_agy',
-        apiType: 'agy',
-      });
-      mockStorageData.models.set('api_agy:gemini-4-hydrogen', {
-        id: 'gemini-4-hydrogen',
-        name: 'Gemini 4 Hydrogen',
-        apiType: 'agy',
-        inputPrice: 0,
-        outputPrice: 0,
-        contextWindow: 1048576,
-        maxOutputTokens: 65536,
-        supportsTools: true,
-      });
-      seedFailedRun('minion_non_agy_history', { savepoint: undefined });
-      const seeded = mockStorageData.minionMessages.get('minion_non_agy_history')!;
-      seeded[1].content.modelFamily = 'anthropic';
-
-      const result = await collectToolResult(
-        minionTool.execute(
-          { message: 'Continue on agy', minionChatId: 'minion_non_agy_history' },
-          {
-            ...toolOptions,
-            model: { apiDefinitionId: 'api_agy', modelId: 'gemini-4-hydrogen' },
-          },
-          context
-        )
-      );
-
-      expect(result.isError).toBe(true);
-      expect(result.content).toContain('agy cannot continue a conversation it did not start');
-      expect(apiService.sendMessageStream).not.toHaveBeenCalled();
     });
 
     it('a Phase 2 error leaves the failed run in place for the next continuation', async () => {
@@ -5536,101 +5438,6 @@ describe('Minion Integration', () => {
       ]);
     });
 
-    describe('claude-agent session', () => {
-      const stampedChat = (savepoint: string, over: Partial<MinionChat> = {}) => {
-        const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
-        mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType: 'claude-agent' });
-        const seeded = seedChat(
-          'minion_tok_ca',
-          [
-            ['user', 'ca0', 'First'],
-            ['assistant', 'ca1', 'One'],
-            ['user', 'ca2', 'Second'],
-            ['assistant', 'ca3', 'Two'],
-          ],
-          { savepoint, claudeAgentSessionId: 'sess-1', ...over }
-        );
-        const stored = mockStorageData.minionMessages.get(seeded.chat.id)!;
-        stored[1].metadata = { claudeAgentMessageUuid: 'uuid-1', claudeAgentSessionId: 'sess-1' };
-        stored[3].metadata = { claudeAgentMessageUuid: 'uuid-3', claudeAgentSessionId: 'sess-1' };
-        return seeded.chat;
-      };
-
-      it('rewinds the session to the token on a rollback', async () => {
-        const chat = stampedChat('msg_asst_ca3');
-        reply('One again');
-        const result = await run({ minionChatId: `ca1@${chat.id}`, message: 'Second, again' });
-        expect(result.isError).toBeUndefined();
-        expect(lastSent()[3]).toMatchObject({
-          claudeAgentSessionId: 'sess-1',
-          claudeAgentResumeAt: 'uuid-1',
-        });
-      });
-
-      it('leaves the session where it was when a token call fails validation', async () => {
-        const chat = stampedChat('msg_asst_ca3');
-        const listed: ToolOptions = { ...toolOptions, ...listedModels };
-        const refused = await run(
-          {
-            minionChatId: `ca1@${chat.id}`,
-            message: 'Second, again',
-            model: 'api_test:claude-3-opus',
-          },
-          listed
-        );
-        expect(refused).toEqual({ content: unlistedModelError, isError: true });
-        expect(mockStorageData.minionChats.get(chat.id)).toMatchObject({
-          savepoint: 'msg_asst_ca3',
-          claudeAgentSessionId: 'sess-1',
-        });
-        expect(mockStorageData.minionChats.get(chat.id)?.claudeAgentResumeAt).toBeUndefined();
-        expect(transcript(chat.id)).toEqual(['First', 'One', 'Second', 'Two']);
-        expect(storage.saveMinionChat).not.toHaveBeenCalled();
-        expect(storage.deleteMessagesAfter).not.toHaveBeenCalled();
-
-        reply('One again');
-        await run({ minionChatId: `ca1@${chat.id}`, message: 'Second, again' }, listed);
-        expect(lastSent()[3]).toMatchObject({
-          claudeAgentSessionId: 'sess-1',
-          claudeAgentResumeAt: 'uuid-1',
-        });
-      });
-
-      it('rewinds to the last assistant turn at or before the token, before the send', async () => {
-        // A user-message token (an error token can name one) resumes at the turn
-        // before it; with no assistant turn before it, the session is dropped.
-        const cases: Array<[token: string, pointId: string, anchor: string | undefined]> = [
-          ['ca2', 'msg_user_ca2', 'uuid-1'],
-          ['ca0', 'msg_user_ca0', undefined],
-        ];
-        for (const [token, pointId, anchor] of cases) {
-          const chat = stampedChat('msg_asst_ca3');
-          const atSend = replyObserving(chat.id, 'Again');
-          const result = await run({ minionChatId: `${token}@${chat.id}`, message: 'Redo' });
-          expect(result.isError).toBeUndefined();
-          expect(storage.deleteMessagesAfter).toHaveBeenLastCalledWith(chat.id, pointId);
-          expect(atSend.chat?.savepoint).toBe(pointId);
-          expect(atSend.chat?.claudeAgentResumeAt).toBe(anchor);
-          expect(atSend.chat?.claudeAgentSessionId).toBe(anchor && 'sess-1');
-          expect(lastSent()[3].claudeAgentResumeAt).toBe(anchor);
-          expect(lastSent()[3].claudeAgentSessionId).toBe(anchor && 'sess-1');
-        }
-      });
-
-      it('resumes at the token again when a failed run rewound the session past it', async () => {
-        // The failed second turn rewound the session to the savepoint's turn.
-        const chat = stampedChat('msg_asst_ca1', { claudeAgentResumeAt: 'uuid-1' });
-        reply('Three');
-        const result = await run({ minionChatId: `ca3@${chat.id}`, message: 'Go on' });
-        expect(result.isError).toBeUndefined();
-        expect(storage.deleteMessagesAfter).not.toHaveBeenCalled();
-        expect(lastSent()[3]).toMatchObject({
-          claudeAgentSessionId: 'sess-1',
-          claudeAgentResumeAt: 'uuid-3',
-        });
-      });
-    });
-
     describe('verifyFeedback', () => {
       const options: ToolOptions = { ...toolOptions, verifyFeedback: true };
       const note = '[Previous attempt was rejected by verification: too short]';
@@ -5825,6 +5632,787 @@ describe('Minion Integration', () => {
       expect(mockStorageData.minionChats.get(id)).toMatchObject({
         enabledTools: ['memory'],
         outputFormat: 'json',
+      });
+    });
+  });
+
+  describe('providers that keep their own conversation (claude-agent, agy)', () => {
+    type Provider = 'claude-agent' | 'agy';
+    /** What follows the savepoint turn in a seeded chat. */
+    type Tail = 'none' | 'failed' | 'stopped' | 'unanswered' | 'rejected';
+    type SeedOptions = { tail?: Tail; stamped?: boolean; over?: Partial<MinionChat> };
+    const model = { apiDefinitionId: 'api_test', modelId: 'claude-3-sonnet' };
+    const tokens: ToolOptions = { model, continueTokens: true };
+    const context = createMinionContext();
+    const run = (input: Record<string, unknown>, options: ToolOptions = { model }) =>
+      collectToolResult(minionTool.execute(input, options, context));
+    const transcript = (id: string) =>
+      (mockStorageData.minionMessages.get(id) ?? []).map(m => m.content.content);
+    const sendOptions = () => vi.mocked(apiService.sendMessageStream).mock.calls.at(-1)![3];
+    // This storage answers at once, so the GC's walk is all microtasks: one
+    // macrotask turn sees it through.
+    const flushGc = () => new Promise(resolve => setImmediate(resolve));
+    /** The agy sessions the GC asked agy to delete, in order. */
+    const retired = () =>
+      vi.mocked(apiService.deleteProviderSession).mock.calls.map(call => (call as unknown[])[1]);
+    const useProvider = (apiType: APIType) => {
+      const apiDef = mockStorageData.apiDefinitions.get('api_test')!;
+      mockStorageData.apiDefinitions.set('api_test', { ...apiDef, apiType });
+    };
+
+    /** The provider-session fields of a row or of a send's options, unset ones included. */
+    const sessionFields = (provider: Provider, fields: Partial<MinionChat> | undefined) =>
+      provider === 'agy'
+        ? {
+            agySessionId: fields?.agySessionId,
+            agyForkFromSessionId: fields?.agyForkFromSessionId,
+            agyForkFromMessageId: fields?.agyForkFromMessageId,
+          }
+        : {
+            claudeAgentSessionId: fields?.claudeAgentSessionId,
+            claudeAgentResumeAt: fields?.claudeAgentResumeAt,
+          };
+
+    /** Where the provider resumes at the send: after finished turn `n`, or from scratch. */
+    const resumesAt = (provider: Provider, n: number | undefined) =>
+      provider === 'agy'
+        ? {
+            agySessionId: undefined,
+            agyForkFromSessionId: 'agy-1',
+            agyForkFromMessageId: n === undefined ? null : `step-${n}`,
+          }
+        : {
+            claudeAgentSessionId: n === undefined ? undefined : 'sess-1',
+            claudeAgentResumeAt: n === undefined ? undefined : `uuid-${n}`,
+          };
+
+    /** A row after a turn in `sessionId`: that session is live, nothing pending. */
+    const settledOn = (provider: Provider, sessionId: string) =>
+      provider === 'agy'
+        ? {
+            agySessionId: sessionId,
+            agyForkFromSessionId: undefined,
+            agyForkFromMessageId: undefined,
+          }
+        : { claudeAgentSessionId: sessionId, claudeAgentResumeAt: undefined };
+
+    /**
+     * The next reply. On agy it opens `agySession` first, as agy does before
+     * any output; `providerExtra` stamps the reply. The returned record gets
+     * the minion_m row as the send found it.
+     */
+    const replyOn = (
+      provider: Provider,
+      text: string,
+      {
+        stopReason = 'end_turn',
+        agySession = 'agy-2',
+        providerExtra,
+      }: { stopReason?: string; agySession?: string; providerExtra?: Record<string, string> } = {}
+    ) => {
+      const atSend: { row?: MinionChat } = {};
+      vi.mocked(apiService.sendMessageStream).mockImplementationOnce(() => {
+        atSend.row = { ...mockStorageData.minionChats.get('minion_m')! };
+        return createMockStream(
+          provider === 'agy' ? [{ type: 'agy_session', sessionId: agySession } as never] : [],
+          {
+            textContent: text,
+            fullContent: [{ type: 'text', text }],
+            stopReason,
+            inputTokens: 10,
+            outputTokens: 5,
+            ...(providerExtra && { providerExtra }),
+          }
+        ) as never;
+      });
+      return atSend;
+    };
+
+    /**
+     * Two finished exchanges (turns 1 and 3) with the savepoint on the second,
+     * then a `tail`: by default a failed run, a user message and an error
+     * reply. Ids are `msg_<role>_<n>`, so token `n` names message `n`. Replies
+     * carry the provider's stamp unless `stamped` is off (legacy agy turns); a
+     * failed or stopped reply carries one too, which a rewind must skip. A
+     * rejected run's reply finished (stamped, a rewind could land on it), but
+     * the run failed (a verify reject, an abnormal stop), so the savepoint
+     * stayed on turn 3.
+     */
+    function seedChat(
+      provider: Provider,
+      id: string,
+      { tail = 'failed', stamped = true, over = {} }: SeedOptions = {}
+    ) {
+      const user = (n: number, text: string): Message<unknown> => ({
+        id: `msg_user_${n}`,
+        role: 'user',
+        content: { type: 'text', content: text },
+        timestamp: new Date(),
+      });
+      const reply = (n: number, text: string, stopReason: 'end_turn' | 'error' | 'aborted') => ({
+        id: `msg_asst_${n}`,
+        role: 'assistant' as const,
+        content: { type: 'text' as const, content: text, modelFamily: provider, stopReason },
+        timestamp: new Date(),
+        ...(stamped && {
+          metadata:
+            provider === 'agy'
+              ? { agyMessageId: `step-${n}` }
+              : { claudeAgentMessageUuid: `uuid-${n}`, claudeAgentSessionId: 'sess-1' },
+        }),
+      });
+      const tails: Record<Tail, Message<unknown>[]> = {
+        none: [],
+        failed: [user(4, 'Third'), reply(5, '', 'error')],
+        stopped: [user(4, 'Third'), reply(5, 'Thr', 'aborted')],
+        unanswered: [user(4, 'Third')],
+        rejected: [user(4, 'Third'), reply(5, 'Thr', 'end_turn')],
+      };
+      mockStorageData.minionMessages.set(id, [
+        user(0, 'First'),
+        reply(1, 'One', 'end_turn'),
+        user(2, 'Second'),
+        reply(3, 'Two', 'end_turn'),
+        ...tails[tail],
+      ]);
+      mockStorageData.minionChats.set(id, {
+        id,
+        parentChatId: 'chat_test',
+        projectId: 'proj_test',
+        createdAt: new Date(),
+        lastModifiedAt: new Date(),
+        savepoint: 'msg_asst_3',
+        ...(provider === 'agy' ? { agySessionId: 'agy-1' } : { claudeAgentSessionId: 'sess-1' }),
+        ...over,
+      });
+    }
+
+    /**
+     * The provider's own conversation store, driven only by what the minion
+     * sends. claude-agent mints a uuid per turn and resumes a session cut
+     * after `claudeAgentResumeAt`. agy numbers turns by position (step-1,
+     * step-3, ...) and forks a new session after `agyForkFromMessageId`, so
+     * the turns after a fork point get the ids the dropped ones had. Every
+     * reply is "<prompt> done". A session or anchor it doesn't hold (a
+     * retired session included) fails the run with the reason.
+     */
+    function fakeProvider(provider: Provider) {
+      type Turn = { stamp: string; prompt: string; reply: string };
+      const sessions = new Map<string, Turn[]>();
+      let opened = 0;
+      let minted = 0;
+      let nextStopReason = 'end_turn';
+      let lastTurn = { sessionId: '', stamp: '' };
+
+      const open = (turns: Turn[]) => {
+        const sessionId = `${provider === 'agy' ? 'agy' : 'sess'}-${++opened}`;
+        sessions.set(sessionId, turns);
+        return sessionId;
+      };
+      /** A copy of the session's turns through `anchor`: all without one, none for null. */
+      const turnsThrough = (sessionId: string, anchor?: string | null) => {
+        const turns = sessions.get(sessionId);
+        if (!turns) throw new Error(`${provider} holds no session ${sessionId}`);
+        if (anchor === null) return [];
+        const at =
+          anchor === undefined ? turns.length - 1 : turns.findIndex(t => t.stamp === anchor);
+        if (at === -1) throw new Error(`${provider} session ${sessionId} holds no turn ${anchor}`);
+        return turns.slice(0, at + 1);
+      };
+      type SendOptions = Partial<MinionChat> & { claudeAgentForkSession?: boolean };
+      const sessionFor = (opts: SendOptions) => {
+        if (provider === 'agy') {
+          const { agySessionId, agyForkFromSessionId, agyForkFromMessageId } = opts;
+          if (agyForkFromSessionId) {
+            return open(turnsThrough(agyForkFromSessionId, agyForkFromMessageId));
+          }
+          if (!agySessionId) return open([]);
+          turnsThrough(agySessionId);
+          return agySessionId;
+        }
+        const { claudeAgentSessionId, claudeAgentResumeAt, claudeAgentForkSession } = opts;
+        if (!claudeAgentSessionId) return open([]);
+        const kept = turnsThrough(claudeAgentSessionId, claudeAgentResumeAt);
+        if (claudeAgentForkSession) return open(kept);
+        sessions.set(claudeAgentSessionId, kept);
+        return claudeAgentSessionId;
+      };
+
+      async function* turn(messages: Message<unknown>[], opts: SendOptions) {
+        const sessionId = sessionFor(opts);
+        if (provider === 'agy') yield { type: 'agy_session', sessionId };
+        const turns = sessions.get(sessionId)!;
+        const prompt = String(messages.at(-1)?.content.content);
+        const stamp = provider === 'agy' ? `step-${2 * turns.length + 1}` : `uuid-${++minted}`;
+        const reply = `${prompt} done`;
+        turns.push({ stamp, prompt, reply });
+        lastTurn = { sessionId, stamp };
+        const stopReason = nextStopReason;
+        nextStopReason = 'end_turn';
+        return {
+          textContent: reply,
+          fullContent: [{ type: 'text', text: reply }],
+          stopReason,
+          inputTokens: 10,
+          outputTokens: 5,
+          providerExtra:
+            provider === 'agy'
+              ? { agyMessageId: stamp }
+              : { claudeAgentMessageUuid: stamp, claudeAgentSessionId: sessionId },
+        };
+      }
+
+      vi.mocked(apiService.sendMessageStream).mockImplementation(((
+        messages: Message<unknown>[],
+        _modelId: string,
+        _apiDef: APIDefinition,
+        opts: SendOptions
+      ) => turn(messages, opts)) as never);
+      vi.mocked(apiService.deleteProviderSession).mockImplementation((...args: unknown[]) => {
+        sessions.delete(args[1] as string);
+        return Promise.resolve();
+      });
+      return {
+        stopNextWith: (stopReason: string) => (nextStopReason = stopReason),
+        lastTurn: () => lastTurn,
+        /** The texts the provider holds in `sessionId`, in transcript order. */
+        conversation: (sessionId: string) =>
+          (sessions.get(sessionId) ?? []).flatMap(t => [t.prompt, t.reply]),
+      };
+    }
+
+    beforeEach(() => {
+      // Replies queued for a call a test expects refused must not leak.
+      vi.mocked(apiService.sendMessageStream).mockReset();
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+    });
+
+    afterEach(() => {
+      vi.mocked(apiService.sendMessageStream).mockReset();
+      vi.mocked(apiService.deleteProviderSession).mockReset();
+    });
+
+    describe.each(['claude-agent', 'agy'] as const)('%s', provider => {
+      beforeEach(() => useProvider(provider));
+
+      it('a token from any message drops what follows it and resumes after the last finished turn at or before it', async () => {
+        // Turns 1 and 3 finished. "failed run": the savepoint on 3, then a run
+        // whose reply 5 errored. "rejected run": the savepoint on 1, then a run
+        // whose reply 3 finished but was rejected; claude-agent rewound to
+        // turn 1 when that run failed, agy waits for the rollback.
+        const histories: Array<[string, SeedOptions]> = [
+          ['failed run', {}],
+          [
+            'rejected run',
+            {
+              tail: 'none',
+              over: {
+                savepoint: 'msg_asst_1',
+                ...(provider === 'claude-agent' && { claudeAgentResumeAt: 'uuid-1' }),
+              },
+            },
+          ],
+        ];
+        const lastFinishedAtOrBefore = (index: number) => [3, 1].find(n => n <= index);
+        for (const [history, seed] of histories) {
+          seedChat(provider, 'minion_m', seed);
+          const seeded = mockStorageData.minionMessages.get('minion_m')!.map(m => m.id);
+          const seededText = transcript('minion_m');
+          for (const [index, pointId] of seeded.entries()) {
+            const label = `${history}, token of message ${index}`;
+            seedChat(provider, 'minion_m', seed);
+            vi.mocked(storage.deleteMessagesAfter).mockClear();
+            const atSend = replyOn(provider, 'Again');
+            const result = await run(
+              { minionChatId: `${continueTokenFor(pointId)}@minion_m`, message: 'Redo' },
+              tokens
+            );
+            expect.soft(result.isError, label).toBeUndefined();
+            const resume = resumesAt(provider, lastFinishedAtOrBefore(index));
+            expect.soft(sessionFields(provider, sendOptions()), label).toEqual(resume);
+            // The rollback and the rewind are stored before the send.
+            expect.soft(atSend.row?.savepoint, label).toBe(pointId);
+            expect.soft(sessionFields(provider, atSend.row), label).toEqual(resume);
+            if (index < seeded.length - 1) {
+              expect
+                .soft(storage.deleteMessagesAfter, label)
+                .toHaveBeenCalledExactlyOnceWith('minion_m', pointId);
+            } else {
+              expect.soft(storage.deleteMessagesAfter, label).not.toHaveBeenCalled();
+            }
+            expect
+              .soft(transcript('minion_m'), label)
+              .toEqual([...seededText.slice(0, index + 1), 'Redo', 'Again']);
+          }
+        }
+      });
+
+      it('refuses a plain continue after a failed, stopped, unanswered or rejected run, and every way out drops that run', async () => {
+        const reasons: Record<Exclude<Tail, 'none'>, string> = {
+          failed: 'its last run failed',
+          stopped: 'its last run was stopped',
+          unanswered: 'its last message got no reply',
+          rejected: 'its last run failed',
+        };
+        const next = { minionChatId: 'minion_m', message: 'Next' };
+        const ways: Array<[string, Record<string, unknown>, ToolOptions]> = [
+          ['plain', next, { model }],
+          ['plain with tokens on', next, tokens],
+          ['autoRollback', next, { model, autoRollback: true }],
+          ['autoRollback with tokens on', next, { ...tokens, autoRollback: true }],
+          ['retry', { action: 'retry', minionChatId: 'minion_m' }, { model }],
+          ['the token of turn 3', { ...next, minionChatId: '3@minion_m' }, tokens],
+        ];
+        // An overlay rollback can delete the savepoint: autoRollback then has
+        // nothing to roll back to, and there's no savepoint to retry. Only the
+        // tail can lock then, and a rejected run's finished reply doesn't.
+        // Every way out from a rejected run must land on turn 3, not on its
+        // stamped reply 5.
+        const savepoints = ['msg_asst_3', SAVEPOINT_START, 'msg_gone'];
+        for (const tail of ['failed', 'stopped', 'unanswered', 'rejected'] as const) {
+          for (const savepoint of savepoints) {
+            for (const [way, input, options] of ways) {
+              if (savepoint === 'msg_gone' && (way === 'retry' || tail === 'rejected')) continue;
+              const label = `${tail} run, savepoint ${savepoint}, ${way}`;
+              seedChat(provider, 'minion_m', { tail, over: { savepoint } });
+              const seeded = transcript('minion_m');
+              vi.clearAllMocks();
+              const refused =
+                way.startsWith('plain') || (options.autoRollback && savepoint === 'msg_gone');
+              if (refused) {
+                const exits = [
+                  ...(options.autoRollback
+                    ? []
+                    : ['use action "retry" (with or without a new message)']),
+                  ...(options.continueTokens
+                    ? ['continue from an earlier result with its continue token']
+                    : []),
+                  'start a new minion chat',
+                ];
+                expect.soft(await run(input, options), label).toEqual({
+                  content: `Error: Minion chat minion_m can't take a plain follow-up: ${reasons[tail]}, and ${provider} keeps its own copy of the conversation. To go on, ${exits.join(', or ')}.`,
+                  isError: true,
+                });
+                expect.soft(transcript('minion_m'), label).toEqual(seeded);
+                expect.soft(storage.saveMinionChat, label).not.toHaveBeenCalled();
+                expect.soft(storage.saveMinionMessage, label).not.toHaveBeenCalled();
+                expect.soft(apiService.sendMessageStream, label).not.toHaveBeenCalled();
+                continue;
+              }
+              replyOn(provider, 'Done');
+              expect.soft((await run(input, options)).isError, label).toBeUndefined();
+              // Retry and autoRollback go back to the savepoint, the token to its turn.
+              const fromStart = savepoint === SAVEPOINT_START && way !== 'the token of turn 3';
+              const sent = (input.message as string | undefined) ?? (fromStart ? 'First' : 'Third');
+              expect
+                .soft(transcript('minion_m'), label)
+                .toEqual([...(fromStart ? [] : seeded.slice(0, 4)), sent, 'Done']);
+              expect
+                .soft(sessionFields(provider, sendOptions()), label)
+                .toEqual(resumesAt(provider, fromStart ? undefined : 3));
+              if (fromStart) {
+                expect
+                  .soft(storage.deleteMessageAndAfter, label)
+                  .toHaveBeenCalledExactlyOnceWith('minion_m', 'msg_user_0');
+              } else {
+                expect
+                  .soft(storage.deleteMessagesAfter, label)
+                  .toHaveBeenCalledExactlyOnceWith('minion_m', 'msg_asst_3');
+              }
+            }
+          }
+        }
+      });
+
+      it('refuses a plain continue on a failed run, and its error token leads back to the savepoint unless another message shares it', async () => {
+        seedChat(provider, 'minion_m', { tail: 'none' });
+        replyOn(provider, 'Trunc', { stopReason: 'max_tokens', agySession: 'agy-1' });
+        const failed = await run({ minionChatId: 'minion_m', message: 'Third' }, tokens);
+        const savepointToken = continueTokenFor('msg_asst_3');
+        expect(failed).toMatchObject({
+          isError: true,
+          content: `Minion ended unexpectedly (max_tokens)\n<minionChatId>minion_m</minionChatId>\n<continueToken>${savepointToken}</continueToken>`,
+        });
+
+        vi.mocked(storage.saveMinionChat).mockClear();
+        vi.mocked(storage.saveMinionMessage).mockClear();
+        const plain = await run({ minionChatId: 'minion_m', message: 'Fourth' }, tokens);
+        expect(plain).toEqual({
+          content: `Error: Minion chat minion_m can't take a plain follow-up: its last run failed, and ${provider} keeps its own copy of the conversation. To go on, use action "retry" (with or without a new message), or continue from an earlier result with its continue token, or start a new minion chat.`,
+          isError: true,
+        });
+        expect(storage.saveMinionChat).not.toHaveBeenCalled();
+        expect(storage.saveMinionMessage).not.toHaveBeenCalled();
+        expect(apiService.sendMessageStream).toHaveBeenCalledOnce();
+
+        replyOn(provider, 'Three');
+        const resumed = await run(
+          { minionChatId: `${savepointToken}@minion_m`, message: 'Fourth' },
+          tokens
+        );
+        expect(resumed.isError).toBeUndefined();
+        expect(storage.deleteMessagesAfter).toHaveBeenCalledWith('minion_m', 'msg_asst_3');
+        expect(sendOptions()).toMatchObject(resumesAt(provider, 3));
+        expect(transcript('minion_m')).toEqual([
+          'First',
+          'One',
+          'Second',
+          'Two',
+          'Fourth',
+          'Three',
+        ]);
+
+        // msg_user_3 and msg_asst_3 share token 3: an ambiguous token would be
+        // refused, so the error carries none.
+        seedChat(provider, 'minion_m', { tail: 'none' });
+        mockStorageData.minionMessages.get('minion_m')![2].id = 'msg_user_3';
+        replyOn(provider, 'Trunc', { stopReason: 'max_tokens', agySession: 'agy-1' });
+        expect(await run({ minionChatId: 'minion_m', message: 'Third' }, tokens)).toMatchObject({
+          isError: true,
+          content: 'Minion ended unexpectedly (max_tokens)\n<minionChatId>minion_m</minionChatId>',
+        });
+      });
+
+      it('gives a failed first run no token, and its retry starts the provider over', async () => {
+        const fake = fakeProvider(provider);
+        fake.stopNextWith('max_tokens');
+        const failed = await run({ message: 'Summarize' }, tokens);
+        const id = [...mockStorageData.minionChats.keys()].at(-1)!;
+        const firstMessageId = mockStorageData.minionMessages.get(id)![0].id;
+        expect(failed).toMatchObject({
+          isError: true,
+          content: `Minion ended unexpectedly (max_tokens)\n<minionChatId>${id}</minionChatId>`,
+        });
+
+        expect((await run({ action: 'retry', minionChatId: id }, tokens)).isError).toBeUndefined();
+        expect(storage.deleteMessageAndAfter).toHaveBeenCalledExactlyOnceWith(id, firstMessageId);
+        // claude-agent dropped its session when the run failed; agy forks a
+        // fresh session off its own now.
+        expect(sessionFields(provider, sendOptions())).toEqual(resumesAt(provider, undefined));
+        const retrySession = fake.lastTurn().sessionId;
+        expect(retrySession).toBe(provider === 'agy' ? 'agy-2' : 'sess-2');
+        expect(sessionFields(provider, mockStorageData.minionChats.get(id))).toEqual(
+          settledOn(provider, retrySession)
+        );
+        expect(transcript(id)).toEqual(['Summarize', 'Summarize done']);
+        expect(fake.conversation(retrySession)).toEqual(transcript(id));
+        await flushGc();
+        // agy retires the session it forked away from; claude-agent sessions stay.
+        expect(retired()).toEqual(provider === 'agy' ? ['agy-1'] : []);
+      });
+
+      it('rolls back again inside a rolled-back chat, from tokens on either side of the first rollback', async () => {
+        const fake = fakeProvider(provider);
+        type Exchange = {
+          prompt: string;
+          token: string;
+          replyId: string;
+          stamp: string;
+          session: string;
+        };
+        let id = '';
+        let line: Exchange[] = [];
+
+        /**
+         * Sends `prompt` as a plain continue, or from `from`'s token, and checks
+         * the chat and the provider against `line`, the exchanges the chat
+         * should show.
+         */
+        async function send(prompt: string, from?: Exchange): Promise<Exchange> {
+          const label = from ? `"${prompt}" from the token of "${from.prompt}"` : `"${prompt}"`;
+          const before = mockStorageData.minionChats.get(id);
+          vi.mocked(storage.deleteMessagesAfter).mockClear();
+          const minionChatId = from ? `${from.token}@${id}` : id || undefined;
+          const result = await run({ minionChatId, message: prompt }, tokens);
+          expect(result.isError, `${label}: ${result.content}`).toBeUndefined();
+          id ||= [...mockStorageData.minionChats.keys()].at(-1)!;
+
+          // A token keeps everything up to its message. claude-agent resumes at
+          // that turn's uuid in the session that stamped it. agy forks the live
+          // session after the turn's step id, which only that session resolves.
+          const kept = from ? line.slice(0, line.indexOf(from) + 1) : line;
+          const resume = !from
+            ? sessionFields(provider, before)
+            : provider === 'agy'
+              ? {
+                  agySessionId: undefined,
+                  agyForkFromSessionId: before?.agySessionId,
+                  agyForkFromMessageId: from.stamp,
+                }
+              : { claudeAgentSessionId: from.session, claudeAgentResumeAt: from.stamp };
+          expect.soft(sessionFields(provider, sendOptions()), label).toEqual(resume);
+          if (kept.length < line.length) {
+            expect
+              .soft(storage.deleteMessagesAfter, label)
+              .toHaveBeenCalledExactlyOnceWith(id, from!.replyId);
+          } else {
+            expect.soft(storage.deleteMessagesAfter, label).not.toHaveBeenCalled();
+          }
+
+          const { sessionId, stamp } = fake.lastTurn();
+          const replyId = mockStorageData.minionMessages.get(id)!.at(-1)!.id;
+          const token: string = JSON.parse(result.content).continueToken;
+          const exchange = { prompt, token, replyId, stamp, session: sessionId };
+          line = [...kept, exchange];
+          expect.soft(exchange.token, label).toBe(continueTokenFor(replyId));
+          expect
+            .soft(transcript(id), label)
+            .toEqual(line.flatMap(e => [e.prompt, `${e.prompt} done`]));
+          const row = mockStorageData.minionChats.get(id)!;
+          expect.soft(row.savepoint, label).toBe(replyId);
+          expect.soft(sessionFields(provider, row), label).toEqual(settledOn(provider, sessionId));
+          // What the provider will build on is what the chat shows.
+          expect.soft(fake.conversation(sessionId), label).toEqual(transcript(id));
+          await flushGc();
+          return exchange;
+        }
+
+        const one = await send('Task 1');
+        const two = await send('Task 2');
+        const three = await send('Task 3');
+        const threeAgain = await send('Task 3, again', two);
+        if (provider === 'agy') {
+          // Positional ids: the rolled-back chat's turn 3 has the dropped one's id.
+          expect(threeAgain.stamp).toBe(three.stamp);
+        }
+        await send('Task 4');
+        await send('Task 4, again', threeAgain);
+        await send('Task 2, again', one);
+
+        // A token from a branch a rollback dropped no longer resolves.
+        const before = transcript(id);
+        const sends = vi.mocked(apiService.sendMessageStream).mock.calls.length;
+        expect(
+          await run({ minionChatId: `${three.token}@${id}`, message: 'Task 4' }, tokens)
+        ).toEqual({
+          content: `Error: Continue token "${three.token}" is not in minion chat ${id}: rolled back past it, or copied wrong. Resend to reattempt.`,
+          isError: true,
+        });
+        expect(transcript(id)).toEqual(before);
+        expect(apiService.sendMessageStream).toHaveBeenCalledTimes(sends);
+
+        // Each agy fork retires the session it left; claude-agent rewinds in place.
+        expect(retired()).toEqual(provider === 'agy' ? ['agy-1', 'agy-2', 'agy-3'] : []);
+      });
+
+      it('leaves the provider session alone when a retry or token call fails validation, and the same call then resumes', async () => {
+        const calls: Array<[string, Record<string, unknown>, ToolOptions, number]> = [
+          ['retry', { action: 'retry', minionChatId: 'minion_m' }, { model, ...listedModels }, 3],
+          [
+            'token 1',
+            { minionChatId: '1@minion_m', message: 'Second, again' },
+            { ...tokens, ...listedModels },
+            1,
+          ],
+        ];
+        const storedModel = mockStorageData.models.get('api_test:claude-3-sonnet')!;
+        const refusals: Array<[string, Record<string, unknown>, string]> = [
+          ['an unlisted model', { model: 'api_test:claude-3-opus' }, unlistedModelError],
+          [
+            'a model gone from storage',
+            {},
+            'Error: Model not found: claude-3-sonnet. Resend to reattempt.',
+          ],
+        ];
+        for (const [call, input, options, resume] of calls) {
+          for (const [refusal, override, error] of refusals) {
+            const label = `${call}, ${refusal}`;
+            seedChat(provider, 'minion_m');
+            const before = { ...mockStorageData.minionChats.get('minion_m')! };
+            const seeded = transcript('minion_m');
+            vi.clearAllMocks();
+            if (refusal === 'a model gone from storage') mockStorageData.models.clear();
+            expect
+              .soft(await run({ ...input, ...override }, options), label)
+              .toEqual({ content: error, isError: true });
+            expect.soft(mockStorageData.minionChats.get('minion_m'), label).toEqual(before);
+            expect.soft(transcript('minion_m'), label).toEqual(seeded);
+            expect.soft(storage.saveMinionChat, label).not.toHaveBeenCalled();
+            expect.soft(storage.deleteMessagesAfter, label).not.toHaveBeenCalled();
+
+            mockStorageData.models.set('api_test:claude-3-sonnet', storedModel);
+            replyOn(provider, 'Again');
+            expect.soft((await run(input, options)).isError, label).toBeUndefined();
+            expect
+              .soft(sessionFields(provider, sendOptions()), label)
+              .toEqual(resumesAt(provider, resume));
+          }
+        }
+      });
+
+      it('aborts the turn when the row cannot adopt the new session, and agy retires that session', async () => {
+        // agy names its session before any output, here consuming a pending
+        // fork; claude-agent names it with the finished reply.
+        seedChat(provider, 'minion_m', {
+          tail: 'none',
+          over:
+            provider === 'agy'
+              ? {
+                  agySessionId: undefined,
+                  agyForkFromSessionId: 'agy-1',
+                  agyForkFromMessageId: 'step-3',
+                }
+              : {},
+        });
+        const stored = sessionFields(provider, mockStorageData.minionChats.get('minion_m'));
+        const newSession = provider === 'agy' ? 'agy-2' : 'sess-2';
+        replyOn(provider, 'Three', {
+          agySession: newSession,
+          ...(provider === 'claude-agent' && {
+            providerExtra: { claudeAgentMessageUuid: 'uuid-5', claudeAgentSessionId: newSession },
+          }),
+        });
+        const saveRow = vi.mocked(storage.saveMinionChat).getMockImplementation() as (
+          chat: MinionChat
+        ) => Promise<void>;
+        vi.mocked(storage.saveMinionChat).mockImplementation(async (chat: MinionChat) => {
+          if (chat.agySessionId === newSession || chat.claudeAgentSessionId === newSession) {
+            throw new Error('disk full');
+          }
+          return saveRow(chat);
+        });
+        try {
+          const result = await run({ minionChatId: 'minion_m', message: 'Third' });
+          expect(result.isError).toBe(true);
+          expect(result.content).toContain('disk full');
+        } finally {
+          vi.mocked(storage.saveMinionChat).mockImplementation(saveRow);
+        }
+
+        // The abort cancels the provider turn the loop was left suspended in,
+        // and on agy hands the parked session back to the pool.
+        expect((sendOptions() as { signal: AbortSignal }).signal.aborted).toBe(true);
+        expect(sessionFields(provider, mockStorageData.minionChats.get('minion_m'))).toEqual(
+          stored
+        );
+        await flushGc();
+        expect(vi.mocked(apiService.deleteProviderSession).mock.calls).toEqual(
+          provider === 'agy' ? [['agy', 'agy-2', {}]] : []
+        );
+      });
+    });
+
+    describe('agy', () => {
+      beforeEach(() => useProvider('agy'));
+
+      it('refuses agy on a chat with replies from another provider, worded by whether agy started it', async () => {
+        const startedElsewhere =
+          'This minion chat already has replies from another provider, and agy cannot continue a conversation it did not start.';
+        const neverSaw =
+          'This agy minion chat has replies from another provider that agy never saw, so switching back to agy would drop them.';
+        // A pending fork is agy lineage as much as a live session is.
+        const lineages: Array<[string, Partial<MinionChat>, string]> = [
+          ['no lineage', {}, startedElsewhere],
+          ['a live session', { agySessionId: 'agy-1' }, neverSaw],
+          [
+            'a pending fork',
+            { agyForkFromSessionId: 'agy-1', agyForkFromMessageId: 'step-1' },
+            neverSaw,
+          ],
+          [
+            'a pending fresh-session fork',
+            { agyForkFromSessionId: 'agy-1', agyForkFromMessageId: null },
+            neverSaw,
+          ],
+        ];
+        for (const [lineage, over, reason] of lineages) {
+          seedChat('claude-agent', 'minion_m', {
+            tail: 'none',
+            over: { claudeAgentSessionId: undefined, ...over },
+          });
+          expect
+            .soft(await run({ minionChatId: 'minion_m', message: 'Continue on agy' }), lineage)
+            .toEqual({
+              content: `Error: ${reason} Pick another model or start a new minion chat.`,
+              isError: true,
+            });
+        }
+        expect(apiService.sendMessageStream).not.toHaveBeenCalled();
+      });
+
+      it('consumes the fork on the first turn and retires its source unless another minion names it', async () => {
+        for (const sharedWithSibling of [false, true]) {
+          vi.mocked(apiService.deleteProviderSession).mockClear();
+          seedChat('agy', 'minion_m', {
+            tail: 'none',
+            over: {
+              agySessionId: undefined,
+              agyForkFromSessionId: 'agy-1',
+              agyForkFromMessageId: 'step-3',
+            },
+          });
+          if (sharedWithSibling) {
+            seedChat('agy', 'minion_sibling', {
+              tail: 'none',
+              over: { agySessionId: undefined, agyForkFromSessionId: 'agy-1' },
+            });
+          }
+          replyOn('agy', 'Three', { agySession: 'agy-2' });
+          expect(
+            (await run({ minionChatId: 'minion_m', message: 'Third' })).isError
+          ).toBeUndefined();
+          expect(sendOptions()).toMatchObject({
+            agySessionId: undefined,
+            agyForkFromSessionId: 'agy-1',
+            agyForkFromMessageId: 'step-3',
+          });
+          expect(sessionFields('agy', mockStorageData.minionChats.get('minion_m'))).toEqual(
+            settledOn('agy', 'agy-2')
+          );
+          await flushGc();
+          if (sharedWithSibling) {
+            expect(apiService.deleteProviderSession).not.toHaveBeenCalled();
+          } else {
+            expect(apiService.deleteProviderSession).toHaveBeenCalledExactlyOnceWith(
+              'agy',
+              'agy-1',
+              {}
+            );
+          }
+        }
+      });
+
+      it('keeps a legacy agy chat append-only: retry and tokens are refused, a bare id appends', async () => {
+        const legacy = { stamped: false };
+        const refusals: Array<[Record<string, unknown>, ToolOptions]> = [
+          [{ action: 'retry', minionChatId: 'minion_m' }, { model }],
+          [{ minionChatId: '1@minion_m', message: 'Again' }, tokens],
+        ];
+        for (const [input, options] of refusals) {
+          seedChat('agy', 'minion_m', legacy);
+          expect(await run(input, options)).toEqual({
+            content:
+              "Error: Minion chat minion_m can't roll back to there: agy would forget replies the chat still shows, which predate agy rollback support. Send a new message with the bare minionChatId instead.",
+            isError: true,
+          });
+        }
+        expect(storage.saveMinionChat).not.toHaveBeenCalled();
+        expect(apiService.sendMessageStream).not.toHaveBeenCalled();
+
+        // With or without autoRollback, the failed run stays and the message
+        // lands after it on the live session.
+        for (const options of [{ model, autoRollback: true }, { model }] as ToolOptions[]) {
+          seedChat('agy', 'minion_m', legacy);
+          replyOn('agy', 'Four', { agySession: 'agy-1' });
+          expect(
+            (await run({ minionChatId: 'minion_m', message: 'Fourth' }, options)).isError
+          ).toBeUndefined();
+          expect(sendOptions()).toMatchObject({
+            agySessionId: 'agy-1',
+            agyForkFromSessionId: undefined,
+          });
+          expect(transcript('minion_m')).toEqual([
+            'First',
+            'One',
+            'Second',
+            'Two',
+            'Third',
+            '',
+            'Fourth',
+            'Four',
+          ]);
+        }
+        expect(storage.deleteMessagesAfter).not.toHaveBeenCalled();
       });
     });
   });

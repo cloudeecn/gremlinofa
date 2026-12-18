@@ -60,9 +60,9 @@ import {
 } from '../../shared/services/tools/toolGroupsDelta';
 import { applyStreamingGroupsOps } from '../../shared/services/streaming/streamingGroupsOps';
 import {
-  computeClaudeAgentRewindBefore,
-  computeClaudeAgentRewindKeeping,
-} from '../../shared/engine/lib/claudeAgentRewind';
+  computeManagedLoopRewindBefore,
+  splitManagedLoopRewindPatch,
+} from '../../shared/engine/lib/managedLoopRewind';
 
 /**
  * Throttle interval for streaming/tool-block UI updates (ms). Batches rapid
@@ -117,25 +117,6 @@ function extractToolResultIdsFromMessage(message: Message<unknown>): Set<string>
   }
 
   return ids;
-}
-
-/**
- * Split a claude-agent rewind patch into surgical `fields` (keys to set) and
- * `unset` (keys to clear). Clears MUST go through `unset` — the JSON wire drops
- * undefined-valued fields, so a `{ x: undefined }` overlay would silently be a
- * no-op patch instead of clearing the SDK session.
- */
-function splitRewindPatch(rewind: Partial<Chat>): {
-  fields: Partial<Chat>;
-  unset: (keyof Chat)[];
-} {
-  const fields: Partial<Chat> = {};
-  const unset: (keyof Chat)[] = [];
-  for (const key of Object.keys(rewind) as (keyof Chat)[]) {
-    if (rewind[key] === undefined) unset.push(key);
-    else (fields as Record<string, unknown>)[key as string] = rewind[key];
-  }
-  return { fields, unset };
 }
 
 /**
@@ -250,11 +231,14 @@ export interface UseChatReturn {
   ) => Promise<boolean>;
   /** Delete the message and everything after it. */
   editMessage: (chatId: string, messageId: string, content: string) => Promise<void>;
+  /** `editMessage` for a roll back: same cut, failures alert as "Roll back failed". */
+  rollbackBeforeMessage: (chatId: string, messageId: string) => Promise<void>;
   /**
    * Send an edited version of an earlier user message: delete it and
-   * everything after it, then send. Skips the incomplete-tail lock, since the
-   * locked tail is among what gets deleted. A message that's already gone
-   * falls back to a plain send.
+   * everything after it, then send. Skips the incomplete-tail lock and the
+   * managed-loop follow-up guard (`afterEdit`), since the locked tail is among
+   * what gets deleted. A message that's already gone falls back to a plain
+   * send.
    */
   sendEditedMessage: (
     chatId: string,
@@ -301,7 +285,7 @@ export interface UseChatReturn {
     userMessage?: string,
     attachments?: MessageAttachment[]
   ) => Promise<boolean>;
-  /** Roll back to a message — delete everything after it, keep the target */
+  /** Roll back to a message — delete everything after it, keep the target. Alerts on failure. */
   rollbackToMessage: (chatId: string, messageId: string) => Promise<void>;
   /** Request the agentic loop to stop at the next tool boundary */
   requestSoftStop: () => void;
@@ -1155,13 +1139,17 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
   };
 
   /**
-   * Deletes the message and everything after it. `gone` when it isn't in the
-   * chat; `failed` when the backend refused, after putting the local state back.
+   * Deletes the message and everything after it, rewinding a claude-agent /
+   * agy session to the last finished turn before it. `gone` when it isn't in
+   * the chat; `failed` when the backend refused the delete, after putting the
+   * local state back and alerting under `failureTitle`; `unrewound` when the
+   * delete landed but the rewind didn't (alerted too).
    */
   const truncateFromMessage = async (
     incomingChatId: string,
-    messageId: string
-  ): Promise<'truncated' | 'gone' | 'failed'> => {
+    messageId: string,
+    failureTitle = 'Edit failed'
+  ): Promise<'truncated' | 'gone' | 'failed' | 'unrewound'> => {
     if (!chat) return 'gone';
 
     const messageIndex = messages.findIndex(m => m.id === messageId);
@@ -1179,22 +1167,22 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
       }
     }
 
-    // claude-agent: rewind the SDK session to the assistant turn that
-    // preceded the message being edited. If no prior assistant exists
-    // (e.g., editing the first user message), drop the session so the
-    // next send starts a fresh one.
-    const sdkRewind = computeClaudeAgentRewindBefore(chat, messages, messageIndex);
+    // A blocked agy rewind (legacy unstamped turns kept) comes without its agy
+    // half, so the cut goes through as it did before agy turns were stamped.
+    // The UI offers no Edit or Rollback there; only the incomplete-tail
+    // banner's Delete Message and checkpoint rollback reach it.
+    const { patch: rewind } = computeManagedLoopRewindBefore(chat, messages, messageIndex);
 
     const updatedChat = {
       ...chat,
       contextWindowUsage,
       lastModifiedAt: new Date(),
-      ...sdkRewind,
+      ...rewind,
     };
     const touchedBefore = pickChatFields(chat, [
       'contextWindowUsage',
       'lastModifiedAt',
-      ...(Object.keys(sdkRewind) as (keyof Chat)[]),
+      ...(Object.keys(rewind) as (keyof Chat)[]),
     ]);
 
     setChat(updatedChat);
@@ -1202,33 +1190,49 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     callbacksRef.current.onChatMetadataChanged?.(updatedChat.id, updatedChat);
     callbacksRef.current.onMessagesRemovedOnAndAfter(updatedChat.id, messageId);
 
-    // Patch only the fields we touch (+ SDK rewind clears via `unset`) so we
-    // don't clobber unrelated chat state with a whole-object write.
-    const { fields: sdkFields, unset: sdkUnset } = splitRewindPatch(sdkRewind);
-    let patched = false;
+    // Delete first. A rewind that never lands then leaves the provider
+    // holding the dropped turns, one context mismatch; landing before a
+    // failed delete would leave a pending agy fork with stamped turns after
+    // its fork point, whose ids the fork re-mints for other turns.
+    let deleted = false;
     try {
+      await gremlinClient.deleteMessageAndAfter(incomingChatId, messageId);
+      deleted = true;
+      // Patch only the fields we touch (+ rewind clears via `unset`) so we
+      // don't clobber unrelated chat state with a whole-object write.
+      const { fields: rewindFields, unset } = splitManagedLoopRewindPatch(rewind);
       await gremlinClient.patchChat(
         incomingChatId,
-        { contextWindowUsage, ...sdkFields },
-        { touch: true, unset: sdkUnset }
+        { contextWindowUsage, ...rewindFields },
+        { touch: true, unset }
       );
-      patched = true;
-      await gremlinClient.deleteMessageAndAfter(incomingChatId, messageId);
       return 'truncated';
     } catch (err) {
-      console.debug('[useChat] truncate failed: %o', err);
-      updateMessages(prev => [...prev, ...removedMessages]);
-      // A landed patch is what the backend now holds; only an unapplied one
-      // is undone. Field by field, so a concurrent chat_updated survives.
-      if (!patched) setChat(prev => (prev ? { ...prev, ...touchedBefore } : prev));
-      void showAlert('Edit failed', err instanceof Error ? err.message : String(err));
-      return 'failed';
+      console.debug('[useChat] truncate failed (deleted: %s): %o', deleted, err);
+      // Field by field, so a concurrent chat_updated survives.
+      setChat(prev => (prev ? { ...prev, ...touchedBefore } : prev));
+      // Without a rewind the patch only refreshes the context-window figure.
+      if (deleted && Object.keys(rewind).length === 0) return 'truncated';
+      if (!deleted) updateMessages(prev => [...prev, ...removedMessages]);
+      const reason = err instanceof Error ? err.message : String(err);
+      void showAlert(
+        failureTitle,
+        deleted
+          ? `The messages were deleted, but the model's session was not rewound: ${reason}`
+          : reason
+      );
+      return deleted ? 'unrewound' : 'failed';
     }
   };
 
   const editMessage = async (incomingChatId: string, messageId: string, _content: string) => {
     if (!verifyChatId(incomingChatId, 'editMessage')) return;
     await truncateFromMessage(incomingChatId, messageId);
+  };
+
+  const rollbackBeforeMessage = async (incomingChatId: string, messageId: string) => {
+    if (!verifyChatId(incomingChatId, 'rollbackBeforeMessage')) return;
+    await truncateFromMessage(incomingChatId, messageId, 'Roll back failed');
   };
 
   const sendEditedMessage = async (
@@ -1253,6 +1257,8 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
 
     const truncation = await truncateFromMessage(incomingChatId, messageId);
     if (truncation === 'failed') return 'untouched';
+    // The provider session still holds the deleted turns; don't send on top.
+    if (truncation === 'unrewound') return 'truncated';
     if (truncation === 'gone') {
       console.debug('[useChat] sendEditedMessage: message gone, sending as new', messageId);
       // This closure's lock flag predates any truncation; a gone message
@@ -1262,8 +1268,10 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
         : 'untouched';
     }
 
+    // `afterEdit`: the truncation above already rewound the provider session,
+    // so the backend's managed-loop follow-up guard has nothing to refuse
     const started = await startLoopWith(
-      session => session.send(content, attachments, injection),
+      session => session.send(content, attachments, injection, { afterEdit: true }),
       'Message not sent'
     );
     return started ? 'sent' : 'truncated';
@@ -1271,50 +1279,13 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
 
   const rollbackToMessage = async (incomingChatId: string, messageId: string) => {
     if (!verifyChatId(incomingChatId, 'rollbackToMessage')) return;
-    if (!chat) return;
 
     const messageIndex = messages.findIndex(m => m.id === messageId);
     if (messageIndex === -1) return;
     if (messageIndex === messages.length - 1) return; // nothing after — no-op
 
-    const nextMessageId = messages[messageIndex + 1].id;
-
-    // Recalculate context window from remaining messages (including target).
-    const remainingMessages = messages.slice(0, messageIndex + 1);
-    let contextWindowUsage = 0;
-    for (let i = remainingMessages.length - 1; i >= 0; i--) {
-      const msg = remainingMessages[i];
-      if (msg.role === 'assistant' && msg.metadata?.contextWindowUsage !== undefined) {
-        contextWindowUsage = msg.metadata.contextWindowUsage;
-        break;
-      }
-    }
-
-    // claude-agent: rollback target is itself an assistant message (UI
-    // hides this button on user messages for claude-agent chats). Resume
-    // "up to and including" THIS assistant so the SDK history matches
-    // what we kept locally.
-    const sdkRewind = computeClaudeAgentRewindKeeping(chat, messages, messageIndex);
-
-    const updatedChat = {
-      ...chat,
-      contextWindowUsage,
-      lastModifiedAt: new Date(),
-      ...sdkRewind,
-    };
-
-    setChat(updatedChat);
-    updateMessages(prev => prev.slice(0, messageIndex + 1));
-    callbacksRef.current.onChatMetadataChanged?.(updatedChat.id, updatedChat);
-    callbacksRef.current.onMessagesRemovedOnAndAfter(updatedChat.id, nextMessageId);
-
-    const { fields: sdkFields, unset: sdkUnset } = splitRewindPatch(sdkRewind);
-    await gremlinClient.patchChat(
-      incomingChatId,
-      { contextWindowUsage, ...sdkFields },
-      { touch: true, unset: sdkUnset }
-    );
-    await gremlinClient.deleteMessageAndAfter(incomingChatId, nextMessageId);
+    // Keeping the target is cutting before the message after it
+    await truncateFromMessage(incomingChatId, messages[messageIndex + 1].id, 'Roll back failed');
   };
 
   const forkChat = async (
@@ -1570,6 +1541,7 @@ export function useChat({ chatId, callbacks }: UseChatProps): UseChatReturn {
     snapshotLoading,
     sendMessage,
     editMessage,
+    rollbackBeforeMessage,
     sendEditedMessage,
     forkChat,
     overrideModel,

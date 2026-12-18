@@ -236,7 +236,13 @@ export async function exportProject(
   // table order (API definitions first) without a second decrypt pass.
   const chatRows = source.byParent(Tables.CHATS, projectId);
   const chats = await Promise.all(chatRows.map(row => decryptRecord<JsonRecord>(encryption, row)));
-  const minionRows = chatRows.flatMap(chat => source.byParent(Tables.MINION_CHATS, chat.id));
+  // A minion's own minion calls name it as their parent: walk every level.
+  const minionRows: RecordRow[] = [];
+  let level = chatRows;
+  while (level.length > 0) {
+    level = level.flatMap(parent => source.byParent(Tables.MINION_CHATS, parent.id));
+    minionRows.push(...level);
+  }
   const minionChats = await Promise.all(
     minionRows.map(row => decryptRecord<JsonRecord>(encryption, row))
   );

@@ -437,8 +437,8 @@ export class GremlinClient {
     await this.request('deleteMessageAndAfter', { chatId, messageId });
   }
 
-  async deleteSingleMessage(messageId: string): Promise<void> {
-    await this.request('deleteSingleMessage', { messageId });
+  async deleteSingleMessage(messageId: string, minionChatId?: string): Promise<void> {
+    await this.request('deleteSingleMessage', { messageId, minionChatId });
   }
 
   // ==========================================================================

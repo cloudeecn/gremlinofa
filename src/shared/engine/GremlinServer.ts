@@ -40,7 +40,7 @@ import type { StorageConfig } from '../protocol/types/storageConfig';
 import { ClientSideToolRegistry } from '../services/tools/clientSideTools';
 import { registerAllTools } from '../services/tools';
 import { serverModeOnlySupport, type JsEngineRuntime } from '../services/tools/jsvm/jsEngine';
-import { applyClaudeAgentRewindOnRollback } from '../services/tools/minionTool';
+import { savepointAfterTrim } from '../services/tools/minionTool';
 import { resolveAgentSystemPromptSegments } from '../services/agentic/agentSystemPrompt';
 import { cloneMinionChatToChat } from './cloneMinionChat';
 import { buildAgenticLoopOptionsForContext, loadChatLoopContext } from './buildLoopOptions';
@@ -59,6 +59,7 @@ import type {
   ChatListPage,
   ChatSearchResult,
   ChatSummary,
+  MinionChat,
   Project,
 } from '../protocol/types';
 import { chatMatchesSearch, compileChatSearch } from '../protocol/chatSearch';
@@ -71,6 +72,12 @@ import { bytesToBase32, convertCEKToBase32 } from './lib/cekFormat';
 import { mergeExtraModels } from './lib/api/mergeExtraModels';
 import { assertNoLoopsRunning } from './lib/assertNoLoopsRunning';
 import { isChatLockedByIncompleteTail } from './lib/incompleteTail';
+import { agyCurrentSessionId, computeManagedLoopRewindBefore } from './lib/managedLoopRewind';
+import {
+  collectAgySessionCandidates,
+  retireAgySessions,
+  type AgySessionGcDeps,
+} from './lib/agySessionGc';
 import { ProtocolError } from '../protocol/protocolError';
 import type {
   BackendDeps,
@@ -84,6 +91,8 @@ const DEFAULT_CHAT_PAGE_SIZE = 100;
 const MAX_CHAT_PAGE_SIZE = 500;
 /** `searchChats` reads chats in the biggest pages storage serves. */
 const SEARCH_PAGE_SIZE = MAX_CHAT_PAGE_SIZE;
+/** How long deleting a chat waits for its aborted loops to unwind. */
+const DELETE_LOOP_STOP_TIMEOUT_MS = 10_000;
 
 /** A caller's `limit` for `listChats` / `searchChats`, clamped to 1..500. */
 function clampChatLimit(limit: number | undefined): number {
@@ -392,9 +401,21 @@ export class GremlinServer {
           unset: params.unset as (keyof import('../protocol/types').Project)[] | undefined,
         });
       case 'deleteProject': {
-        const agySessionIds = await this.collectProjectAgySessionIds(params.projectId);
+        const listChats = () =>
+          this.storage.getChats(params.projectId).catch((err: unknown) => {
+            console.debug(
+              '[GremlinServer] deleteProject: listing chats failed for %s: %s',
+              params.projectId,
+              err instanceof Error ? err.message : String(err)
+            );
+            return [];
+          });
+        let chats = await listChats();
+        // A stopped agy turn may have saved a freshly forked session.
+        if (await this.stopLoopsOfChats(chats.map(chat => chat.id))) chats = await listChats();
+        const agy = await collectAgySessionCandidates(this.storage, chats);
         await this.storage.deleteProject(params.projectId);
-        await this.cleanupAgySessions(agySessionIds);
+        await retireAgySessions(this.agyGcDeps, agy.sessionIds, agy.recordIds, { force: true });
         return { ok: true };
       }
 
@@ -416,10 +437,14 @@ export class GremlinServer {
           unset: params.unset as (keyof import('../protocol/types').Chat)[] | undefined,
         });
       case 'deleteChat': {
+        await this.stopLoopsOfChats([params.chatId]);
         const chat = await this.storage.getChat(params.chatId);
-        const agySessionIds = await this.collectChatAgySessionIds(params.chatId, chat);
+        // A missing row still sweeps any minion chats left under its id.
+        const agy = await collectAgySessionCandidates(this.storage, [
+          chat ?? { id: params.chatId },
+        ]);
         await this.storage.deleteChat(params.chatId);
-        await this.cleanupAgySessions(agySessionIds);
+        await retireAgySessions(this.agyGcDeps, agy.sessionIds, agy.recordIds, { force: true });
         if (chat) await this.unpinDeletedChat(chat);
         return { ok: true };
       }
@@ -427,6 +452,16 @@ export class GremlinServer {
         const source = await this.storage.getChat(params.chatId);
         if (!source) {
           throw new ProtocolError('CHAT_NOT_FOUND', `chat ${params.chatId} not found`);
+        }
+        // The clone copies the source's agy session as its fork source. A
+        // running turn may be consuming that very fork and retiring the
+        // source session; a clone saved after the retirement scan would name
+        // a deleted session.
+        if (agyCurrentSessionId(source) && this.registry.hasRunningLoopForChat(source.id)) {
+          throw new ProtocolError(
+            'CHAT_BUSY',
+            `chat ${source.id} has a running loop; stop it before cloning`
+          );
         }
         const cloned = await this.storage.cloneChat(
           params.chatId,
@@ -495,21 +530,16 @@ export class GremlinServer {
         await this.broadcastChatLockState(params.chatId);
         return { ok: true };
       case 'deleteMessageAndAfter': {
-        // Minion-chat rollback (overlay UI) must keep a claude-agent SDK session
-        // in sync with the trimmed history — set its resumeAt before the delete.
-        // getMinionChat returns null for regular chats, whose rewind the frontend
-        // already patched via patchChat before calling here.
+        // getMinionChat returns null for regular chats, whose rewind the
+        // frontend patches via patchChat once this delete has landed.
         const minionChat = await this.storage.getMinionChat(params.chatId);
-        if (minionChat?.claudeAgentSessionId) {
-          const minionMessages = await this.storage.getMinionMessages(params.chatId);
-          await applyClaudeAgentRewindOnRollback(
-            this.storage,
-            minionChat,
-            minionMessages,
-            params.messageId
+        if (minionChat) {
+          await this.withIdleMinionChat(minionChat, () =>
+            this.rollBackMinionChat(minionChat, params.messageId)
           );
+        } else {
+          await this.storage.deleteMessageAndAfter(params.chatId, params.messageId);
         }
-        await this.storage.deleteMessageAndAfter(params.chatId, params.messageId);
         // Keep the chat list's count right. Minion chat ids aren't in the
         // chats table, so getChat skips them.
         if (await this.storage.getChat(params.chatId)) {
@@ -520,8 +550,17 @@ export class GremlinServer {
         await this.broadcastChatLockState(params.chatId);
         return { ok: true };
       }
-      case 'deleteSingleMessage':
-        await this.storage.deleteSingleMessage(params.messageId);
+      case 'deleteSingleMessage': {
+        const minionChat = params.minionChatId
+          ? await this.storage.getMinionChat(params.minionChatId)
+          : null;
+        if (minionChat) {
+          await this.withIdleMinionChat(minionChat, () =>
+            this.storage.deleteSingleMessage(params.messageId)
+          );
+        } else {
+          await this.storage.deleteSingleMessage(params.messageId);
+        }
         // Single-message delete is the minion-chat trim path; the message id
         // does not carry its parent chat, so we can't recompute the lock
         // state for the affected main chat from here. Minion chats have
@@ -529,6 +568,7 @@ export class GremlinServer {
         // in the incomplete-tail lock — so this path is a no-op for the
         // sidebar lock UI.
         return { ok: true };
+      }
 
       // ----- minion chats -----
       case 'getMinionChat':
@@ -955,8 +995,8 @@ export class GremlinServer {
    * subscribers via `LoopRegistry.broadcastChatEvent`.
    *
    * The "validate before returning" trick relies on `ChatRunner.run` doing
-   * all of its CHAT_BUSY / CHAT_INCOMPLETE_TAIL / context-load checks
-   * BEFORE the first yield. Pulling the first event therefore either throws
+   * all of its CHAT_BUSY / CHAT_INCOMPLETE_TAIL / CHAT_UNANSWERED_TAIL /
+   * context-load checks BEFORE the first yield. Pulling the first event therefore either throws
    * the typed `ProtocolError` synchronously or returns a `loop_started`
    * event we can broadcast and then hand off the rest of the loop to a
    * background task.
@@ -2147,81 +2187,95 @@ export class GremlinServer {
     };
   }
 
+  /** What the agy session GC reads and deletes through. */
+  private get agyGcDeps(): AgySessionGcDeps {
+    return { storage: this.storage, apiService: this.apiService };
+  }
+
   /**
-   * Collect owned `agySessionId`s for a chat and its minion chats before
-   * deletion. `chat` is the stored chat, read by the caller (null if missing).
+   * Abort the loops running on `chatIds` (a minion's loop registers under its
+   * parent chat) and wait for them to unwind, so a chat isn't deleted under a
+   * turn that keeps spending and holds its agy session busy. An agy turn that
+   * was forking or creating a session saves it on the row first, so the
+   * delete retires that one too. True when any loop was running.
    */
-  private async collectChatAgySessionIds(chatId: string, chat: Chat | null): Promise<string[]> {
-    const ids = new Set<string>();
-    try {
-      if (chat?.agySessionId) ids.add(chat.agySessionId);
-      if (typeof this.storage.getMinionChats === 'function') {
-        const minionChats = await this.storage.getMinionChats(chatId);
-        for (const minionChat of minionChats) {
-          if (minionChat.agySessionId) ids.add(minionChat.agySessionId);
-        }
-      }
-      // Keep any session that a surviving sibling chat still needs for a lazy
-      // ACP `session/fork` (e.g. a tip-cloned chat or promoted minion whose
-      // first turn has not run yet).
-      if (ids.size > 0 && chat?.projectId && typeof this.storage.getChats === 'function') {
-        const siblingChats = (await this.storage.getChats(chat.projectId)) ?? [];
-        for (const sibling of siblingChats) {
-          if (sibling.id === chatId) continue;
-          if (sibling.agyForkFromSessionId) ids.delete(sibling.agyForkFromSessionId);
-          if (sibling.agySessionId) ids.delete(sibling.agySessionId);
-        }
-      }
-    } catch (err) {
-      console.debug(
-        '[GremlinServer] collectChatAgySessionIds failed for %s: %s',
-        chatId,
-        err instanceof Error ? err.message : String(err)
-      );
-    }
-    return [...ids];
+  private async stopLoopsOfChats(chatIds: readonly string[]): Promise<boolean> {
+    const ids = new Set(chatIds);
+    const loops = this.registry.list().filter(loop => ids.has(loop.chatId));
+    if (loops.length === 0) return false;
+    for (const loop of loops) this.registry.abort(loop.loopId);
+    const ended = await Promise.all(
+      loops.map(loop => this.registry.whenEnded(loop.loopId, DELETE_LOOP_STOP_TIMEOUT_MS))
+    );
+    const stuck = ended.filter(done => !done).length;
+    if (stuck > 0) console.debug('[GremlinServer] deleting past %d unfinished loop(s)', stuck);
+    return true;
   }
 
-  /** Collect owned `agySessionId`s for all chats and minion chats in a project before deletion. */
-  private async collectProjectAgySessionIds(projectId: string): Promise<string[]> {
-    const ids = new Set<string>();
-    try {
-      const chats = await this.storage.getChats(projectId);
-      for (const chat of chats) {
-        if (chat.agySessionId) ids.add(chat.agySessionId);
-        if (typeof this.storage.getMinionChats === 'function') {
-          const minionChats = await this.storage.getMinionChats(chat.id);
-          for (const mc of minionChats) {
-            if (mc.agySessionId) ids.add(mc.agySessionId);
-          }
-        }
-      }
-    } catch (err) {
-      console.debug(
-        '[GremlinServer] collectProjectAgySessionIds failed for %s: %s',
-        projectId,
-        err instanceof Error ? err.message : String(err)
+  /**
+   * Run a manual edit of a minion chat's messages only while no minion call
+   * can be writing it: a running call saves its whole row and its new replies
+   * after the edit, undoing a rollback's rewind. Its loop registers under the
+   * parent chat, so that chat has to be idle, and the minion chat stays held
+   * meanwhile so no call starts mid-edit.
+   */
+  private async withIdleMinionChat(
+    minionChat: MinionChat,
+    edit: () => Promise<void>
+  ): Promise<void> {
+    if (
+      this.registry.hasRunningLoopForChat(minionChat.parentChatId) ||
+      !this.registry.acquireMinionChat(minionChat.id)
+    ) {
+      throw new ProtocolError(
+        'CHAT_BUSY',
+        `minion chat ${minionChat.id} may be running; stop chat ${minionChat.parentChatId} first`
       );
     }
-    return [...ids];
+    try {
+      await edit();
+    } finally {
+      this.registry.releaseMinionChat(minionChat.id);
+    }
   }
 
-  /** Best-effort GC of provider-side `agy` sessions after storage deletion. */
-  private async cleanupAgySessions(sessionIds: string[]): Promise<void> {
-    if (sessionIds.length === 0 || typeof this.apiService.deleteProviderSession !== 'function') {
-      return;
+  /**
+   * Overlay rollback of a minion chat: delete from `firstDeletedMessageId`
+   * on, then point the provider's own session (claude-agent resume anchor,
+   * agy fork) at the kept tail so the next minion call matches the trimmed
+   * history. A savepoint that went with the trim moves back to the kept
+   * history, or retry, autoRollback and failure tokens would name a deleted
+   * message. Delete first: a patch that never lands leaves the provider
+   * holding the dropped turns, not a pending agy fork with stamped turns
+   * after its fork point. Refused when the agy rewind is blocked by turns
+   * from before agy turns were stamped, which would stay on screen while agy
+   * forgot them.
+   */
+  private async rollBackMinionChat(
+    minionChat: MinionChat,
+    firstDeletedMessageId: string
+  ): Promise<void> {
+    const messages = await this.storage.getMinionMessages(minionChat.id);
+    const cutoffIndex = messages.findIndex(m => m.id === firstDeletedMessageId);
+    if (cutoffIndex === -1) return;
+    const { patch, blocked } = computeManagedLoopRewindBefore(minionChat, messages, cutoffIndex);
+    if (blocked) {
+      throw new ProtocolError(
+        'INVALID_PARAMS',
+        'agy cannot roll this minion back here: an agy reply from before agy turns were stamped would stay in the transcript but drop out of the agy session.'
+      );
     }
-    for (const sessionId of sessionIds) {
-      try {
-        await this.apiService.deleteProviderSession('agy', sessionId);
-      } catch (err) {
-        console.debug(
-          '[GremlinServer] deleteProviderSession failed for %s: %s',
-          sessionId,
-          err instanceof Error ? err.message : String(err)
-        );
-      }
+    const fields: Partial<MinionChat> = { ...patch };
+    const { savepoint } = minionChat;
+    if (savepoint && messages.slice(cutoffIndex).some(m => m.id === savepoint)) {
+      fields.savepoint = savepointAfterTrim(messages, cutoffIndex);
     }
+    await this.storage.deleteMessageAndAfter(minionChat.id, firstDeletedMessageId);
+    if (Object.keys(fields).length === 0) return;
+    console.debug('[GremlinServer] minion %s rollback: %o', minionChat.id, fields);
+    // `patchMinionChat` merges in-process and the row is written as JSON, so an
+    // undefined-valued key clears the field.
+    await this.storage.patchMinionChat(minionChat.id, fields);
   }
 
   private async getProjectVfsAdapter(projectId: string): Promise<VfsAdapter> {

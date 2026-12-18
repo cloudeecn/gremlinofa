@@ -45,7 +45,7 @@ function dirNode(children: Record<string, VfsNode>): VfsNode {
 
 /**
  * Two projects in one database, in either layout. The main project has chats,
- * a minion chat, messages, an attachment and a file tree with history, a
+ * a minion chat with one nested under it, messages, an attachment and a file tree with history, a
  * deleted file and an orphan; the other project exists to prove nothing of it leaks.
  */
 export async function buildFixture(layout: DbLayout, dir: string): Promise<Fixture> {
@@ -179,6 +179,14 @@ export async function buildFixture(layout: DbLayout, dir: string): Promise<Fixtu
     '2024-01-01T00:05:00.000Z',
     'chat_a'
   );
+  // Started by minion_1's own minion call
+  await insert(
+    Tables.MINION_CHATS,
+    'minion_1a',
+    { id: 'minion_1a', parentChatId: 'minion_1', projectId: PROJECT_ID },
+    '2024-01-01T00:07:00.000Z',
+    'minion_1'
+  );
 
   const message = (id: string, text: string) => ({
     id,
@@ -207,6 +215,14 @@ export async function buildFixture(layout: DbLayout, dir: string): Promise<Fixtu
     message('msg_m1', 'minion says hi'),
     '2024-01-01T00:06:00.000Z',
     'minion_1',
+    true
+  );
+  await insert(
+    Tables.MESSAGES,
+    'msg_m1a',
+    message('msg_m1a', 'nested minion says hi'),
+    '2024-01-01T00:08:00.000Z',
+    'minion_1a',
     true
   );
   await insert(

@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import type { MockInstance } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import type { Message } from '../../../../shared/protocol/types';
+import type { MessageBubbleProps, MessageListProps } from '../types';
 
 /**
  * ChatView with the real message list. Regression guard for plans/08 §1:
@@ -21,6 +23,31 @@ vi.mock('../../../lib/markdownRenderer', async importOriginal => {
       markdownCalls.count++;
       return actual.renderMarkdownSafe(content, options);
     },
+  };
+});
+
+// The real list and bubbles, each behind a counting memo that makes the same
+// call theirs does: a count is a render their memo let through. A broken memo
+// or an unstable callback shows up here before it costs a markdown parse.
+const renders = vi.hoisted(() => ({ list: 0, bubble: 0 }));
+vi.mock('../MessageList', async importOriginal => {
+  const { createElement, memo } = await import('react');
+  const actual = await importOriginal<typeof import('../MessageList')>();
+  return {
+    default: memo(function CountedMessageList(props: MessageListProps) {
+      renders.list++;
+      return createElement(actual.default, props);
+    }),
+  };
+});
+vi.mock('../MessageBubble', async importOriginal => {
+  const { createElement, memo } = await import('react');
+  const actual = await importOriginal<typeof import('../MessageBubble')>();
+  return {
+    default: memo(function CountedMessageBubble(props: MessageBubbleProps) {
+      renders.bubble++;
+      return createElement(actual.default, props);
+    }),
   };
 });
 
@@ -144,6 +171,7 @@ function useChatReturn(messages: Message<unknown>[]) {
     sendMessage: handedOff,
     sendEditedMessage: async () => 'sent' as const,
     editMessage: noop,
+    rollbackBeforeMessage: noop,
     forkChat: async () => null,
     overrideModel: noop,
     updateAgentConfig: noop,
@@ -224,11 +252,12 @@ describe('ChatView with the real message list', () => {
   });
 
   it('typing in the input does not re-render message markdown', async () => {
-    const { container } = render(
+    const chatTree = () => (
       <MemoryRouter>
         <ChatView chatId="chat_1" />
       </MemoryRouter>
     );
+    const { container, rerender } = render(chatTree());
     // Let the observers report and the visibility flush land.
     await act(async () => {
       vi.advanceTimersByTime(0);
@@ -236,16 +265,29 @@ describe('ChatView with the real message list', () => {
     });
     expect(container.querySelectorAll('.text-group-view').length).toBe(10);
 
-    markdownCalls.count = 0;
     const textarea = container.querySelector('textarea')!;
-    for (let i = 1; i <= 10; i++) {
-      await act(async () => {
-        fireEvent.change(textarea, { target: { value: 'x'.repeat(i) } });
-      });
-    }
+    const typeTenKeys = async () => {
+      markdownCalls.count = 0;
+      renders.list = 0;
+      renders.bubble = 0;
+      for (let i = 1; i <= 10; i++) {
+        await act(async () => {
+          fireEvent.change(textarea, { target: { value: 'x'.repeat(i) } });
+        });
+      }
+      return { markdown: markdownCalls.count, ...renders };
+    };
 
+    expect(await typeTenKeys()).toEqual({ markdown: 0, list: 0, bubble: 0 });
     expect(textarea.value).toBe('x'.repeat(10));
-    expect(markdownCalls.count).toBe(0);
+
+    // agy lineage hands the list a per-message action map, which has to hold too
+    const plain = chatState.current as ReturnType<typeof useChatReturn>;
+    chatState.current = { ...plain, chat: { ...plain.chat, agySessionId: 'agy-1' } };
+    renders.bubble = 0;
+    rerender(chatTree());
+    expect(renders.bubble, 'bubbles re-rendered with their own action sets').toBeGreaterThan(0);
+    expect(await typeTenKeys(), 'agy chat').toEqual({ markdown: 0, list: 0, bubble: 0 });
   });
 
   it('sending from deep in history jumps back to the latest messages', async () => {
@@ -278,12 +320,21 @@ describe('ChatView with the real message list', () => {
     expect(mountedIds()).not.toContain('u0');
   });
 
+  const tree = () => (
+    <MemoryRouter>
+      <ChatView chatId="chat_1" />
+    </MemoryRouter>
+  );
   function renderChat() {
-    return render(
-      <MemoryRouter>
-        <ChatView chatId="chat_1" />
-      </MemoryRouter>
-    );
+    const view = render(tree());
+    return {
+      unmount: view.unmount,
+      /** Re-renders with whatever useChat now returns, merged over its current value. */
+      update(changes: Record<string, unknown>) {
+        chatState.current = { ...chatState.current, ...changes };
+        view.rerender(tree());
+      },
+    };
   }
 
   const composer = () =>
@@ -299,80 +350,97 @@ describe('ChatView with the real message list', () => {
     Array.from(root.querySelectorAll<HTMLElement>('[role="treeitem"]')).find(el =>
       pattern.test(el.textContent ?? '')
     )!;
+  const editBanner = () => screen.queryByText('Sending replaces it and everything after it.');
+  const click = (element: Element) => act(async () => fireEvent.click(element));
+  const type = (text: string) =>
+    act(async () => fireEvent.change(composer(), { target: { value: text } }));
+  const pressEnter = (element: Element = composer()) =>
+    act(async () => fireEvent.keyDown(element, { key: 'Enter' }));
+  const openMenu = () => click(menuButton());
 
   describe('editing a message', () => {
-    it('fills the composer without deleting anything, and Cancel leaves edit mode', async () => {
-      const editMessage = vi.fn(async () => {});
-      chatState.current = { ...useChatReturn(buildMessages(3)), editMessage };
-      renderChat();
-
-      await act(async () => fireEvent.click(editButtons()[1]));
-
-      expect(composer().value).toBe('question 1');
-      expect(screen.getByText('Sending replaces it and everything after it.')).toBeInTheDocument();
-      expect(editMessage).not.toHaveBeenCalled();
-
-      await act(async () => fireEvent.click(screen.getByText('Cancel')));
-
-      expect(composer().value).toBe('');
-      expect(screen.queryByText(/Sending replaces it/)).not.toBeInTheDocument();
-      expect(editMessage).not.toHaveBeenCalled();
+    let confirm: MockInstance<Window['confirm']>;
+    beforeEach(() => {
+      confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    });
+    afterEach(() => {
+      confirm.mockRestore();
     });
 
-    it('sends the edit through sendEditedMessage', async () => {
+    it('fills the composer, asks before replacing a draft, and keeps or leaves edit mode by outcome', async () => {
+      const editMessage = vi.fn(async () => {});
       const sendMessage = vi.fn(async () => true);
-      const sendEditedMessage = vi.fn(async () => 'sent' as const);
-      chatState.current = { ...useChatReturn(buildMessages(3)), sendMessage, sendEditedMessage };
-      renderChat();
+      const sendEditedMessage = vi
+        .fn<() => Promise<'sent' | 'untouched' | 'truncated'>>()
+        .mockResolvedValueOnce('untouched')
+        .mockResolvedValueOnce('truncated')
+        .mockResolvedValueOnce('sent');
+      chatState.current = {
+        ...useChatReturn(buildMessages(3)),
+        editMessage,
+        sendMessage,
+        sendEditedMessage,
+      };
+      const chat = renderChat();
 
-      await act(async () => fireEvent.click(editButtons()[1]));
-      await act(async () => fireEvent.change(composer(), { target: { value: 'better question' } }));
-      await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
+      // Nothing is deleted until the edit is sent
+      await click(editButtons()[1]);
+      expect(composer().value).toBe('question 1');
+      expect(editBanner()).toBeInTheDocument();
+      await click(screen.getByText('Cancel'));
+      expect(composer().value).toBe('');
+      expect(editBanner()).not.toBeInTheDocument();
 
-      expect(sendEditedMessage).toHaveBeenCalledWith(
+      await type('my draft');
+      confirm.mockReturnValueOnce(false);
+      await click(editButtons()[0]);
+      expect(confirm).toHaveBeenCalledTimes(1);
+      expect(composer().value).toBe('my draft');
+      await click(editButtons()[1]);
+      expect(confirm).toHaveBeenCalledTimes(2);
+      expect(composer().value).toBe('question 1');
+      // The composer holds this very edit, so opening it again doesn't ask
+      await click(editButtons()[1]);
+      expect(confirm).toHaveBeenCalledTimes(2);
+
+      // 'untouched': the edit couldn't be applied, so it stays open with the text
+      await type('better question');
+      await pressEnter();
+      expect(sendEditedMessage).toHaveBeenLastCalledWith(
         'chat_1',
         'u1',
         'better question',
         undefined,
         undefined
       );
+      expect.soft(composer().value, 'untouched').toBe('better question');
+      expect.soft(editBanner(), 'untouched').toBeInTheDocument();
+
+      // 'truncated': the old message is already gone; the text stays for a plain send
+      await pressEnter();
+      expect.soft(composer().value, 'truncated').toBe('better question');
+      expect.soft(editBanner(), 'truncated').not.toBeInTheDocument();
+
+      await click(editButtons()[1]);
+      await type('best question');
+      await pressEnter();
+      expect(sendEditedMessage).toHaveBeenLastCalledWith(
+        'chat_1',
+        'u1',
+        'best question',
+        undefined,
+        undefined
+      );
+      expect.soft(composer().value, 'sent').toBe('');
+      expect.soft(editBanner(), 'sent').not.toBeInTheDocument();
       expect(sendMessage).not.toHaveBeenCalled();
-      expect(screen.queryByText(/Sending replaces it/)).not.toBeInTheDocument();
-    });
+      expect(editMessage).not.toHaveBeenCalled();
 
-    it('stays in edit mode with the text when the edit could not be applied', async () => {
-      const sendEditedMessage = vi.fn(async () => 'untouched' as const);
-      chatState.current = { ...useChatReturn(buildMessages(3)), sendEditedMessage };
-      renderChat();
-
-      await act(async () => fireEvent.click(editButtons()[1]));
-      await act(async () => fireEvent.change(composer(), { target: { value: 'better question' } }));
-      await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
-
-      expect(composer().value).toBe('better question');
-      expect(screen.getByText('Sending replaces it and everything after it.')).toBeInTheDocument();
-    });
-
-    it('keeps the text but leaves edit mode when the old message was already deleted', async () => {
-      const sendEditedMessage = vi.fn(async () => 'truncated' as const);
-      chatState.current = { ...useChatReturn(buildMessages(3)), sendEditedMessage };
-      renderChat();
-
-      await act(async () => fireEvent.click(editButtons()[1]));
-      await act(async () => fireEvent.change(composer(), { target: { value: 'better question' } }));
-      await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
-
-      expect(composer().value).toBe('better question');
-      expect(screen.queryByText(/Sending replaces it/)).not.toBeInTheDocument();
-    });
-
-    it('lets an edit through on a chat locked by an incomplete tail', async () => {
-      chatState.current = { ...useChatReturn(buildMessages(3)), isLockedByIncompleteTail: true };
-      renderChat();
+      // An incomplete tail locks plain sends, not edits
+      chat.update({ isLockedByIncompleteTail: true });
+      await type('a follow-up');
       expect(sendButton()).toBeDisabled();
-
-      await act(async () => fireEvent.click(editButtons()[0]));
-
+      await click(editButtons()[0]);
       expect(sendButton()).toBeEnabled();
     });
 
@@ -411,260 +479,187 @@ describe('ChatView with the real message list', () => {
         after: [{ path: fileB.path, display: 'B bar', entry: fileB }],
         endMarker: false,
       };
+      const carriedFiles = () =>
+        [fileA.path, fileB.path].filter(path => screen.queryByText(`📄 ${path}`));
 
-      it('carries them into the edit, minus the ones removed', async () => {
-        const sendEditedMessage = vi.fn(async () => 'sent' as const);
-        chatState.current = { ...useChatReturn(messagesWithFiles()), sendEditedMessage };
-        renderChat();
-
-        await act(async () => fireEvent.click(editButtons()[1]));
-        expect(screen.getByText('📄 /a.md')).toBeInTheDocument();
-        expect(screen.getByText('📄 /b.md')).toBeInTheDocument();
-
-        await act(async () =>
-          fireEvent.click(document.querySelector<HTMLElement>('[aria-label="Remove /b.md"]')!)
-        );
-        await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
-
-        expect(sendEditedMessage).toHaveBeenCalledWith('chat_1', 'u1', 'question 1', undefined, {
-          ...carried,
-          after: [],
-        });
-        expect(screen.queryByText('📄 /a.md')).not.toBeInTheDocument();
-      });
-
-      it('sends a files-only edit with an empty composer', async () => {
-        const sendEditedMessage = vi.fn(async () => 'sent' as const);
-        chatState.current = { ...useChatReturn(messagesWithFiles('')), sendEditedMessage };
-        renderChat();
-
-        await act(async () => fireEvent.click(editButtons()[1]));
-        expect(composer().value).toBe('');
-        expect(sendButton()).toBeEnabled();
-        await act(async () => fireEvent.click(sendButton()));
-
-        expect(sendEditedMessage).toHaveBeenCalledWith('chat_1', 'u1', '', undefined, carried);
-      });
-
-      it('drops them on Cancel', async () => {
-        chatState.current = useChatReturn(messagesWithFiles());
-        renderChat();
-
-        await act(async () => fireEvent.click(editButtons()[1]));
-        await act(async () => fireEvent.click(screen.getByText('Cancel')));
-
-        expect(screen.queryByText('📄 /a.md')).not.toBeInTheDocument();
-      });
-
-      it('keeps them for the next send when the old message was already deleted', async () => {
-        const sendEditedMessage = vi.fn(async () => 'truncated' as const);
+      it('carries them into the edit minus the removed ones, past a truncated edit, and alone', async () => {
+        const sendEditedMessage = vi
+          .fn<() => Promise<'sent' | 'untouched' | 'truncated'>>()
+          .mockResolvedValueOnce('sent')
+          .mockResolvedValueOnce('truncated')
+          .mockResolvedValueOnce('sent');
         const sendMessage = vi.fn(async () => true);
         chatState.current = {
           ...useChatReturn(messagesWithFiles()),
           sendEditedMessage,
           sendMessage,
         };
-        renderChat();
+        const chat = renderChat();
 
-        await act(async () => fireEvent.click(editButtons()[1]));
-        await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
-        expect(screen.getByText('📄 /a.md')).toBeInTheDocument();
+        await click(editButtons()[1]);
+        expect(carriedFiles()).toEqual(['/a.md', '/b.md']);
+        await click(screen.getByText('Cancel'));
+        expect.soft(carriedFiles(), 'after Cancel').toEqual([]);
 
-        await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
+        await click(editButtons()[1]);
+        await click(document.querySelector('[aria-label="Remove /b.md"]')!);
+        await pressEnter();
+        expect(sendEditedMessage).toHaveBeenLastCalledWith(
+          'chat_1',
+          'u1',
+          'question 1',
+          undefined,
+          {
+            ...carried,
+            after: [],
+          }
+        );
+        expect.soft(carriedFiles(), 'after the edit went out').toEqual([]);
+
+        // The old message was already gone: the files ride along with the next send
+        await click(editButtons()[1]);
+        await pressEnter();
+        expect.soft(carriedFiles(), 'after a truncated edit').toEqual(['/a.md', '/b.md']);
+        await pressEnter();
         expect(sendMessage).toHaveBeenCalledWith('chat_1', 'question 1', undefined, carried);
+
+        // Files and no text: an empty composer can still send the edit
+        chat.update({ messages: messagesWithFiles('') });
+        await click(editButtons()[1]);
+        expect(composer().value).toBe('');
+        expect(sendButton()).toBeEnabled();
+        await click(sendButton());
+        expect(sendEditedMessage).toHaveBeenLastCalledWith('chat_1', 'u1', '', undefined, carried);
       });
     });
-
-    it('asks before replacing an unsent draft', async () => {
-      const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
-      chatState.current = useChatReturn(buildMessages(3));
-      renderChat();
-      await act(async () => fireEvent.change(composer(), { target: { value: 'my draft' } }));
-
-      await act(async () => fireEvent.click(editButtons()[0]));
-
-      expect(confirm).toHaveBeenCalled();
-      expect(composer().value).toBe('my draft');
-      confirm.mockRestore();
-    });
   });
 
-  describe('the ⋯ menu', () => {
-    it('closes on Escape and hands focus back to its button', async () => {
-      chatState.current = useChatReturn(buildMessages(1));
-      renderChat();
-      const button = menuButton();
+  it('the ⋯ menu closes on Escape, attaches and detaches hooks, locks them mid-loop and remembers view options', async () => {
+    const setActiveHook = vi.fn(async () => {});
+    const base = useChatReturn(buildMessages(1));
+    chatState.current = { ...base, setActiveHook };
+    const chat = renderChat();
+    const button = menuButton();
 
-      await act(async () => fireEvent.click(button));
-      expect(button).toHaveAttribute('aria-expanded', 'true');
-      await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
+    await openMenu();
+    expect(button).toHaveAttribute('aria-expanded', 'true');
+    await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
+    expect(screen.queryByText('Disable Math')).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
 
-      expect(screen.queryByText('Disable Math')).not.toBeInTheDocument();
-      expect(button).toHaveFocus();
-    });
+    await openMenu();
+    await click(screen.getByText('Attach Hook…'));
+    const picker = queryDialog('Choose a DUMMY hook')!;
+    expect(picker).toBeInTheDocument();
+    // Only files under /hooks ending in .js can be picked
+    await click(treeItem(picker, /notes\.md/));
+    expect(picker.querySelector('[role="alert"]')).toHaveTextContent('/hooks/');
+    expect(within(picker).getByText('Select')).toBeDisabled();
+    await click(treeItem(picker, /example\.js/));
+    await click(within(picker).getByText('Select'));
+    expect(setActiveHook).toHaveBeenCalledWith('example');
+    expect(queryDialog('Choose a DUMMY hook')).not.toBeInTheDocument();
+    expect(button).toHaveFocus();
 
-    it('remembers the view options for the next chat', async () => {
-      chatState.current = useChatReturn(buildMessages(1));
-      const first = renderChat();
-      await act(async () => fireEvent.click(menuButton()));
-      await act(async () => fireEvent.click(screen.getByText('Disable Math')));
-      first.unmount();
+    chat.update({ chat: { ...base.chat, activeHook: 'example' } });
+    await openMenu();
+    expect(screen.getByText('Change Hook…')).toBeInTheDocument();
+    await click(screen.getByText('Detach example'));
+    expect(setActiveHook).toHaveBeenLastCalledWith(null);
 
-      renderChat();
-      await act(async () => fireEvent.click(menuButton()));
+    // A running loop keeps the hook it started with
+    chat.update({ loopPhase: 'streaming' });
+    await openMenu();
+    expect.soft(screen.getByText('Change Hook…').closest('button')).toBeDisabled();
+    expect.soft(screen.getByText('Detach example').closest('button')).toBeDisabled();
 
-      expect(screen.getByText('Disable Math').closest('button')).toHaveTextContent('✓');
-    });
-
-    const openMenu = async () => act(async () => fireEvent.click(menuButton()));
-
-    it('attaches a hook picked from /hooks', async () => {
-      const setActiveHook = vi.fn(async () => {});
-      chatState.current = { ...useChatReturn(buildMessages(1)), setActiveHook };
-      renderChat();
-
-      await openMenu();
-      await act(async () => fireEvent.click(screen.getByText('Attach Hook…')));
-      const picker = queryDialog('Choose a DUMMY hook')!;
-      expect(picker).toBeInTheDocument();
-
-      // Only files under /hooks ending in .js can be picked
-      await act(async () => fireEvent.click(treeItem(picker, /notes\.md/)));
-      expect(picker.querySelector('[role="alert"]')).toHaveTextContent('/hooks/');
-      expect(within(picker).getByText('Select')).toBeDisabled();
-
-      await act(async () => fireEvent.click(treeItem(picker, /example\.js/)));
-      await act(async () => fireEvent.click(within(picker).getByText('Select')));
-
-      expect(setActiveHook).toHaveBeenCalledWith('example');
-      expect(queryDialog('Choose a DUMMY hook')).not.toBeInTheDocument();
-    });
-
-    it('detaches the attached hook', async () => {
-      const setActiveHook = vi.fn(async () => {});
-      const base = useChatReturn(buildMessages(1));
-      chatState.current = {
-        ...base,
-        chat: { ...base.chat, activeHook: 'example' },
-        setActiveHook,
-      };
-      renderChat();
-
-      await openMenu();
-      expect(screen.getByText('Change Hook…')).toBeInTheDocument();
-      await act(async () => fireEvent.click(screen.getByText('Detach example')));
-
-      expect(setActiveHook).toHaveBeenCalledWith(null);
-    });
-
-    it('locks the hook while a loop runs', async () => {
-      const base = useChatReturn(buildMessages(1));
-      chatState.current = {
-        ...base,
-        chat: { ...base.chat, activeHook: 'example' },
-        loopPhase: 'streaming',
-      };
-      renderChat();
-
-      await openMenu();
-
-      expect(screen.getByText('Change Hook…').closest('button')).toBeDisabled();
-      expect(screen.getByText('Detach example').closest('button')).toBeDisabled();
-    });
-
-    it('pins and unpins the chat, and marks the title while pinned', async () => {
-      const setPinned = vi.fn(async () => {});
-      chatState.current = { ...useChatReturn(buildMessages(1)), setPinned };
-      const view = renderChat();
-      const pinItem = () => screen.getByRole('menuitemcheckbox', { name: 'Pin to top' });
-      expect(screen.queryByText('Pinned')).not.toBeInTheDocument();
-      expect(screen.getByRole('button', { name: 'Back to project' })).toBeInTheDocument();
-
-      await openMenu();
-      expect(pinItem()).toHaveAttribute('aria-checked', 'false');
-      await act(async () => fireEvent.click(pinItem()));
-      expect(setPinned).toHaveBeenLastCalledWith(true);
-
-      chatState.current = { ...chatState.current, isPinned: true };
-      view.rerender(
-        <MemoryRouter>
-          <ChatView chatId="chat_1" />
-        </MemoryRouter>
-      );
-      expect(screen.getByText('Pinned')).toHaveClass('sr-only');
-      // A checkbox item keeps the menu open
-      expect(pinItem()).toHaveAttribute('aria-checked', 'true');
-      await act(async () => fireEvent.click(pinItem()));
-      expect(setPinned).toHaveBeenLastCalledWith(false);
-    });
-
-    it('opens the title & summary sheet read-first', async () => {
-      const updateChatMetadata = vi.fn(async () => {});
-      const base = useChatReturn(buildMessages(1));
-      chatState.current = {
-        ...base,
-        chat: { ...base.chat, summary: 'Notes on the notch tint' },
-        updateChatMetadata,
-      };
-      renderChat();
-
-      await openMenu();
-      await act(async () => fireEvent.click(screen.getByText('Title & summary…')));
-      const sheet = queryDialog('Title and summary')!;
-      expect(within(sheet).getByText('Notes on the notch tint')).toBeInTheDocument();
-      expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
-
-      // Edit from the view: clearing the summary unsets it, and the save returns to the view
-      await act(async () => fireEvent.click(within(sheet).getByRole('button', { name: 'Edit' })));
-      await act(async () =>
-        fireEvent.change(within(sheet).getByLabelText('Chat summary'), { target: { value: '' } })
-      );
-      await act(async () => fireEvent.click(within(sheet).getByRole('button', { name: 'Save' })));
-      expect(updateChatMetadata).toHaveBeenCalledWith('chat_1', {}, ['summary']);
-      expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
-
-      // The menu item is gone, so closing hands focus back to ⋯
-      await act(async () =>
-        fireEvent.click(within(sheet).getAllByRole('button', { name: 'Close' })[1])
-      );
-      expect(queryDialog('Title and summary')).not.toBeInTheDocument();
-      expect(menuButton()).toHaveFocus();
-    });
-  });
-
-  const titleField = () => screen.getByLabelText<HTMLInputElement>('Chat title');
-
-  it('edits the title from a click on it, and a save in flight holds the sheet open', async () => {
-    let finishSave: () => void = () => {};
-    const updateChatMetadata = vi.fn(
-      () =>
-        new Promise<void>(resolve => {
-          finishSave = resolve;
-        })
-    );
-    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatMetadata };
+    await click(screen.getByText('Disable Math'));
+    chat.unmount();
     renderChat();
+    await openMenu();
+    expect(screen.getByText('Disable Math').closest('button')).toHaveTextContent('✓');
+  });
 
-    await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
-    expect(queryDialog('Title and summary')).toBeInTheDocument();
+  it('pins the chat, and edits title and summary in the sheet from the ⋯ menu and from the title', async () => {
+    const setPinned = vi.fn(async () => {});
+    let finishSave: () => void = () => {};
+    const updateChatMetadata = vi
+      .fn<(...args: unknown[]) => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>(resolve => {
+            finishSave = resolve;
+          })
+      );
+    const base = useChatReturn(buildMessages(1));
+    chatState.current = {
+      ...base,
+      chat: { ...base.chat, summary: 'Notes on the notch tint' },
+      setPinned,
+      updateChatMetadata,
+    };
+    const chat = renderChat();
+    const pinItem = () => screen.getByText('Pin to top').closest('[role="menuitemcheckbox"]')!;
+    const titleField = () => screen.getByLabelText<HTMLInputElement>('Chat title');
+
+    expect(screen.queryByText('Pinned')).not.toBeInTheDocument();
+    expect(screen.getByLabelText('Back to project')).toBeInTheDocument();
+    await openMenu();
+    expect(pinItem()).toHaveAttribute('aria-checked', 'false');
+    await click(pinItem());
+    expect(setPinned).toHaveBeenLastCalledWith(true);
+    chat.update({ isPinned: true });
+    expect(screen.getByText('Pinned')).toHaveClass('sr-only');
+    // A checkbox item keeps the menu open
+    expect(pinItem()).toHaveAttribute('aria-checked', 'true');
+    await click(pinItem());
+    expect(setPinned).toHaveBeenLastCalledWith(false);
+
+    // From the menu the sheet opens read-first
+    await click(screen.getByText('Title & summary…'));
+    const sheet = queryDialog('Title and summary')!;
+    expect(within(sheet).getByText('Notes on the notch tint')).toBeInTheDocument();
+    expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
+    // Clearing the summary unsets it, and the save returns to the view
+    await click(within(sheet).getByText('Edit'));
+    await act(async () =>
+      fireEvent.change(within(sheet).getByLabelText('Chat summary'), { target: { value: '' } })
+    );
+    await click(within(sheet).getByText('Save'));
+    expect(updateChatMetadata).toHaveBeenLastCalledWith('chat_1', {}, ['summary']);
+    expect(within(sheet).queryByLabelText('Chat title')).not.toBeInTheDocument();
+    // The menu item is gone, so closing hands focus back to ⋯
+    await click(within(sheet).getByText('Close'));
+    expect(queryDialog('Title and summary')).not.toBeInTheDocument();
+    expect(menuButton()).toHaveFocus();
+    chat.update({ chat: base.chat });
+
+    // A click on the title opens it to edit; only the changed field goes out
+    await click(screen.getByText('Chat', { selector: 'h1' }));
     expect(titleField().value).toBe('Chat');
     await act(async () => fireEvent.change(titleField(), { target: { value: 'Renamed' } }));
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-    // Only the changed field goes out
-    expect(updateChatMetadata).toHaveBeenCalledWith('chat_1', { name: 'Renamed' }, []);
-
-    await act(async () => fireEvent.click(document.querySelector<HTMLElement>('.bg-black\\/50')!));
-    await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
-    await act(async () => fireEvent.keyDown(titleField(), { key: 'Enter' }));
+    await click(screen.getByText('Save'));
+    expect(updateChatMetadata).toHaveBeenLastCalledWith('chat_1', { name: 'Renamed' }, []);
+    // A failed save alerts and keeps the edit open
+    expect(sheetAlerts.showAlert).toHaveBeenCalledWith('Save failed', 'offline');
     expect(queryDialog('Title and summary')).toBeInTheDocument();
-    expect(updateChatMetadata).toHaveBeenCalledTimes(1);
+    expect(titleField().value).toBe('Renamed');
 
+    // A save in flight holds the sheet open against backdrop, Escape and Enter
+    await click(screen.getByText('Save'));
+    await click(document.querySelector<HTMLElement>('.bg-black\\/50')!);
+    await act(async () => fireEvent.keyDown(document, { key: 'Escape' }));
+    await pressEnter(titleField());
+    expect(queryDialog('Title and summary')).toBeInTheDocument();
+    expect(updateChatMetadata).toHaveBeenCalledTimes(3);
     // Opened from the title, a save closes it
     await act(async () => finishSave());
     expect(queryDialog('Title and summary')).not.toBeInTheDocument();
   });
 
-  it('puts the text and attachments back when a send is not handed off', async () => {
+  it('attaches files dropped anywhere, and puts text and attachments back when a send is not handed off', async () => {
     const attachment = {
       id: 'att_1',
       type: 'image' as const,
@@ -676,56 +671,40 @@ describe('ChatView with the real message list', () => {
     chatState.current = { ...useChatReturn(buildMessages(1)), sendMessage };
     renderChat();
     const image = new File(['png'], 'shot.png', { type: 'image/png' });
-    await act(async () =>
-      fireEvent.drop(screen.getAllByText('question 0')[0], {
-        dataTransfer: { types: ['Files'], files: [image] },
-      })
-    );
-    expect(screen.getByAltText('Attachment preview')).toBeInTheDocument();
-
-    await act(async () => fireEvent.change(composer(), { target: { value: 'hello' } }));
-    await act(async () => fireEvent.keyDown(composer(), { key: 'Enter' }));
-
-    expect(sendMessage).toHaveBeenCalledWith('chat_1', 'hello', [attachment], undefined);
-    expect(composer().value).toBe('hello');
-    expect(screen.getByAltText('Attachment preview')).toBeInTheDocument();
-  });
-
-  it('keeps the edit open and alerts when the save fails', async () => {
-    const updateChatMetadata = vi.fn(async () => {
-      throw new Error('offline');
-    });
-    chatState.current = { ...useChatReturn(buildMessages(1)), updateChatMetadata };
-    renderChat();
-
-    await act(async () => fireEvent.click(screen.getByText('Chat', { selector: 'h1' })));
-    await act(async () => fireEvent.change(titleField(), { target: { value: 'Renamed' } }));
-    await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Save' })));
-
-    expect(sheetAlerts.showAlert).toHaveBeenCalledWith('Save failed', 'offline');
-    expect(queryDialog('Title and summary')).toBeInTheDocument();
-    expect(titleField().value).toBe('Renamed');
-  });
-
-  it('attaches files dropped anywhere on the chat', async () => {
-    chatState.current = useChatReturn(buildMessages(1));
-    renderChat();
-    const image = new File(['png'], 'shot.png', { type: 'image/png' });
     const target = screen.getAllByText('question 0')[0];
 
     await act(async () =>
       fireEvent.dragEnter(target, { dataTransfer: { types: ['Files'], files: [image] } })
     );
     expect(screen.getByText('Drop files to attach')).toBeInTheDocument();
-
     await act(async () =>
       fireEvent.drop(target, { dataTransfer: { types: ['Files'], files: [image] } })
     );
-
     expect(screen.queryByText('Drop files to attach')).not.toBeInTheDocument();
     expect(processAttachments).toHaveBeenCalledWith([image], {
       maxAttachments: 10,
       existingBytes: 0,
     });
+    expect(screen.getAllByAltText('Attachment preview')).toHaveLength(1);
+
+    // A file the processor turns down adds nothing and says why
+    const alert = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    vi.mocked(processAttachments).mockResolvedValueOnce({
+      attachments: [],
+      errors: ['huge.png: over the size limit'],
+    });
+    const huge = new File(['png'], 'huge.png', { type: 'image/png' });
+    await act(async () =>
+      fireEvent.drop(target, { dataTransfer: { types: ['Files'], files: [huge] } })
+    );
+    expect(alert).toHaveBeenCalledWith(expect.stringContaining('huge.png: over the size limit'));
+    expect(screen.getAllByAltText('Attachment preview')).toHaveLength(1);
+    alert.mockRestore();
+
+    await type('hello');
+    await pressEnter();
+    expect(sendMessage).toHaveBeenCalledWith('chat_1', 'hello', [attachment], undefined);
+    expect(composer().value).toBe('hello');
+    expect(screen.getByAltText('Attachment preview')).toBeInTheDocument();
   });
 });

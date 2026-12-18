@@ -13,6 +13,15 @@ import type {
   ToolUseBlock,
 } from '../../protocol/types';
 
+/**
+ * `force`: delete even while a turn holds the session, killing that turn. For
+ * deleting a chat whose loop was just stopped; without it a busy session is
+ * skipped.
+ */
+export interface ProviderSessionDeleteOptions {
+  force?: boolean;
+}
+
 // Common interface for all API clients
 export interface APIClient {
   // Discover available models from the provider
@@ -69,9 +78,13 @@ export interface APIClient {
       claudeAgentForkSession?: boolean;
       // agy — the chat's session id (server-mode only). Unset on the first turn.
       agySessionId?: string;
-      // agy — source session id to fork via ACP `session/fork` on the first turn
-      // of a promoted minion or tip-cloned chat (server-mode only).
+      // agy — pending fork source, set while `agySessionId` is unset: a rewound
+      // chat or minion, a clone, or a promoted minion (server-mode only).
       agyForkFromSessionId?: string;
+      // agy — where that fork branches: after the turn stamped with this ACP
+      // messageId (per-turn `session/fork`, agy >= 1.5.28), a fresh
+      // `session/new` (null), or the whole source session (undefined).
+      agyForkFromMessageId?: string | null;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown>;
 
@@ -101,7 +114,7 @@ export interface APIClient {
    * implementations swallow failures. Omitted by providers whose full history
    * lives in the app's own message store.
    */
-  deleteProviderSession?(sessionId: string): Promise<void>;
+  deleteProviderSession?(sessionId: string, options?: ProviderSessionDeleteOptions): Promise<void>;
 
   /**
    * Look up the raw provider-side entry for a message (claude-agent: the
@@ -271,7 +284,9 @@ export interface StreamResult<T> {
   /**
    * Provider-specific payload surfaced to ChatRunner for persistence on
    * the chat/message row. claude-agent populates this with
-   * `{ claudeAgentSessionId, claudeAgentMessageUuid }`. Providers whose CLI
+   * `{ claudeAgentSessionId, claudeAgentMessageUuid }`; agy reports
+   * `agyMessageId` (the turn's last ACP messageId) on successful turns,
+   * which the loop stamps as `MessageMetadata.agyMessageId`. Providers whose CLI
    * owns the tool loop also report `bridgedReturnValue` (a bridged `return`
    * call) and `bridgedActiveHook` (a bridged `dummy` call) here.
    */

@@ -234,8 +234,14 @@ export interface AgenticLoopOptions {
 
   /** agy — the chat's session id; unset until its first agy turn. */
   agySessionId?: string;
-  /** agy — lazy fork source session id consumed on the first turn via ACP `session/fork`. */
+  /** agy — pending fork source, consumed by the first turn that opens a session. */
   agyForkFromSessionId?: string;
+  /**
+   * agy — where the pending fork branches: after that stamped turn (string),
+   * a fresh session (null), or the whole source session (undefined). See
+   * `Chat.agyForkFromMessageId`.
+   */
+  agyForkFromMessageId?: string | null;
 
   /**
    * Hard-abort signal. When the controlling AbortController fires, the loop
@@ -291,10 +297,16 @@ export type AgenticLoopEvent =
       /**
        * Emitted as soon as an agy turn has opened its session, before any
        * model output, so an aborted first turn still leaves the Chat/MinionChat
-       * row pointing at the conversation agy now holds.
+       * row pointing at the conversation agy now holds. The dispatcher saves
+       * `sessionId` and clears both fork fields.
        */
       type: 'agy_turn';
       sessionId: string;
+      /**
+       * The `agyForkFromSessionId` this turn consumed, for the dispatcher to
+       * retire once the row no longer names it. Absent when no fork was pending.
+       */
+      consumedForkFromSessionId?: string;
     };
 
 /**
@@ -778,6 +790,17 @@ function buildAssistantMessage(
         renderingContent: assembler.finalize(),
         stopReason: mapStopReason(apiType, result.stopReason ?? null),
       };
+  // An agy anchor must name a turn agy kept. agy drops a cancelled reply, and
+  // a failed turn is never a rewind anchor, so neither carries the id even if
+  // the client reported one.
+  const reportedAgyMessageId = result.providerExtra?.agyMessageId;
+  const agyMessageId =
+    typeof reportedAgyMessageId === 'string' &&
+    !result.error &&
+    stopReason !== 'cancelled' &&
+    stopReason !== 'aborted'
+      ? reportedAgyMessageId
+      : undefined;
 
   // Merge tool inputs and populate render fields
   if (!result.error) {
@@ -827,6 +850,7 @@ function buildAssistantMessage(
       costUnreliable: iterTokens.costUnreliable || undefined,
       ...(providerUuid ? { claudeAgentMessageUuid: providerUuid } : {}),
       ...(providerUuid && providerSessionId ? { claudeAgentSessionId: providerSessionId } : {}),
+      ...(agyMessageId ? { agyMessageId } : {}),
       ...(result.providerResponseId ? { providerResponseId: result.providerResponseId } : {}),
       ...(result.cacheDiagnostics ? { cacheDiagnostics: result.cacheDiagnostics } : {}),
     },
@@ -1521,6 +1545,7 @@ export interface StreamCallState {
   claudeAgentForkSession?: boolean;
   agySessionId?: string;
   agyForkFromSessionId?: string;
+  agyForkFromMessageId?: string | null;
   toolContext?: ToolContext;
 }
 
@@ -1569,6 +1594,7 @@ export function buildStreamOptions(options: AgenticLoopOptions, call: StreamCall
     claudeAgentForkSession: call.claudeAgentForkSession,
     agySessionId: call.agySessionId,
     agyForkFromSessionId: call.agyForkFromSessionId,
+    agyForkFromMessageId: call.agyForkFromMessageId,
     cacheRoutingKey: call.cacheRoutingKey,
     // Forwarded only for the claude-agent provider: its in-process MCP
     // bridge dispatches our internal tools through `executeClientSideTool`
@@ -1763,6 +1789,7 @@ export async function* runAgenticLoop(
     let claudeAgentForkSession = options.claudeAgentForkSession;
     let agySessionId = options.agySessionId;
     let agyForkFromSessionId = options.agyForkFromSessionId;
+    let agyForkFromMessageId = options.agyForkFromMessageId;
 
     while (iteration < MAX_ITERATIONS) {
       // Hard-abort fast path: bail out before doing any more work for this
@@ -1851,6 +1878,7 @@ export async function* runAgenticLoop(
           claudeAgentForkSession,
           agySessionId,
           agyForkFromSessionId,
+          agyForkFromMessageId,
           toolContext,
         });
 
@@ -1892,10 +1920,21 @@ export async function* runAgenticLoop(
           const chunk = streamNext.value;
 
           if (chunk.type === 'agy_session') {
-            if (chunk.sessionId !== agySessionId || agyForkFromSessionId !== undefined) {
+            if (
+              chunk.sessionId !== agySessionId ||
+              agyForkFromSessionId !== undefined ||
+              agyForkFromMessageId !== undefined
+            ) {
+              const consumedForkFromSessionId =
+                agyForkFromSessionId !== chunk.sessionId ? agyForkFromSessionId : undefined;
               agySessionId = chunk.sessionId;
               agyForkFromSessionId = undefined;
-              yield { type: 'agy_turn', sessionId: chunk.sessionId };
+              agyForkFromMessageId = undefined;
+              yield {
+                type: 'agy_turn',
+                sessionId: chunk.sessionId,
+                ...(consumedForkFromSessionId ? { consumedForkFromSessionId } : {}),
+              };
             }
             options.signal.throwIfAborted();
             streamNext = await stream.next();
@@ -2343,9 +2382,6 @@ export async function* runAgenticLoop(
     // the `aborted` terminal status. The chat is then locked from
     // continuation via assertChatNotLockedByIncompleteTail() — the user must
     // delete the incomplete message or roll back to a checkpoint.
-    // agy is the exception: its history is append-only and lives in agy, where
-    // the cancelled reply is already dropped, so the partial stays as a plain
-    // message and the next send simply continues the session.
     if (options.signal.aborted || isAbortLikeError(error)) {
       if (inFlightAssembler) {
         const partialGroups = inFlightAssembler.finalize();
@@ -2363,7 +2399,7 @@ export async function* runAgenticLoop(
             stopReason: 'aborted',
           },
           timestamp: new Date(),
-          ...(apiDef.apiType === 'agy' ? {} : { incomplete: true }),
+          incomplete: true,
         };
         messages.push(partialMsg);
         yield { type: 'message_created', message: partialMsg };

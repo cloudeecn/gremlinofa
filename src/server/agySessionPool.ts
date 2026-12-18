@@ -13,13 +13,23 @@
  * search is toggled dynamically per turn through the loopback hook endpoint,
  * so flipping it never restarts the process.
  *
+ * A rewind forks: `session/fork` with `_meta.jetbrains.air.fork.messageId`
+ * branches after the turn holding that message id (agy 1.5.28+; older builds
+ * ignore the key and fork the whole session, so the pool checks the version
+ * agy reports). Without a message id the whole session is forked.
+ *
  * A session with tools also gets an entry on the loopback MCP endpoint, passed
  * as `mcpServers` on the session-open requests. agy lists the tools once per
  * process, so a changed tool set restarts the process too.
  */
 
 import { createHash } from 'node:crypto';
-import { AgyAcpProcess, type AgyPermissionRequest, type AgySpawn } from './agyAcpProcess';
+import {
+  AgyAcpProcess,
+  AgyRpcError,
+  type AgyPermissionRequest,
+  type AgySpawn,
+} from './agyAcpProcess';
 import {
   AGY_HOOK_TOKEN_ENV,
   AGY_HOOK_URL_ENV,
@@ -33,6 +43,8 @@ export const AGY_AGENT_NAME = 'gremlin';
 export const DEFAULT_AGY_MAX_PROCESSES = 8;
 const DEFAULT_CLOSE_GRACE_MS = 2_000;
 const CLIENT_INFO = { name: 'gremlinofa', version: '1' };
+/** First agy that honors the per-turn fork `_meta`; older builds fork the whole session. */
+const PER_TURN_FORK_MIN_VERSION: readonly [number, number, number] = [1, 5, 28];
 
 export interface AgyLaunch {
   binary: string;
@@ -47,6 +59,12 @@ export interface AgyLaunch {
 export interface AgyAcquireOptions {
   /** Source session id to branch via ACP `session/fork` when `sessionId` is unset. */
   forkFromSessionId?: string;
+  /**
+   * Where the fork of `forkFromSessionId` branches: after the turn holding
+   * this message id (agy 1.5.28+); `null` opens a fresh session instead;
+   * undefined forks the whole session.
+   */
+  forkFromMessageId?: string | null;
   /** Aborts waiting when an in-flight cancel is still settling. */
   signal?: AbortSignal;
 }
@@ -91,6 +109,8 @@ interface AgySessionCapabilities {
 }
 
 interface AgyInitializeResult {
+  /** agy 1.5.29 reports `{ name: 'Antigravity ACP Server', version: '1.5.29' }`. */
+  agentInfo?: { name?: string; title?: string; version?: unknown };
   agentCapabilities?: {
     promptCapabilities?: {
       image?: boolean;
@@ -135,6 +155,21 @@ function fingerprintOf(launch: AgyLaunch): string {
     .digest('hex');
 }
 
+/** True when `version` starts with an `x.y.z` at or above `min`; unparseable is false. */
+export function agyVersionAtLeast(
+  version: unknown,
+  min: readonly [number, number, number]
+): boolean {
+  if (typeof version !== 'string') return false;
+  const match = /^(\d+)\.(\d+)\.(\d+)/.exec(version);
+  if (!match) return false;
+  for (let i = 0; i < 3; i++) {
+    const part = Number(match[i + 1]);
+    if (part !== min[i]) return part > min[i];
+  }
+  return true;
+}
+
 function waitAbortable(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
   if (!signal) return promise;
   if (signal.aborted) return Promise.resolve();
@@ -174,12 +209,13 @@ export class AgySessionPool {
     options: AgyAcquireOptions = {}
   ): Promise<AgyLiveSession> {
     const fingerprint = fingerprintOf(launch);
+    // A rolled-back chat forks its own session, often right after Stop: let
+    // the stopped turn settle so the fork reads what agy kept of it.
+    const forkSourceId = sessionId ? undefined : options.forkFromSessionId;
+    if (forkSourceId) await this.waitForCancel(forkSourceId, options.signal);
     let existing = sessionId ? this.live.get(sessionId) : undefined;
     if (existing?.busy && existing.cancelling) {
-      await waitAbortable(existing.cancelling, options.signal);
-      if (options.signal?.aborted) {
-        throw new Error('aborted while waiting for previous turn to cancel');
-      }
+      await this.waitForCancel(existing.sessionId, options.signal);
       existing = sessionId ? this.live.get(sessionId) : undefined;
     }
     if (existing) {
@@ -260,19 +296,46 @@ export class AgySessionPool {
       }
 
       let openedId: string;
+      const { forkFromMessageId } = options;
       if (sessionId) {
         await acp.request('session/resume', { ...sessionParams, sessionId });
         openedId = sessionId;
-      } else if (options.forkFromSessionId) {
+      } else if (forkSourceId && forkFromMessageId !== null) {
         if (!sessionCaps?.fork) {
           throw new Error(
             'agy 1.5.23 or newer is required to fork an agy session (ACP session/fork is not supported)'
           );
         }
-        const forked = (await acp.request('session/fork', {
-          ...sessionParams,
-          sessionId: options.forkFromSessionId,
-        })) as AgySessionOpenResult | undefined;
+        const forkParams: Record<string, unknown> = { ...sessionParams, sessionId: forkSourceId };
+        if (forkFromMessageId !== undefined) {
+          const version = init?.agentInfo?.version;
+          if (!agyVersionAtLeast(version, PER_TURN_FORK_MIN_VERSION)) {
+            throw new Error(
+              `agy 1.5.28 or newer is required to roll back or fork an agy chat at a message (found ${typeof version === 'string' && version ? version : 'unknown'}). Run \`agy update\`.`
+            );
+          }
+          forkParams._meta = {
+            ...(sessionParams._meta as Record<string, unknown> | undefined),
+            jetbrains: { air: { fork: { messageId: forkFromMessageId } } },
+          };
+        }
+        let forked: AgySessionOpenResult | undefined;
+        try {
+          forked = (await acp.request('session/fork', forkParams)) as
+            AgySessionOpenResult | undefined;
+        } catch (err) {
+          if (
+            forkFromMessageId !== undefined &&
+            err instanceof AgyRpcError &&
+            err.code === -32602
+          ) {
+            throw new Error(
+              `agy has no message ${forkFromMessageId} in session ${forkSourceId} to fork at: ${err.message}`,
+              { cause: err }
+            );
+          }
+          throw err;
+        }
         if (!forked?.sessionId) throw new Error('agy session/fork returned no sessionId');
         openedId = forked.sessionId;
       } else {
@@ -361,6 +424,11 @@ export class AgySessionPool {
     }
   }
 
+  /** Whether a turn (running or still cancelling) holds the live process of `sessionId`. */
+  isBusy(sessionId: string): boolean {
+    return this.live.get(sessionId)?.busy === true;
+  }
+
   /** Binary path of a live pooled process for `sessionId`, if any. */
   binaryFor(sessionId: string): string | undefined {
     return this.live.get(sessionId)?.binary;
@@ -372,6 +440,14 @@ export class AgySessionPool {
 
   get size(): number {
     return this.live.size;
+  }
+
+  /** Wait for a cancelled turn on `sessionId` to settle; throws when `signal` aborts first. */
+  private async waitForCancel(sessionId: string, signal?: AbortSignal): Promise<void> {
+    const entry = this.live.get(sessionId);
+    if (!entry?.busy || !entry.cancelling) return;
+    await waitAbortable(entry.cancelling, signal);
+    if (signal?.aborted) throw new Error('aborted while waiting for previous turn to cancel');
   }
 
   private touch(session: AgyLiveSession): void {

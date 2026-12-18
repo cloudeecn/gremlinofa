@@ -1,7 +1,13 @@
 import { describe, it, expect, vi } from 'vitest';
 import { LoopRegistry } from '../LoopRegistry';
-import type { ActiveLoop, LoopEvent } from '../../protocol/protocol';
-import type { Chat, Message, RenderingBlockGroup, ToolResultBlock } from '../../protocol/types';
+import type { ActiveLoop, ActiveLoopsChange, LoopEvent } from '../../protocol/protocol';
+import type {
+  Chat,
+  Message,
+  RenderingBlockGroup,
+  StreamingGroupsOp,
+  ToolGroupsDelta,
+} from '../../protocol/types';
 
 const mkLoop = (overrides: Partial<ActiveLoop> = {}): ActiveLoop => ({
   loopId: `loop_${Math.random().toString(36).slice(2, 8)}`,
@@ -14,580 +20,399 @@ const mkLoop = (overrides: Partial<ActiveLoop> = {}): ActiveLoop => ({
 });
 
 describe('LoopRegistry', () => {
-  describe('register / list / get', () => {
-    it('returns an empty list when no loops are registered', () => {
+  it('walks loops through register, soft stop, abort and end as subscribers and waiters see them', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
       const reg = new LoopRegistry();
-      expect(reg.list()).toEqual([]);
-    });
+      const changes: ActiveLoopsChange[] = [];
+      const takeChanges = () => changes.splice(0);
+      reg.subscribe(change => changes.push(change));
+      expect(takeChanges(), 'initial snapshot').toEqual([{ type: 'snapshot', loops: [] }]);
 
-    it('lists registered loops and looks them up by id', () => {
-      const reg = new LoopRegistry();
-      const loop = mkLoop({ loopId: 'loop_a' });
-      reg.register(loop, new AbortController());
-      expect(reg.list()).toHaveLength(1);
-      expect(reg.get('loop_a')?.loopId).toBe('loop_a');
-    });
-
-    it('throws on duplicate loopId', () => {
-      const reg = new LoopRegistry();
-      const loop = mkLoop({ loopId: 'loop_dup' });
-      reg.register(loop, new AbortController());
-      expect(() => reg.register(loop, new AbortController())).toThrow(/duplicate loopId/);
-    });
-  });
-
-  describe('hasRunningLoopForChat', () => {
-    it('reports per-chat running state', () => {
-      const reg = new LoopRegistry();
-      reg.register(mkLoop({ loopId: 'l1', chatId: 'chat_1' }), new AbortController());
-      reg.register(mkLoop({ loopId: 'l2', chatId: 'chat_2' }), new AbortController());
-      expect(reg.hasRunningLoopForChat('chat_1')).toBe(true);
-      expect(reg.hasRunningLoopForChat('chat_3')).toBe(false);
-    });
-  });
-
-  describe('abort', () => {
-    it('fires the AbortController and flips status to aborting', () => {
-      const reg = new LoopRegistry();
-      const ctrl = new AbortController();
-      reg.register(mkLoop({ loopId: 'loop_x' }), ctrl);
-
-      const ok = reg.abort('loop_x');
-      expect(ok).toBe(true);
-      expect(ctrl.signal.aborted).toBe(true);
-      expect(reg.get('loop_x')?.status).toBe('aborting');
-    });
-
-    it('returns false for unknown loopId', () => {
-      const reg = new LoopRegistry();
-      expect(reg.abort('nope')).toBe(false);
-    });
-
-    it('is idempotent — second abort is a no-op', () => {
-      const reg = new LoopRegistry();
-      const ctrl = new AbortController();
-      reg.register(mkLoop({ loopId: 'loop_y' }), ctrl);
-      reg.abort('loop_y');
-      reg.abort('loop_y');
-      expect(ctrl.signal.aborted).toBe(true);
-    });
-  });
-
-  describe('softStop', () => {
-    it('sets the flag, surfaces it in list(), and does not fire the controller', () => {
-      const reg = new LoopRegistry();
-      const ctrl = new AbortController();
-      reg.register(mkLoop({ loopId: 'loop_s' }), ctrl);
-
-      expect(reg.softStop('loop_s')).toBe(true);
-      expect(reg.isSoftStopRequested('loop_s')).toBe(true);
-      expect(reg.list().find(l => l.loopId === 'loop_s')?.softStopRequested).toBe(true);
-      // Soft stop leaves status running and never aborts the controller.
-      expect(reg.get('loop_s')?.status).toBe('running');
-      expect(ctrl.signal.aborted).toBe(false);
-    });
-
-    it('returns false for unknown loopId', () => {
-      const reg = new LoopRegistry();
-      expect(reg.softStop('nope')).toBe(false);
-    });
-
-    it('broadcasts one updated delta carrying softStopRequested', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      reg.subscribe(sub); // initial snapshot
-      reg.register(mkLoop({ loopId: 'loop_b' }), new AbortController());
-
-      reg.softStop('loop_b');
-
-      // snapshot, started, updated
-      expect(sub).toHaveBeenCalledTimes(3);
-      expect(sub.mock.calls[2][0]).toEqual({
-        type: 'updated',
-        loopId: 'loop_b',
-        status: 'running',
-        softStopRequested: true,
-      });
-    });
-
-    it('is idempotent — a second request broadcasts nothing', () => {
-      const reg = new LoopRegistry();
-      reg.register(mkLoop({ loopId: 'loop_i' }), new AbortController());
-      const sub = vi.fn();
-      reg.subscribe(sub); // snapshot
-      reg.softStop('loop_i'); // one updated delta
-      reg.softStop('loop_i'); // no-op
-      expect(sub).toHaveBeenCalledTimes(2);
-    });
-  });
-
-  describe('end', () => {
-    it('removes the entry and broadcasts an ended change', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      reg.subscribe(sub); // initial snapshot
-
-      reg.register(mkLoop({ loopId: 'loop_z' }), new AbortController());
-      reg.end('loop_z', 'complete');
-
-      expect(reg.get('loop_z')).toBeUndefined();
-      expect(reg.list()).toEqual([]);
-      // snapshot, started, ended
-      expect(sub).toHaveBeenCalledTimes(3);
-      expect(sub.mock.calls[2][0]).toEqual({
-        type: 'ended',
-        loopId: 'loop_z',
-        status: 'complete',
-      });
-    });
-
-    it('is a no-op for unknown loopId', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      reg.subscribe(sub);
+      // Unknown ids: every call says so and broadcasts nothing.
+      expect.soft(reg.abort('nope'), 'abort unknown').toBe(false);
+      expect.soft(reg.softStop('nope'), 'soft stop unknown').toBe(false);
+      expect.soft(reg.isSoftStopRequested('nope'), 'soft stop flag unknown').toBe(false);
+      reg.updateStatus('nope', 'aborting');
       reg.end('nope', 'complete');
-      // Only the initial snapshot
-      expect(sub).toHaveBeenCalledTimes(1);
-    });
-  });
+      expect.soft(await reg.whenEnded('nope', 1000), 'waiting on unknown').toBe(true);
+      expect.soft(takeChanges(), 'unknown ids').toEqual([]);
 
-  describe('subscribe', () => {
-    it('emits an initial snapshot synchronously on subscribe', () => {
-      const reg = new LoopRegistry();
-      reg.register(mkLoop({ loopId: 'loop_init' }), new AbortController());
+      const controllerA = new AbortController();
+      const loopA = mkLoop({ loopId: 'loop_a', chatId: 'chat_1' });
+      const loopB = mkLoop({ loopId: 'loop_b', chatId: 'chat_2' });
+      reg.register(loopA, controllerA);
+      reg.register(loopB, new AbortController());
+      expect(() => reg.register(loopA, new AbortController())).toThrow(/duplicate loopId/);
+      expect.soft(takeChanges(), 'register').toEqual([
+        { type: 'started', loop: loopA },
+        { type: 'started', loop: loopB },
+      ]);
+      expect.soft(reg.get('loop_a'), 'get').toEqual(loopA);
+      expect.soft(reg.list().map(l => [l.loopId, l.softStopRequested])).toEqual([
+        ['loop_a', false],
+        ['loop_b', false],
+      ]);
+      expect.soft(reg.hasRunningLoopForChat('chat_1'), 'chat_1 running').toBe(true);
+      expect.soft(reg.hasRunningLoopForChat('chat_3'), 'chat_3 running').toBe(false);
 
-      const sub = vi.fn();
-      reg.subscribe(sub);
-      expect(sub).toHaveBeenCalledTimes(1);
-      expect(sub.mock.calls[0][0]).toMatchObject({
+      // A subscriber joining now gets the running loops, then nothing after it leaves.
+      const late = vi.fn();
+      const unsubscribeLate = reg.subscribe(late);
+      expect.soft(late, 'late snapshot').toHaveBeenCalledWith({
         type: 'snapshot',
-        loops: expect.arrayContaining([expect.objectContaining({ loopId: 'loop_init' })]),
-      });
-    });
-
-    it('broadcasts started / updated / ended deltas to subscribers', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      reg.subscribe(sub);
-
-      reg.register(mkLoop({ loopId: 'loop_a' }), new AbortController());
-      reg.updateStatus('loop_a', 'aborting');
-      reg.end('loop_a', 'aborted');
-
-      // snapshot, started, updated, ended
-      expect(sub).toHaveBeenCalledTimes(4);
-      expect(sub.mock.calls[1][0].type).toBe('started');
-      expect(sub.mock.calls[2][0]).toMatchObject({
-        type: 'updated',
-        loopId: 'loop_a',
-        status: 'aborting',
-      });
-      expect(sub.mock.calls[3][0]).toMatchObject({
-        type: 'ended',
-        loopId: 'loop_a',
-        status: 'aborted',
-      });
-    });
-
-    it('does not broadcast updateStatus when status is unchanged', () => {
-      const reg = new LoopRegistry();
-      reg.register(mkLoop({ loopId: 'loop_n' }), new AbortController());
-      const sub = vi.fn();
-      reg.subscribe(sub); // snapshot
-      reg.updateStatus('loop_n', 'running');
-      expect(sub).toHaveBeenCalledTimes(1);
-    });
-
-    it('unsubscribe stops further broadcasts', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      const off = reg.subscribe(sub);
-      off();
-      reg.register(mkLoop({ loopId: 'loop_off' }), new AbortController());
-      // Only the initial snapshot before unsubscribe
-      expect(sub).toHaveBeenCalledTimes(1);
-    });
-
-    it('isolates subscriber errors so other subscribers still receive events', () => {
-      const reg = new LoopRegistry();
-      const errSub = vi.fn(() => {
-        throw new Error('boom');
-      });
-      const okSub = vi.fn();
-      reg.subscribe(errSub);
-      reg.subscribe(okSub);
-
-      // Suppress the expected console.error from the broken subscriber.
-      const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      reg.register(mkLoop({ loopId: 'loop_iso' }), new AbortController());
-      errorSpy.mockRestore();
-
-      // okSub: snapshot + started
-      expect(okSub).toHaveBeenCalledTimes(2);
-    });
-
-    it('relays chat_updated and title changes from chat events, nothing else', () => {
-      const reg = new LoopRegistry();
-      const sub = vi.fn();
-      reg.subscribe(sub); // snapshot
-      const chat: Chat = {
-        id: 'chat_1',
-        projectId: 'p1',
-        name: 'Live',
-        createdAt: new Date(),
-        lastModifiedAt: new Date(),
-        apiDefinitionId: null,
-        modelId: null,
-        messageCount: 7,
-      };
-
-      reg.broadcastChatEvent('chat_1', { type: 'chat_updated', chat });
-      reg.broadcastChatEvent('chat_1', { type: 'chat_metadata_updated', name: 'Live' });
-      reg.broadcastChatEvent('chat_1', { type: 'streaming_delta', ops: [{ op: 'reset' }] });
-      reg.broadcastChatEvent('chat_1', { type: 'first_chunk' });
-
-      expect(sub.mock.calls.slice(1).map(([change]) => change)).toEqual([
-        { type: 'chat_updated', chat },
-        { type: 'chat_title_changed', chatId: 'chat_1', title: 'Live' },
-      ]);
-    });
-  });
-
-  // ============================================================================
-  // Pending tool result cache — feeds attachChat snapshot replay so a user
-  // navigating away from a chat mid-tool-stream can come back and immediately
-  // see the placeholder tool_result message + its accumulated streaming
-  // groups instead of an empty backstage.
-  // ============================================================================
-  describe('pending tool result cache', () => {
-    const mkPendingMessage = (msgId: string, toolUseIds: string[]): Message<unknown> =>
-      ({
-        id: msgId,
-        role: 'user',
-        timestamp: new Date(),
-        content: {
-          type: 'text',
-          content: '',
-          modelFamily: 'anthropic',
-          toolResults: toolUseIds.map(id => ({
-            type: 'tool_result' as const,
-            tool_use_id: id,
-            name: 'minion',
-            content: '',
-          })),
-        },
-      }) as unknown as Message<unknown>;
-
-    const broadcast = (reg: LoopRegistry, chatId: string, event: LoopEvent) => {
-      reg.broadcastChatEvent(chatId, event);
-    };
-
-    it('records a pending_tool_result with one entry per toolUseId', () => {
-      const reg = new LoopRegistry();
-      const msg = mkPendingMessage('msg_1', ['tu_a', 'tu_b']);
-      broadcast(reg, 'chat_1', { type: 'pending_tool_result', message: msg });
-
-      const snapshot = reg.getPendingToolResults('chat_1');
-      expect(snapshot).toHaveLength(2);
-      expect(snapshot.map(e => e.toolUseId).sort()).toEqual(['tu_a', 'tu_b']);
-      // The message reference is shared across entries for one placeholder.
-      expect(snapshot[0].message.id).toBe('msg_1');
-      expect(snapshot[1].message.id).toBe('msg_1');
-      expect(snapshot[0].mergedBlock).toEqual({});
-    });
-
-    it('merges tool_block_update events into the matching entry', () => {
-      const reg = new LoopRegistry();
-      const msg = mkPendingMessage('msg_2', ['tu_x']);
-      broadcast(reg, 'chat_1', { type: 'pending_tool_result', message: msg });
-
-      broadcast(reg, 'chat_1', {
-        type: 'tool_block_update',
-        toolUseId: 'tu_x',
-        block: { status: 'running' },
-      });
-      broadcast(reg, 'chat_1', {
-        type: 'tool_block_update',
-        toolUseId: 'tu_x',
-        block: { renderingGroups: [{ category: 'text', blocks: [{ type: 'text', text: 'hi' }] }] },
-      });
-
-      const snapshot = reg.getPendingToolResults('chat_1');
-      expect(snapshot).toHaveLength(1);
-      expect(snapshot[0].mergedBlock.status).toBe('running');
-      expect(snapshot[0].mergedBlock.renderingGroups).toEqual([
-        { category: 'text', blocks: [{ type: 'text', text: 'hi' }] },
-      ]);
-    });
-
-    it('drops tool_block_update for a toolUseId without a placeholder', () => {
-      const reg = new LoopRegistry();
-      // Out-of-order: update arrives before placeholder. Defensive — should
-      // not crash, should not insert a placeholder-less entry.
-      broadcast(reg, 'chat_1', {
-        type: 'tool_block_update',
-        toolUseId: 'tu_orphan',
-        block: { status: 'running' },
-      });
-      expect(reg.getPendingToolResults('chat_1')).toEqual([]);
-    });
-
-    it('clears matching toolUseIds when a tool_result message_created arrives', () => {
-      const reg = new LoopRegistry();
-      const placeholder = mkPendingMessage('msg_3', ['tu_p', 'tu_q']);
-      broadcast(reg, 'chat_1', { type: 'pending_tool_result', message: placeholder });
-
-      // Final message_created carries both tool_use_ids — clears them both.
-      const finalMsg = mkPendingMessage('msg_3', ['tu_p', 'tu_q']);
-      broadcast(reg, 'chat_1', { type: 'message_created', message: finalMsg });
-
-      expect(reg.getPendingToolResults('chat_1')).toEqual([]);
-    });
-
-    it('partial message_created clears only the matching ids', () => {
-      const reg = new LoopRegistry();
-      const placeholder = mkPendingMessage('msg_4', ['tu_one', 'tu_two']);
-      broadcast(reg, 'chat_1', { type: 'pending_tool_result', message: placeholder });
-
-      const partialFinal = mkPendingMessage('msg_4', ['tu_one']);
-      broadcast(reg, 'chat_1', { type: 'message_created', message: partialFinal });
-
-      const snapshot = reg.getPendingToolResults('chat_1');
-      expect(snapshot.map(e => e.toolUseId)).toEqual(['tu_two']);
-    });
-
-    it('loop_ended clears every entry for the chat (cleanup safety net)', () => {
-      const reg = new LoopRegistry();
-      broadcast(reg, 'chat_1', {
-        type: 'pending_tool_result',
-        message: mkPendingMessage('msg_5', ['tu_1', 'tu_2']),
-      });
-      broadcast(reg, 'chat_1', {
-        type: 'loop_ended',
-        loopId: 'loop_1',
-        status: 'aborted',
-      });
-      expect(reg.getPendingToolResults('chat_1')).toEqual([]);
-    });
-
-    it('cache is per-chat — events on chat_1 do not affect chat_2', () => {
-      const reg = new LoopRegistry();
-      broadcast(reg, 'chat_1', {
-        type: 'pending_tool_result',
-        message: mkPendingMessage('msg_a', ['tu_a']),
-      });
-      broadcast(reg, 'chat_2', {
-        type: 'pending_tool_result',
-        message: mkPendingMessage('msg_b', ['tu_b']),
-      });
-      broadcast(reg, 'chat_1', { type: 'loop_ended', loopId: 'loop_1', status: 'complete' });
-
-      expect(reg.getPendingToolResults('chat_1')).toEqual([]);
-      expect(reg.getPendingToolResults('chat_2')).toHaveLength(1);
-    });
-
-    it('non-tool-result message_created (e.g. assistant) leaves the cache alone', () => {
-      const reg = new LoopRegistry();
-      const placeholder = mkPendingMessage('msg_p', ['tu_keep']);
-      broadcast(reg, 'chat_1', { type: 'pending_tool_result', message: placeholder });
-
-      const assistantMsg = {
-        id: 'msg_assistant',
-        role: 'assistant',
-        timestamp: new Date(),
-        content: { type: 'text', content: 'hello' },
-      } as unknown as Message<unknown>;
-      broadcast(reg, 'chat_1', { type: 'message_created', message: assistantMsg });
-
-      expect(reg.getPendingToolResults('chat_1').map(e => e.toolUseId)).toEqual(['tu_keep']);
-    });
-
-    it('getPendingToolResults returns an empty array for an unknown chat', () => {
-      const reg = new LoopRegistry();
-      expect(reg.getPendingToolResults('chat_nope')).toEqual([]);
-    });
-
-    it('getPendingToolResults returns shallow copies of the merged block', () => {
-      const reg = new LoopRegistry();
-      broadcast(reg, 'chat_1', {
-        type: 'pending_tool_result',
-        message: mkPendingMessage('msg_x', ['tu_iso']),
-      });
-      broadcast(reg, 'chat_1', {
-        type: 'tool_block_update',
-        toolUseId: 'tu_iso',
-        block: { status: 'running' },
-      });
-
-      const snapshot = reg.getPendingToolResults('chat_1');
-      // Mutating the returned snapshot must not corrupt the live cache.
-      snapshot[0].mergedBlock.status = 'error';
-
-      const refetched = reg.getPendingToolResults('chat_1');
-      expect(refetched[0].mergedBlock.status).toBe('running');
-    });
-
-    it('folds tool_groups_delta into groupsState; earlier snapshots stay put', () => {
-      const reg = new LoopRegistry();
-      const infoGroup: RenderingBlockGroup = {
-        category: 'backstage',
-        blocks: [{ type: 'tool_info', input: 'go' }],
-      };
-      broadcast(reg, 'chat_1', {
-        type: 'pending_tool_result',
-        message: mkPendingMessage('msg_m', ['tu_m']),
-      });
-      broadcast(reg, 'chat_1', {
-        type: 'tool_groups_delta',
-        toolUseId: 'tu_m',
-        delta: {
-          kind: 'init',
-          infoGroup,
-          accumulatedGroups: [],
-          streamingGroups: [{ category: 'text', blocks: [{ type: 'text', text: 'He' }] }],
-        },
-      });
-      const snapshot = reg.getPendingToolResults('chat_1')[0].groupsState;
-      const snapshotJson = JSON.stringify(snapshot);
-
-      broadcast(reg, 'chat_1', {
-        type: 'tool_groups_delta',
-        toolUseId: 'tu_m',
-        delta: { kind: 'streaming_ops', ops: [{ op: 'append', g: 0, b: 0, text: 'llo' }] },
-      });
-
-      expect(JSON.stringify(snapshot)).toBe(snapshotJson);
-      expect(reg.getPendingToolResults('chat_1')[0].groupsState).toEqual({
-        infoGroup,
-        accumulatedGroups: [],
-        streamingGroups: [{ category: 'text', blocks: [{ type: 'text', text: 'Hello' }] }],
-      });
-    });
-
-    // Type-system spot check: the helper above produces a real
-    // `Message<unknown>` whose `content.toolResults` field is the same shape
-    // the broadcast intercept reads.
-    it('placeholder helper produces well-formed tool_results blocks', () => {
-      const msg = mkPendingMessage('msg_y', ['tu_x']);
-      const trs = (msg.content as { toolResults?: ToolResultBlock[] }).toolResults;
-      expect(trs).toHaveLength(1);
-      expect(trs?.[0].tool_use_id).toBe('tu_x');
-    });
-  });
-
-  describe('streaming groups cache', () => {
-    const mkGroups = (text: string): RenderingBlockGroup[] => [
-      { category: 'text', blocks: [{ type: 'text', text }] },
-    ];
-
-    // The ops ChatRunner emits for a fresh iteration that has streamed `text`.
-    const startStream = (reg: LoopRegistry, chatId: string, text: string) => {
-      reg.broadcastChatEvent(chatId, { type: 'streaming_delta', ops: [{ op: 'reset' }] });
-      reg.broadcastChatEvent(chatId, {
-        type: 'streaming_delta',
-        ops: [{ op: 'add', g: 0, category: 'text', block: { type: 'text', text } }],
-      });
-    };
-
-    const append = (reg: LoopRegistry, chatId: string, text: string) => {
-      reg.broadcastChatEvent(chatId, {
-        type: 'streaming_delta',
-        ops: [{ op: 'append', g: 0, b: 0, text }],
-      });
-    };
-
-    const assistantMessage = (id: string): Message<unknown> =>
-      ({
-        id,
-        role: 'assistant',
-        timestamp: new Date(),
-        content: { type: 'text', content: '' },
-      }) as unknown as Message<unknown>;
-
-    it('applies streaming_delta ops to the cached groups', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'hel');
-      append(reg, 'chat_1', 'lo');
-      reg.broadcastChatEvent('chat_1', {
-        type: 'streaming_delta',
-        ops: [
-          { op: 'add', g: 1, category: 'backstage', block: { type: 'thinking', thinking: 'x' } },
+        loops: [
+          expect.objectContaining({ loopId: 'loop_a' }),
+          expect.objectContaining({ loopId: 'loop_b' }),
         ],
       });
-      expect(reg.getStreamingGroups('chat_1')).toEqual([
-        ...mkGroups('hello'),
-        { category: 'backstage', blocks: [{ type: 'thinking', thinking: 'x' }] },
+      unsubscribeLate();
+
+      // Soft stop: one delta carrying the flag; the loop keeps running.
+      expect.soft(reg.softStop('loop_a'), 'soft stop').toBe(true);
+      expect.soft(reg.softStop('loop_a'), 'soft stop again').toBe(true);
+      expect
+        .soft(takeChanges(), 'soft stop')
+        .toEqual([
+          { type: 'updated', loopId: 'loop_a', status: 'running', softStopRequested: true },
+        ]);
+      expect.soft(reg.isSoftStopRequested('loop_a'), 'soft stop flag').toBe(true);
+      expect.soft(reg.list()[0].softStopRequested, 'soft stop in list').toBe(true);
+      expect.soft(reg.get('loop_a')?.status, 'status after soft stop').toBe('running');
+      expect.soft(controllerA.signal.aborted, 'aborted by soft stop').toBe(false);
+
+      reg.updateStatus('loop_b', 'running');
+      expect.soft(takeChanges(), 'same status again').toEqual([]);
+
+      // Abort fires the controller once and flips the status; the loop stays
+      // registered until its runner ends it, which settles every waiter.
+      const firstWaiter = reg.whenEnded('loop_a', 1000);
+      const secondWaiter = reg.whenEnded('loop_a', 5000);
+      expect.soft(reg.abort('loop_a'), 'abort').toBe(true);
+      expect.soft(reg.abort('loop_a'), 'abort again').toBe(true);
+      expect.soft(controllerA.signal.aborted, 'aborted').toBe(true);
+      expect.soft(reg.get('loop_a')?.status, 'status after abort').toBe('aborting');
+      expect
+        .soft(takeChanges(), 'abort')
+        .toEqual([{ type: 'updated', loopId: 'loop_a', status: 'aborting' }]);
+      reg.end('loop_a', 'aborted');
+      expect.soft(await firstWaiter, 'first waiter').toBe(true);
+      expect.soft(await secondWaiter, 'second waiter').toBe(true);
+      reg.end('loop_a', 'complete');
+      expect
+        .soft(takeChanges(), 'end')
+        .toEqual([{ type: 'ended', loopId: 'loop_a', status: 'aborted' }]);
+      expect.soft(reg.get('loop_a'), 'get after end').toBeUndefined();
+      expect.soft(reg.hasRunningLoopForChat('chat_1'), 'chat_1 after end').toBe(false);
+
+      // A loop that doesn't unwind: the waiter gives up, and a later end still
+      // settles the next one. No timer outlives its waiter.
+      reg.updateStatus('loop_b', 'aborting');
+      const stuck = reg.whenEnded('loop_b', 1000);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect.soft(await stuck, 'timed-out waiter').toBe(false);
+      const later = reg.whenEnded('loop_b', 1000);
+      reg.end('loop_b', 'complete');
+      expect.soft(await later, 'waiter after a timeout').toBe(true);
+      expect.soft(vi.getTimerCount(), 'timers left').toBe(0);
+      expect.soft(takeChanges(), 'loop_b').toEqual([
+        { type: 'updated', loopId: 'loop_b', status: 'aborting' },
+        { type: 'ended', loopId: 'loop_b', status: 'complete' },
       ]);
+      expect.soft(reg.list(), 'list after both ended').toEqual([]);
+      expect.soft(late, 'unsubscribed listener').toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps delivering to the other subscribers when one throws', () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const reg = new LoopRegistry();
+      const broken = () => {
+        throw new Error('boom');
+      };
+      const loopChanges = vi.fn();
+      reg.subscribe(broken);
+      reg.subscribe(loopChanges);
+      const chatEvents = vi.fn();
+      reg.subscribeChatEvents('chat_1', broken);
+      reg.subscribeChatEvents('chat_1', chatEvents);
+
+      reg.register(mkLoop({ loopId: 'loop_iso' }), new AbortController());
+      reg.broadcastChatEvent('chat_1', { type: 'first_chunk' });
+
+      expect.soft(loopChanges.mock.calls.map(([c]) => c.type)).toEqual(['snapshot', 'started']);
+      expect.soft(chatEvents).toHaveBeenCalledWith({ type: 'first_chunk' });
+      expect
+        .soft(errorSpy.mock.calls.map(([message]) => message))
+        .toEqual([
+          '[LoopRegistry] subscriber threw on initial snapshot:',
+          '[LoopRegistry] subscriber threw:',
+          '[LoopRegistry] chat subscriber threw:',
+        ]);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('fans chat events out per chat, relaying only chat rows and titles to the loop list', () => {
+    const reg = new LoopRegistry();
+    const loopChanges = vi.fn();
+    reg.subscribe(loopChanges);
+    const first = vi.fn();
+    const second = vi.fn();
+    const otherChat = vi.fn();
+    const unsubscribeFirst = reg.subscribeChatEvents('chat_1', first);
+    const unsubscribeSecond = reg.subscribeChatEvents('chat_1', second);
+    reg.subscribeChatEvents('chat_2', otherChat);
+    const chat: Chat = {
+      id: 'chat_1',
+      projectId: 'p1',
+      name: 'Live',
+      createdAt: new Date(),
+      lastModifiedAt: new Date(),
+      apiDefinitionId: null,
+      modelId: null,
+      messageCount: 7,
+    };
+
+    reg.broadcastChatEvent('chat_1', { type: 'chat_updated', chat });
+    reg.broadcastChatEvent('chat_1', { type: 'chat_metadata_updated', name: 'Live' });
+    // A summary-only update leaves the title alone.
+    reg.broadcastChatEvent('chat_1', { type: 'chat_metadata_updated', summary: 'About' });
+    reg.broadcastChatEvent('chat_1', { type: 'streaming_delta', ops: [{ op: 'reset' }] });
+    unsubscribeFirst();
+    unsubscribeFirst();
+    reg.broadcastChatEvent('chat_1', { type: 'first_chunk' });
+    unsubscribeSecond();
+    reg.broadcastChatEvent('chat_1', { type: 'first_chunk' });
+
+    expect.soft(loopChanges.mock.calls.slice(1).map(([change]) => change)).toEqual([
+      { type: 'chat_updated', chat },
+      { type: 'chat_title_changed', chatId: 'chat_1', title: 'Live' },
+    ]);
+    expect
+      .soft(
+        first.mock.calls.map(([e]) => e.type),
+        'first subscriber'
+      )
+      .toEqual([
+        'chat_updated',
+        'chat_metadata_updated',
+        'chat_metadata_updated',
+        'streaming_delta',
+      ]);
+    expect
+      .soft(
+        second.mock.calls.map(([e]) => e.type),
+        'second subscriber'
+      )
+      .toEqual([
+        'chat_updated',
+        'chat_metadata_updated',
+        'chat_metadata_updated',
+        'streaming_delta',
+        'first_chunk',
+      ]);
+    expect.soft(otherChat, 'other chat').not.toHaveBeenCalled();
+  });
+
+  // The replay caches feed attachChat: a user who navigates away mid-turn and
+  // comes back sees the in-flight placeholder and bubble at once instead of an
+  // empty backstage until the turn finishes.
+  describe('replay caches', () => {
+    const toolResultMessage = (msgId: string, toolUseIds: string[]): Message<unknown> => ({
+      id: msgId,
+      role: 'user',
+      timestamp: new Date(),
+      content: {
+        type: 'text',
+        content: '',
+        modelFamily: 'anthropic',
+        toolResults: toolUseIds.map(id => ({
+          type: 'tool_result' as const,
+          tool_use_id: id,
+          name: 'minion',
+          content: '',
+        })),
+      },
     });
 
-    it('a reset op empties the cache for the next iteration', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'first');
-      reg.broadcastChatEvent('chat_1', { type: 'streaming_delta', ops: [{ op: 'reset' }] });
-      expect(reg.getStreamingGroups('chat_1')).toEqual([]);
+    const assistantMessage = (id: string): Message<unknown> => ({
+      id,
+      role: 'assistant',
+      timestamp: new Date(),
+      content: { type: 'text', content: '' },
     });
 
-    it('getStreamingGroups returns undefined when no turn is mid-stream', () => {
+    it('replays a tool round per tool call until its results land or the loop ends', () => {
       const reg = new LoopRegistry();
-      expect(reg.getStreamingGroups('chat_none')).toBeUndefined();
-    });
-
-    it('a snapshot it returned stays unchanged after later deltas', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'hi');
-      const snapshot = reg.getStreamingGroups('chat_1');
-      const snapshotJson = JSON.stringify(snapshot);
-      append(reg, 'chat_1', ' there');
-      reg.broadcastChatEvent('chat_1', {
-        type: 'streaming_delta',
-        ops: [{ op: 'add', g: 0, category: 'text', block: { type: 'fallback' } }],
+      const send = (chatId: string, event: LoopEvent) => reg.broadcastChatEvent(chatId, event);
+      const pendingIds = (chatId: string) =>
+        reg.getPendingToolResults(chatId).map(entry => entry.toolUseId);
+      const groupsDelta = (toolUseId: string, delta: ToolGroupsDelta): LoopEvent => ({
+        type: 'tool_groups_delta',
+        toolUseId,
+        delta,
       });
-      expect(JSON.stringify(snapshot)).toBe(snapshotJson);
-      expect(reg.getStreamingGroups('chat_1')).toEqual([
-        { category: 'text', blocks: [{ type: 'text', text: 'hi there' }, { type: 'fallback' }] },
-      ]);
+      const init: ToolGroupsDelta = {
+        kind: 'init',
+        infoGroup: { category: 'backstage', blocks: [{ type: 'tool_info', input: 'go' }] },
+        accumulatedGroups: [],
+        streamingGroups: [{ category: 'text', blocks: [{ type: 'text', text: 'He' }] }],
+      };
+
+      // Updates with nothing to land on, and a placeholder with no tool calls.
+      send('chat_1', { type: 'tool_block_update', toolUseId: 'tu_orphan', block: {} });
+      send('chat_1', groupsDelta('tu_orphan', init));
+      send('chat_1', { type: 'message_created', message: toolResultMessage('m0', ['tu_orphan']) });
+      send('chat_1', { type: 'pending_tool_result', message: toolResultMessage('m0', []) });
+      expect.soft(reg.getPendingToolResults('chat_1'), 'before any placeholder').toEqual([]);
+
+      const placeholder = toolResultMessage('msg_1', ['tu_a', 'tu_b']);
+      send('chat_1', { type: 'pending_tool_result', message: placeholder });
+      send('chat_1', {
+        type: 'pending_tool_result',
+        message: toolResultMessage('msg_1b', ['tu_c']),
+      });
+      send('chat_2', {
+        type: 'pending_tool_result',
+        message: toolResultMessage('msg_2', ['tu_z']),
+      });
+      expect
+        .soft(reg.getPendingToolResults('chat_1'), 'placeholders')
+        .toEqual([
+          { toolUseId: 'tu_a', message: placeholder, mergedBlock: {}, groupsState: undefined },
+          { toolUseId: 'tu_b', message: placeholder, mergedBlock: {}, groupsState: undefined },
+          expect.objectContaining({ toolUseId: 'tu_c' }),
+        ]);
+
+      // Block updates merge per call; updates for unknown calls are dropped.
+      const renderingGroups: RenderingBlockGroup[] = [
+        { category: 'text', blocks: [{ type: 'text', text: 'hi' }] },
+      ];
+      send('chat_1', {
+        type: 'tool_block_update',
+        toolUseId: 'tu_a',
+        block: { status: 'running' },
+      });
+      send('chat_1', { type: 'tool_block_update', toolUseId: 'tu_a', block: { renderingGroups } });
+      send('chat_1', { type: 'tool_block_update', toolUseId: 'tu_nope', block: {} });
+      send('chat_1', groupsDelta('tu_nope', init));
+      send('chat_1', groupsDelta('tu_a', init));
+      const before = reg.getPendingToolResults('chat_1')[0];
+      send(
+        'chat_1',
+        groupsDelta('tu_a', {
+          kind: 'streaming_ops',
+          ops: [{ op: 'append', g: 0, b: 0, text: 'llo' }],
+        })
+      );
+      // What a reader got earlier is a copy: later deltas don't reach it, and
+      // its own edits don't reach the cache.
+      expect
+        .soft(before.groupsState?.streamingGroups, 'an earlier snapshot')
+        .toEqual(init.streamingGroups);
+      before.mergedBlock.status = 'error';
+      const tuA = reg.getPendingToolResults('chat_1')[0];
+      expect.soft(tuA, 'tu_a after its updates').toEqual({
+        toolUseId: 'tu_a',
+        message: placeholder,
+        mergedBlock: { status: 'running', renderingGroups },
+        groupsState: {
+          infoGroup: init.infoGroup,
+          accumulatedGroups: [],
+          streamingGroups: [{ category: 'text', blocks: [{ type: 'text', text: 'Hello' }] }],
+        },
+      });
+
+      // Persisted results supersede their placeholders; other messages don't.
+      send('chat_1', { type: 'message_created', message: assistantMessage('msg_reply') });
+      expect
+        .soft(pendingIds('chat_1'), 'after an assistant message')
+        .toEqual(['tu_a', 'tu_b', 'tu_c']);
+      send('chat_1', { type: 'message_created', message: toolResultMessage('msg_1', ['tu_a']) });
+      expect.soft(pendingIds('chat_1'), 'after a partial result').toEqual(['tu_b', 'tu_c']);
+      send('chat_1', {
+        type: 'message_created',
+        message: toolResultMessage('msg_1', ['tu_b', 'tu_c']),
+      });
+      expect.soft(pendingIds('chat_1'), 'after the rest').toEqual([]);
+
+      // loop_ended drops whatever is left, for that chat only.
+      send('chat_1', {
+        type: 'pending_tool_result',
+        message: toolResultMessage('msg_3', ['tu_x']),
+      });
+      send('chat_1', { type: 'loop_ended', loopId: 'loop_1', status: 'aborted' });
+      expect.soft(pendingIds('chat_1'), 'after loop_ended').toEqual([]);
+      expect.soft(pendingIds('chat_2'), 'other chat').toEqual(['tu_z']);
     });
 
-    it('clears the cache when an assistant message_created supersedes the stream', () => {
+    it('rebuilds the in-flight assistant bubble per chat until a reply or the loop end replaces it', () => {
       const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'hi');
+      const send = (chatId: string, ops: StreamingGroupsOp[]) =>
+        reg.broadcastChatEvent(chatId, { type: 'streaming_delta', ops });
+      const textGroup = (text: string): RenderingBlockGroup => ({
+        category: 'text',
+        blocks: [{ type: 'text', text }],
+      });
+      const startStream = (chatId: string, text: string) => {
+        send(chatId, [{ op: 'reset' }]);
+        send(chatId, [{ op: 'add', g: 0, category: 'text', block: { type: 'text', text } }]);
+      };
+
+      expect.soft(reg.getStreamingGroups('chat_1'), 'nothing streamed yet').toBeUndefined();
+      startStream('chat_1', 'hel');
+      startStream('chat_2', 'b');
+      send('chat_1', [{ op: 'append', g: 0, b: 0, text: 'lo' }]);
+      send('chat_1', [
+        { op: 'add', g: 1, category: 'backstage', block: { type: 'thinking', thinking: 'x' } },
+      ]);
+      const thinking: RenderingBlockGroup = {
+        category: 'backstage',
+        blocks: [{ type: 'thinking', thinking: 'x' }],
+      };
+      const snapshot = reg.getStreamingGroups('chat_1');
+      expect.soft(snapshot, 'streamed').toEqual([textGroup('hello'), thinking]);
+
+      send('chat_1', [{ op: 'append', g: 0, b: 0, text: ' there' }]);
+      send('chat_1', [
+        { op: 'add', g: 1, category: 'backstage', block: { type: 'thinking', thinking: 'y' } },
+      ]);
+      expect.soft(snapshot, 'an earlier snapshot').toEqual([textGroup('hello'), thinking]);
+      const appended = [
+        textGroup('hello there'),
+        { ...thinking, blocks: [...thinking.blocks, { type: 'thinking', thinking: 'y' }] },
+      ];
+      expect.soft(reg.getStreamingGroups('chat_1'), 'after more deltas').toEqual(appended);
+
+      // A tool-result message is not the reply the bubble is waiting for.
+      reg.broadcastChatEvent('chat_1', {
+        type: 'message_created',
+        message: toolResultMessage('msg_tr', []),
+      });
+      expect.soft(reg.getStreamingGroups('chat_1'), 'after a tool result').toEqual(appended);
+
+      send('chat_1', [{ op: 'reset' }]);
+      expect.soft(reg.getStreamingGroups('chat_1'), 'next iteration').toEqual([]);
+
+      startStream('chat_1', 'hi');
       reg.broadcastChatEvent('chat_1', {
         type: 'message_created',
         message: assistantMessage('msg_1'),
       });
-      expect(reg.getStreamingGroups('chat_1')).toBeUndefined();
-    });
+      expect.soft(reg.getStreamingGroups('chat_1'), 'after the reply').toBeUndefined();
+      expect.soft(reg.getStreamingGroups('chat_2'), 'other chat').toEqual([textGroup('b')]);
 
-    it('does NOT clear on a user/tool_result message_created — only assistant supersedes', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'hi');
-      const userMsg = {
-        id: 'msg_tr',
-        role: 'user',
-        timestamp: new Date(),
-        content: { type: 'text', content: '', toolResults: [] },
-      } as unknown as Message<unknown>;
-      reg.broadcastChatEvent('chat_1', { type: 'message_created', message: userMsg });
-      expect(reg.getStreamingGroups('chat_1')).toEqual(mkGroups('hi'));
-    });
-
-    it('loop_ended clears the streaming cache (abort / no-message safety net)', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'hi');
-      reg.broadcastChatEvent('chat_1', { type: 'loop_ended', loopId: 'loop_1', status: 'aborted' });
-      expect(reg.getStreamingGroups('chat_1')).toBeUndefined();
-    });
-
-    it('is per-chat — a stream on chat_1 is independent of chat_2', () => {
-      const reg = new LoopRegistry();
-      startStream(reg, 'chat_1', 'a');
-      startStream(reg, 'chat_2', 'b');
-      reg.broadcastChatEvent('chat_1', {
-        type: 'message_created',
-        message: assistantMessage('m1'),
-      });
-      expect(reg.getStreamingGroups('chat_1')).toBeUndefined();
-      expect(reg.getStreamingGroups('chat_2')).toEqual(mkGroups('b'));
+      startStream('chat_1', 'next');
+      reg.broadcastChatEvent('chat_2', { type: 'loop_ended', loopId: 'loop_2', status: 'aborted' });
+      expect.soft(reg.getStreamingGroups('chat_2'), 'other chat after loop_ended').toBeUndefined();
+      expect
+        .soft(reg.getStreamingGroups('chat_1'), 'after the other chat ended')
+        .toEqual([textGroup('next')]);
     });
   });
 
@@ -642,28 +467,21 @@ describe('LoopRegistry', () => {
     });
   });
 
-  describe('minion chat busy hold', () => {
-    it('acquire succeeds once, fails while held, succeeds after release', () => {
-      const reg = new LoopRegistry();
-      expect(reg.acquireMinionChat('minion_1')).toBe(true);
-      expect(reg.acquireMinionChat('minion_1')).toBe(false);
-      reg.releaseMinionChat('minion_1');
-      expect(reg.acquireMinionChat('minion_1')).toBe(true);
-    });
+  it('holds each minion chat for one caller at a time', () => {
+    const reg = new LoopRegistry();
+    expect(() => reg.releaseMinionChat('minion_x')).not.toThrow();
+    const steps: [label: string, acquired: boolean, expected: boolean][] = [];
+    const acquire = (id: string, label: string, expected: boolean) =>
+      steps.push([label, reg.acquireMinionChat(id), expected]);
 
-    it('holds are independent per minion chat id', () => {
-      const reg = new LoopRegistry();
-      expect(reg.acquireMinionChat('minion_1')).toBe(true);
-      expect(reg.acquireMinionChat('minion_2')).toBe(true);
-      reg.releaseMinionChat('minion_1');
-      expect(reg.acquireMinionChat('minion_2')).toBe(false);
-      expect(reg.acquireMinionChat('minion_1')).toBe(true);
-    });
+    acquire('minion_x', 'after releasing an unheld id', true);
+    acquire('minion_1', 'first caller', true);
+    acquire('minion_1', 'second caller while held', false);
+    acquire('minion_2', 'another minion chat', true);
+    reg.releaseMinionChat('minion_1');
+    acquire('minion_1', 'after release', true);
+    acquire('minion_2', 'the other hold is untouched', false);
 
-    it('release of an unheld id is a safe no-op', () => {
-      const reg = new LoopRegistry();
-      expect(() => reg.releaseMinionChat('minion_x')).not.toThrow();
-      expect(reg.acquireMinionChat('minion_x')).toBe(true);
-    });
+    for (const [label, acquired, expected] of steps) expect.soft(acquired, label).toBe(expected);
   });
 });

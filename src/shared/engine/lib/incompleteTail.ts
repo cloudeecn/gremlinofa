@@ -12,25 +12,46 @@
  * `assertChatNotLockedByIncompleteTail()` first. The frontend reads the
  * predicate from the same module so the boundary lint stays clean
  * (frontend code can import from `src/lib/**` but not `src/services/**`).
+ *
+ * The managed-loop follow-up lock (claude-agent / agy) lives in
+ * `managedLoopRewind.ts`; its error class lives here next to this one.
  */
 
+import { ProtocolError } from '../../protocol/protocolError';
 import type { Message } from '../../protocol/types';
 
 export const CHAT_INCOMPLETE_TAIL_ERROR_CODE = 'CHAT_INCOMPLETE_TAIL';
 
 /**
  * Error thrown by `assertChatNotLockedByIncompleteTail` when the last
- * message is an incomplete (aborted) assistant message. Carries a stable
- * `code` so backend RPC handlers can map it to the protocol-level
- * `CHAT_INCOMPLETE_TAIL` error envelope without string-matching.
+ * message is an incomplete (aborted) assistant message. A `ProtocolError`, so
+ * every transport carries `CHAT_INCOMPLETE_TAIL` to the client instead of
+ * flattening it to `INTERNAL_ERROR`.
  */
-export class ChatIncompleteTailError extends Error {
-  readonly code = CHAT_INCOMPLETE_TAIL_ERROR_CODE;
+export class ChatIncompleteTailError extends ProtocolError {
   constructor(
     message = 'The last assistant message was aborted. Resolve the incomplete tail before continuing.'
   ) {
-    super(message);
+    super(CHAT_INCOMPLETE_TAIL_ERROR_CODE, message);
     this.name = 'ChatIncompleteTailError';
+  }
+}
+
+export const CHAT_UNANSWERED_TAIL_ERROR_CODE = 'CHAT_UNANSWERED_TAIL';
+
+/**
+ * Refusal of a plain follow-up on a claude-agent / agy chat whose last turn
+ * was stopped, failed or got no reply (`getManagedLoopFollowUpLock`). Sending
+ * on top would leave the stored transcript and the provider's own session
+ * disagreeing about that turn, so the user edits the message or rolls back
+ * to before it first.
+ */
+export class ChatUnansweredTailError extends ProtocolError {
+  constructor(
+    message = 'The last turn was stopped or failed. Edit your last message, or roll back to before it, then send.'
+  ) {
+    super(CHAT_UNANSWERED_TAIL_ERROR_CODE, message);
+    this.name = 'ChatUnansweredTailError';
   }
 }
 

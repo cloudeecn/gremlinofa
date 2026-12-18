@@ -76,11 +76,21 @@ import {
 } from './toolGroupsDelta';
 import { shouldForkSession } from '../../engine/lib/claudeAgentSessionSharing';
 import {
+  agyCurrentSessionId,
+  computeAgyRewindBefore,
+  computeManagedLoopRewindBefore,
   findAssistantAnchorAtOrBefore,
+  getManagedLoopFollowUpLock,
+  isFailedAssistantTurn,
   rewindPatchFromAnchor,
   type ClaudeAgentRewindAnchor,
-  type ClaudeAgentStampedMessage,
-} from '../../engine/lib/claudeAgentRewind';
+  type ManagedLoopMessage,
+  type ManagedLoopRewind,
+  type ManagedLoopRewindPatch,
+  type ManagedLoopRewindRow,
+  type ManagedLoopTailLock,
+} from '../../engine/lib/managedLoopRewind';
+import { retireAgySessions } from '../../engine/lib/agySessionGc';
 import {
   AgentPromptError,
   type AgentPromptSpec,
@@ -611,6 +621,31 @@ export function planRollback(
   return { pointId, kept, dropped, stashedRetryContent, recoveredMessage };
 }
 
+/**
+ * The savepoint for a minion chat trimmed to its first `keptCount` messages
+ * when the old savepoint went with the trim (an overlay rollback): the last
+ * kept message a run can end on, a finished reply or a tool result, else
+ * SAVEPOINT_START. What follows it (a human message, a failed turn) is then
+ * a failed run's leftovers, which retry, autoRollback and continue tokens
+ * know how to drop.
+ */
+export function savepointAfterTrim(
+  messages: readonly Message<unknown>[],
+  keptCount: number
+): string {
+  for (let i = Math.min(keptCount, messages.length) - 1; i >= 0; i--) {
+    const message = messages[i];
+    const endsRun =
+      message.role === 'assistant'
+        ? !isFailedAssistantTurn(message)
+        : !!message.content.toolResults?.length;
+    if (endsRun) {
+      return message.id;
+    }
+  }
+  return SAVEPOINT_START;
+}
+
 /** Enough of a message id's random part to tell one chat's messages apart. */
 const ROLLBACK_TOKEN_LENGTH = 8;
 
@@ -638,34 +673,47 @@ export function resolveContinueToken(
 }
 
 /**
- * Token for the chat's stored tail, the message a plain continue appends
- * after. Read back from storage because a failed run leaves whatever it saved.
- * Best effort: a failing read drops the token, not the error result.
+ * Token for an error result. Read back from storage because a failed run
+ * leaves whatever it saved. Best effort: a failing read drops the token, not
+ * the error result.
+ *
+ * Usually the token names the stored tail, the message a plain continue
+ * appends after. A provider that keeps its own conversation (`managedLoop`:
+ * claude-agent, agy) refuses that plain continue, so its token names the
+ * savepoint instead: the last successful run, where a continue drops the
+ * failed one. No token when there is no such message, or another message
+ * shares its token.
  */
-async function storedTailContinueToken(
+async function failureContinueToken(
   storage: UnifiedStorage,
-  minionChatId: string
+  minionChat: MinionChat,
+  managedLoop: boolean
 ): Promise<string | undefined> {
+  const { savepoint } = minionChat;
+  if (managedLoop && (!savepoint || savepoint === SAVEPOINT_START)) return undefined;
   try {
-    const tail = (await storage.getMinionMessages(minionChatId)).at(-1);
-    return tail && continueTokenFor(tail.id);
+    const messages = await storage.getMinionMessages(minionChat.id);
+    const pointId = managedLoop ? savepoint : messages.at(-1)?.id;
+    if (!pointId) return undefined;
+    const token = continueTokenFor(pointId);
+    return resolveContinueToken(token, messages) === pointId ? token : undefined;
   } catch (err) {
-    console.debug('[minionTool] no continue token for the failed run of %s:', minionChatId, err);
+    console.debug('[minionTool] no continue token for the failed run of %s:', minionChat.id, err);
     return undefined;
   }
 }
 
 /**
- * Walk back through stored minion messages to find the most recent assistant
- * message at-or-before `savepoint` that carries a `claudeAgentMessageUuid`.
- * Used to compute the `resumeSessionAt` target when a minion turn fails and the
- * SDK session has to rewind on the next (retry / autoRollback) call. Returns
- * the anchor uuid together with the stamped owning session id (absent on
- * messages written before the stamp existed — the client's send-time fallback
- * resolves those).
+ * Walk back through stored minion messages to find the most recent finished
+ * assistant message at-or-before `savepoint` that carries a
+ * `claudeAgentMessageUuid`. Used to compute the `resumeSessionAt` target when a
+ * minion turn fails and the SDK session has to rewind on the next (retry /
+ * autoRollback) call. Returns the anchor uuid together with the stamped owning
+ * session id (absent on messages written before the stamp existed — the
+ * client's send-time fallback resolves those).
  */
 export function findPriorAssistantClaudeAgentUuid(
-  messages: (ClaudeAgentStampedMessage & { id: string })[],
+  messages: (ManagedLoopMessage & { id: string })[],
   savepoint: string | undefined
 ): ClaudeAgentRewindAnchor | undefined {
   if (!savepoint || savepoint === SAVEPOINT_START) {
@@ -677,31 +725,18 @@ export function findPriorAssistantClaudeAgentUuid(
 }
 
 /**
- * Write a resolved anchor onto the minion chat row. Mutates in place because
- * every caller saves the row itself after further bookkeeping.
- */
-function applyRewindPatch(
-  minionChat: MinionChat,
-  anchor: ClaudeAgentRewindAnchor | undefined
-): void {
-  const patch = rewindPatchFromAnchor(anchor);
-  minionChat.claudeAgentResumeAt = patch.claudeAgentResumeAt;
-  // An unstamped anchor omits the session so the row keeps the one it has;
-  // no anchor at all clears it, dropping to a fresh session on the next send.
-  if ('claudeAgentSessionId' in patch) {
-    minionChat.claudeAgentSessionId = patch.claudeAgentSessionId;
-  }
-}
-
-/**
  * On a claude-agent minion turn failure, keep the SDK session in sync with the
  * stored-message rollback the caller is about to do: rewind the session to the
  * last assistant turn at-or-before `savepoint` (the last successful turn), or
  * drop the session entirely when there's no prior assistant — a failed first
- * turn, where a fresh session is the clean retry. No-op for non-claude-agent
- * minions, whose whole history lives in the rolled-back stored messages.
- * Shares its anchor arithmetic with the parent chat via
- * `engine/lib/claudeAgentRewind` — the two used to mirror each other by hand.
+ * turn, where a fresh session is the clean retry. No-op for other providers.
+ *
+ * agy gets no failure-time rewind. Its stamps are positional `step-N` ids, so
+ * a fork made ahead of a failed run that stays stored could mint an id a
+ * stored stamp already carries, and a later rollback would land on the wrong
+ * turn. The rollback that drops the failed run (retry, autoRollback, a
+ * continue token) rewinds agy instead, and a plain continue on top of a failed
+ * run is refused for both providers.
  */
 export async function applyClaudeAgentRewindOnFailure(
   storage: UnifiedStorage,
@@ -716,7 +751,9 @@ export async function applyClaudeAgentRewindOnFailure(
     [...existingMessages, ...newMessages],
     minionChat.savepoint
   );
-  applyRewindPatch(minionChat, anchor);
+  // An unstamped anchor omits the session so the row keeps the one it has;
+  // no anchor at all clears it, dropping to a fresh session on the next send.
+  Object.assign(minionChat, rewindPatchFromAnchor(anchor));
   console.debug(
     '[minionTool] claude-agent %s: resumeAt=%s sessionId=%s (savepoint=%s)',
     reason,
@@ -728,43 +765,27 @@ export async function applyClaudeAgentRewindOnFailure(
 }
 
 /**
- * Rollback of a claude-agent minion chat, from the overlay "View Chat" UI
- * (`deleteMessageAndAfter` in GremlinServer) or the tool's own `applyRollback`
- * (retry, autoRollback, a continue token): rewind the SDK session to the last
- * assistant turn at-or-before the kept tail so the next minion send resumes
- * from a state that matches the trimmed message history.
- * `firstDeletedMessageId` is the first message being removed; everything
- * before it is kept. Mirrors `applyClaudeAgentRewindOnFailure`, but the rewind
- * boundary is the rollback cutoff rather than the savepoint — the same "resume
- * up to and including the kept assistant" semantics the parent chat uses in
- * `computeClaudeAgentRewindKeeping`. No-op for non-claude-agent minions, whose
- * whole history lives in the rolled-back stored messages.
+ * The provider-session rewind a planned rollback needs: the claude-agent
+ * resume point and the agy fork move to the last finished turn the rollback
+ * keeps. Worked out with the plan, so a `blocked` rewind (agy turns from
+ * before agy turns were stamped) refuses the call before anything is written.
  */
-export async function applyClaudeAgentRewindOnRollback(
-  storage: UnifiedStorage,
-  minionChat: MinionChat,
-  messages: Message<unknown>[],
-  firstDeletedMessageId: string
-): Promise<void> {
-  if (!minionChat.claudeAgentSessionId) return;
-  const cutoffIdx = messages.findIndex(m => m.id === firstDeletedMessageId);
-  if (cutoffIdx === -1) return;
-  const keptTailId = cutoffIdx > 0 ? messages[cutoffIdx - 1].id : undefined;
-  const anchor = findPriorAssistantClaudeAgentUuid(messages, keptTailId);
-  applyRewindPatch(minionChat, anchor);
-  console.debug(
-    '[minionTool] claude-agent rollback: resumeAt=%s sessionId=%s (keptTail=%s)',
-    anchor?.uuid ?? '(none — dropped session)',
-    minionChat.claudeAgentSessionId ?? '(none)',
-    keptTailId
+export function planRollbackRewind(
+  minionChat: ManagedLoopRewindRow,
+  plan: RollbackPlan
+): ManagedLoopRewind {
+  return computeManagedLoopRewindBefore(
+    minionChat,
+    [...plan.kept, ...plan.dropped],
+    plan.kept.length
   );
-  await storage.saveMinionChat(minionChat);
 }
 
 /**
  * Write a planned rollback: subtract the dropped messages' tokens and cost
- * from the chat totals, delete them, rewind a claude-agent session to the kept
- * tail, and leave the savepoint on the rollback point. After a failed
+ * from the chat totals, delete them, write the provider-session `rewind`, and
+ * leave the savepoint on the rollback point. Callers refuse a blocked rewind
+ * before getting here (its patch has no agy half anyway). After a failed
  * claude-agent run `applyClaudeAgentRewindOnFailure` has already rewound to the
  * anchor at-or-before the savepoint; when that savepoint is the rollback point,
  * the rewind here lands on the same anchor.
@@ -772,7 +793,8 @@ export async function applyClaudeAgentRewindOnRollback(
 export async function applyRollback(
   storage: UnifiedStorage,
   minionChat: MinionChat,
-  plan: RollbackPlan
+  plan: RollbackPlan,
+  rewind: ManagedLoopRewindPatch = planRollbackRewind(minionChat, plan).patch
 ): Promise<void> {
   for (const msg of plan.dropped) {
     const meta = msg.metadata;
@@ -801,21 +823,82 @@ export async function applyRollback(
     }
   }
 
-  const firstDroppedId = plan.dropped[0].id;
   if (plan.pointId === SAVEPOINT_START) {
-    await storage.deleteMessageAndAfter(minionChat.id, firstDroppedId);
+    await storage.deleteMessageAndAfter(minionChat.id, plan.dropped[0].id);
   } else {
     await storage.deleteMessagesAfter(minionChat.id, plan.pointId);
   }
-  await applyClaudeAgentRewindOnRollback(
-    storage,
-    minionChat,
-    [...plan.kept, ...plan.dropped],
-    firstDroppedId
-  );
+  Object.assign(minionChat, rewind);
   minionChat.savepoint = plan.pointId;
   minionChat.lastModifiedAt = new Date();
   await storage.saveMinionChat(minionChat);
+}
+
+/** Why a minion on claude-agent or agy refuses a plain continue. */
+export type MinionFollowUpLock = ManagedLoopTailLock['kind'];
+
+/**
+ * Why a plain continue (bare id; no retry, continue token or autoRollback)
+ * can't go to a minion whose provider keeps its own conversation
+ * (claude-agent, agy), or undefined when it can:
+ * - the stored tail was stopped, failed or got no reply
+ *   (`getManagedLoopFollowUpLock`);
+ * - the last run failed, so stored messages go past the savepoint.
+ *   claude-agent has already rewound its session past that run, so building
+ *   on it would split the two transcripts; agy is refused too, so both
+ *   providers answer the caller the same way.
+ * A rewind blocked by legacy agy turns never locks: those chats keep
+ * appending as they always did instead of getting stuck.
+ */
+export function getMinionFollowUpLock(
+  apiType: string,
+  minionChat: MinionChat,
+  messages: Message<unknown>[]
+): MinionFollowUpLock | undefined {
+  const tailLock = getManagedLoopFollowUpLock(apiType, minionChat, messages);
+  if (tailLock) return tailLock.kind;
+  const { savepoint } = minionChat;
+  if (!ownsToolLoop(apiType) || savepoint === undefined) return undefined;
+  const keptCount =
+    savepoint === SAVEPOINT_START ? 0 : messages.findIndex(m => m.id === savepoint) + 1;
+  // An overlay rollback deleted the savepoint, and rewound the provider with it.
+  if (keptCount === 0 && savepoint !== SAVEPOINT_START) return undefined;
+  if (keptCount >= messages.length) return undefined;
+  return apiType === 'agy' && computeAgyRewindBefore(minionChat, messages, keptCount).blocked
+    ? undefined
+    : 'failed';
+}
+
+const FOLLOW_UP_LOCK_REASONS: Record<MinionFollowUpLock, string> = {
+  unanswered: 'its last message got no reply',
+  stopped: 'its last run was stopped',
+  failed: 'its last run failed',
+};
+
+/** The refusal for `getMinionFollowUpLock`, naming only what this call's options allow. */
+function minionFollowUpLockError(
+  chatId: string,
+  apiType: string,
+  lock: MinionFollowUpLock,
+  ways: { retry: boolean; continueTokens: boolean }
+): ToolResult {
+  const options = [
+    ...(ways.retry ? ['use action "retry" (with or without a new message)'] : []),
+    ...(ways.continueTokens ? ['continue from an earlier result with its continue token'] : []),
+    'start a new minion chat',
+  ];
+  return {
+    content: `Error: Minion chat ${chatId} can't take a plain follow-up: ${FOLLOW_UP_LOCK_REASONS[lock]}, and ${apiType} keeps its own copy of the conversation. To go on, ${options.join(', or ')}.`,
+    isError: true,
+  };
+}
+
+/** The refusal for a retry or continue token whose agy rewind is blocked. */
+function agyRewindBlockedError(chatId: string): ToolResult {
+  return {
+    content: `Error: Minion chat ${chatId} can't roll back to there: agy would forget replies the chat still shows, which predate agy rollback support. Send a new message with the bare minionChatId instead.`,
+    isError: true,
+  };
 }
 
 type ChatTotals = Pick<
@@ -1939,6 +2022,9 @@ async function* executeMinionInner(
   // The message a continue token resolved to. It becomes the savepoint even
   // when nothing follows it, so a retry of this call returns there.
   let rollbackPointId: string | undefined;
+  // The provider-session rewind (claude-agent resume point, agy fork) that
+  // goes with the planned rollback or the token's point, written with it.
+  let pendingRewind: ManagedLoopRewindPatch | undefined;
 
   // ── Phase 1: Validate inputs + load/create chat ──
   // Errors here indicate no state change; caller can resend to reattempt.
@@ -2172,19 +2258,10 @@ async function* executeMinionInner(
         minionChat.pruneThinkingBeforeApiCall = minionInput.pruneThinkingBeforeApiCall;
     }
 
-    // agy holds the conversation and cannot rewind it, so nothing here may
-    // drop stored messages: an explicit rollback is refused, and autoRollback
-    // does nothing (the next message lands after the failed run).
-    const isAgyChat = !!minionChat.agySessionId;
-    if (isAgyChat && (continueToken !== undefined || action === 'retry')) {
-      return {
-        content: truncateError(
-          `Error: Minion chat ${chatId} runs on agy, whose conversation can't be rolled back. Send a new message with the bare minionChatId. Resend to reattempt.`
-        ),
-        isError: true,
-      };
-    }
-
+    // Each rollback below plans its provider-session rewind too. The rewind
+    // follows the row's sessions, not this call's model (unknown until Phase
+    // 2), and one blocked by legacy agy turns refuses a retry or token here,
+    // before anything is written.
     if (continueToken !== undefined) {
       // The token stands in for retry and autoRollback: drop what follows its
       // message, whatever the savepoint says.
@@ -2198,6 +2275,17 @@ async function* executeMinionInner(
         };
       }
       const rollback = planRollback(existingMessages, pointId, false);
+      if (rollback || pointId !== minionChat.savepoint) {
+        // Something follows the token's message, or a failed run left the
+        // savepoint, and the provider session, behind it.
+        const rewind = computeManagedLoopRewindBefore(
+          minionChat,
+          existingMessages,
+          existingMessages.findIndex(m => m.id === pointId) + 1
+        );
+        if (rewind.blocked) return agyRewindBlockedError(chatId);
+        pendingRewind = rewind.patch;
+      }
       if (rollback) {
         const resolved = resolveRetryStash(rollback, minionInput.message ?? '');
         isTrueRetry = resolved.isTrueRetry;
@@ -2234,6 +2322,9 @@ async function* executeMinionInner(
           isError: true,
         };
       }
+      const rewind = planRollbackRewind(minionChat, rollback);
+      if (rewind.blocked) return agyRewindBlockedError(chatId);
+      pendingRewind = rewind.patch;
 
       // A recovered '' is a real value (inject-only original) — only `undefined`
       // means the original is lost.
@@ -2253,14 +2344,19 @@ async function* executeMinionInner(
       pendingRollback = rollback;
       // Everything after this sees the chat as the rollback will leave it.
       existingMessages = rollback.kept;
-    } else if (autoRollbackEnabled && minionChat.savepoint !== undefined && !isAgyChat) {
+    } else if (autoRollbackEnabled && minionChat.savepoint !== undefined) {
       // A continuation after a failed run drops that run first.
       const rollback = planRollback(
         existingMessages,
         minionChat.savepoint,
         remoteConfig !== undefined
       );
-      if (rollback) {
+      const rewind = rollback && planRollbackRewind(minionChat, rollback);
+      if (rewind?.blocked) {
+        // Legacy agy turns: the failed run stays, and the message lands after
+        // it as it always did on agy.
+        console.debug('[minionTool] autoRollback skipped for %s: agy rewind blocked', chatId);
+      } else if (rollback && rewind) {
         if (!minionInput.message && rollback.recoveredMessage !== undefined) {
           minionInput.message = rollback.recoveredMessage;
         }
@@ -2268,6 +2364,7 @@ async function* executeMinionInner(
         isTrueRetry = resolved.isTrueRetry;
         stashedRetryContent = resolved.stash;
         pendingRollback = rollback;
+        pendingRewind = rewind.patch;
         existingMessages = rollback.kept;
       }
     }
@@ -2455,7 +2552,7 @@ async function* executeMinionInner(
   }
 
   if (apiDef.apiType === 'agy' && !canUseAgy(minionChat, existingMessages)) {
-    const reason = minionChat.agySessionId
+    const reason = agyCurrentSessionId(minionChat)
       ? 'This agy minion chat has replies from another provider that agy never saw, so switching back to agy would drop them.'
       : 'This minion chat already has replies from another provider, and agy cannot continue a conversation it did not start.';
     return {
@@ -2508,6 +2605,24 @@ async function* executeMinionInner(
         '[minionTool] claude-agent: fileInjectionMode downgraded to separate-block:',
         fileInjectionMode
       );
+    }
+  }
+
+  // A provider that keeps its own conversation can't build on a stopped,
+  // failed or unanswered turn the transcript still shows. Retry, a continue
+  // token and autoRollback drop it and rewind the provider with it.
+  if (
+    providerOwnsToolLoop &&
+    continueToken === undefined &&
+    action !== 'retry' &&
+    !pendingRollback
+  ) {
+    const lock = getMinionFollowUpLock(apiDef.apiType, minionChat, existingMessages);
+    if (lock) {
+      return minionFollowUpLockError(minionChat.id, apiDef.apiType, lock, {
+        retry: !autoRollbackEnabled,
+        continueTokens: continueTokensEnabled,
+      });
     }
   }
 
@@ -2656,22 +2771,18 @@ async function* executeMinionInner(
   const verifyFeedbackNote = isTrueRetry ? minionChat.pendingVerifyFeedback : undefined;
   minionChat.pendingVerifyFeedback = undefined;
 
-  // Every check has passed. The rollback Phase 1 planned lands here, right
-  // before this call's first message write. The chat is saved either way, so
-  // the cleared feedback and the settings this call changed persist even if
-  // the run fails: a continue token restores the transcript, not settings.
+  // Every check has passed. The rollback and rewind Phase 1 planned land
+  // here, right before this call's first message write. The chat is saved
+  // either way, so the cleared feedback and the settings this call changed
+  // persist even if the run fails: a continue token restores the transcript,
+  // not settings.
   if (pendingRollback) {
-    await applyRollback(storage, minionChat, pendingRollback);
+    await applyRollback(storage, minionChat, pendingRollback, pendingRewind);
   } else {
     if (rollbackPointId !== undefined && rollbackPointId !== minionChat.savepoint) {
       // Nothing follows the token's message, but a failed run may have left
-      // the savepoint, and a claude-agent session, behind it.
-      if (minionChat.claudeAgentSessionId) {
-        applyRewindPatch(
-          minionChat,
-          findPriorAssistantClaudeAgentUuid(existingMessages, rollbackPointId)
-        );
-      }
+      // the savepoint, and the provider session, behind it.
+      Object.assign(minionChat, pendingRewind);
       minionChat.savepoint = rollbackPointId;
       minionChat.lastModifiedAt = new Date();
     }
@@ -3173,6 +3284,8 @@ async function* executeMinionInner(
     claudeAgentResumeAt: minionChat.claudeAgentResumeAt,
     claudeAgentForkSession: shouldForkSession(minionChat),
     agySessionId: minionChat.agySessionId,
+    agyForkFromSessionId: minionChat.agyForkFromSessionId,
+    agyForkFromMessageId: minionChat.agyForkFromMessageId,
   };
 
   // Delta-encoding emitter state. The minion ships `tool_groups_delta`
@@ -3201,7 +3314,8 @@ async function* executeMinionInner(
 
   const outputFormat = resolveOutputFormat(minionInput, minionChat);
   // A plain continue lands on top of what a failed run saved, and only this
-  // token marks the spot before that continue. With autoRollback the next
+  // token marks the spot before that continue (claude-agent and agy refuse
+  // that continue, so theirs marks the savepoint). With autoRollback the next
   // call drops the failed run anyway, so the last success token already does.
   const failureContinueTokens = continueTokensEnabled && !autoRollbackEnabled;
   const runFailure = async (error: string): Promise<ToolResult> => {
@@ -3223,7 +3337,7 @@ async function* executeMinionInner(
         minionChatId: minionChat.id,
         outputFormat,
         continueToken: failureContinueTokens
-          ? await storedTailContinueToken(storage, minionChat.id)
+          ? await failureContinueToken(storage, minionChat, providerOwnsToolLoop)
           : undefined,
       }),
       isError: true,
@@ -3319,9 +3433,38 @@ async function* executeMinionInner(
             }
 
             case 'agy_turn':
-              if (minionChat.agySessionId !== event.sessionId) {
+              // The pending fork (if any) is consumed: the row names the new
+              // session alone, and the fork source goes unless another chat
+              // or minion chat still names it. Row first, so the reference
+              // scan doesn't see this row's stale claim.
+              if (
+                minionChat.agySessionId !== event.sessionId ||
+                minionChat.agyForkFromSessionId !== undefined ||
+                minionChat.agyForkFromMessageId !== undefined
+              ) {
+                const { agySessionId, agyForkFromSessionId, agyForkFromMessageId } = minionChat;
                 minionChat.agySessionId = event.sessionId;
-                await storage.saveMinionChat(minionChat);
+                minionChat.agyForkFromSessionId = undefined;
+                minionChat.agyForkFromMessageId = undefined;
+                try {
+                  await storage.saveMinionChat(minionChat);
+                } catch (err) {
+                  // No row names the new session: put the old lineage back
+                  // for the failure path's own save, and abort, which hands
+                  // the session back to the pool at once so nothing holds it
+                  // when the retirement scan gets to it.
+                  Object.assign(minionChat, {
+                    agySessionId,
+                    agyForkFromSessionId,
+                    agyForkFromMessageId,
+                  });
+                  childAbortController.abort();
+                  void retireAgySessions({ storage, apiService }, [event.sessionId]);
+                  throw err;
+                }
+              }
+              if (event.consumedForkFromSessionId) {
+                void retireAgySessions({ storage, apiService }, [event.consumedForkFromSessionId]);
               }
               break;
 
@@ -3620,6 +3763,9 @@ async function* executeMinionInner(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     terminalRegistryStatus = 'error';
+    // The loop may be suspended mid-turn, never to resume: its abort
+    // listeners cancel the provider turn and free a parked agy session.
+    childAbortController.abort();
     return await runFailure(`Minion execution failed: ${message}`);
   } finally {
     // Tear down the parent → child cascade listener (if it ever fired,
@@ -4044,7 +4190,7 @@ function getMinionDescription(opts: ToolOptions): string {
     const tokenNote =
       opts.autoRollback === true
         ? 'Each successful result carries a continueToken for the chat state right after it.'
-        : 'Each result carries a continueToken for the chat state right after it, and so does an error from a run that started; an error without one changed nothing, so your last token still holds.';
+        : 'Each result carries a continueToken for the chat state right after it, and so does an error from a run that started (on claude-agent and agy models: the state before that run; a failed first run has none, so use action "retry"). Any other error without one changed nothing, so your last token still holds.';
     lines.push(
       `- ${tokenNote} Pass "<continueToken>@<minionChatId>" as minionChatId to continue from that point; anything after it is dropped (settings you changed since stay changed; re-pass any that should differ).${isRemoteConfigured(opts) ? ' LLM minion chats only.' : ''}`
     );

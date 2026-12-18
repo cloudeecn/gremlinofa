@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import MessageBubble from '../MessageBubble';
 import type { Message } from '../../../../shared/protocol/types';
-import type { MessageBubbleProps } from '../types';
+import type { MessageAction, MessageBubbleProps } from '../types';
 import { gremlinClient } from '../../../client';
 
 // Mock hooks - use vi.hoisted() to handle hoisting properly
@@ -89,54 +89,6 @@ describe('MessageBubble', () => {
   });
 
   describe('Component Delegation', () => {
-    it('renders UserMessageBubble for user messages', () => {
-      const props = createProps({
-        message: createMessage({ role: 'user' }),
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      const bubble = container.querySelector('.bg-blue-600');
-      expect(bubble).toBeInTheDocument();
-      const wrapper = container.querySelector('.items-end');
-      expect(wrapper).toBeInTheDocument();
-    });
-
-    it('renders AssistantMessageBubble for assistant messages with renderingContent', () => {
-      const props = createProps({
-        message: createMessage({
-          role: 'assistant',
-          content: {
-            type: 'text',
-            content: 'Test response',
-            renderingContent: [
-              { category: 'text', blocks: [{ type: 'text', text: 'Test response' }] },
-            ],
-          },
-        }),
-      });
-      const { container } = render(<MessageBubble {...props} />);
-
-      const wrapper = container.querySelector('.items-end');
-      expect(wrapper).not.toBeInTheDocument();
-    });
-
-    it('passes onAction to UserMessageBubble and invokes it on action click', () => {
-      const onAction = vi.fn();
-      const props = createProps({
-        message: createMessage({ role: 'user' }),
-        onAction,
-      });
-      render(<MessageBubble {...props} />);
-
-      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
-      expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
-      fireEvent.click(screen.getByTitle('Edit message'));
-
-      expect(onAction).toHaveBeenCalledWith('edit', 'msg_test_123');
-    });
-
-    // agy chats pass a fork-only action set: agy can't rewind its conversation.
-    const FORK_ONLY: MessageBubbleProps['actions'] = new Set(['fork']);
     const assistant = () =>
       createMessage({
         role: 'assistant',
@@ -148,36 +100,125 @@ describe('MessageBubble', () => {
           ],
         },
       });
+    const toolResult = () =>
+      createMessage({
+        role: 'user',
+        content: {
+          type: 'text',
+          content: '',
+          renderingContent: [
+            {
+              category: 'backstage',
+              blocks: [{ type: 'tool_result', name: 'fs', tool_use_id: 't1', content: 'ok' }],
+            },
+          ],
+        },
+      });
 
-    it('offers rollback on an assistant message by default', () => {
-      render(<MessageBubble {...createProps({ message: assistant(), onAction: vi.fn() })} />);
-      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
-      expect(screen.getByTitle('Roll back to here')).toBeInTheDocument();
-    });
+    const ACTION_TITLES: [MessageAction, string][] = [
+      ['edit', 'Edit message'],
+      ['fork', 'Fork chat from here'],
+      ['rollback', 'Roll back to here'],
+    ];
 
-    it('drops rollback from an assistant message when the list does not support it', () => {
-      render(
-        <MessageBubble
-          {...createProps({ message: assistant(), onAction: vi.fn(), actions: FORK_ONLY })}
-        />
+    /**
+     * The list decides which actions exist (all of them without a set); on top
+     * of that claude-agent has no Fork and no user-message Rollback, and the
+     * last message has nothing after it to roll back.
+     */
+    function expectedActions(
+      kind: 'user' | 'assistant' | 'tool result',
+      actions: ReadonlySet<MessageAction> | undefined,
+      claudeAgent: boolean,
+      last: boolean
+    ): MessageAction[] {
+      const listAllows = (action: MessageAction) => !actions || actions.has(action);
+      if (kind !== 'user') return !last && listAllows('rollback') ? ['rollback'] : [];
+      return ACTION_TITLES.map(([action]) => action).filter(
+        action =>
+          listAllows(action) &&
+          (action === 'edit' || !claudeAgent) &&
+          (action !== 'rollback' || !last)
       );
-      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
-      expect(screen.queryByTitle('Roll back to here')).not.toBeInTheDocument();
-    });
+    }
 
-    it('keeps fork but not edit on a user message with a fork-only action set', () => {
-      render(
-        <MessageBubble
-          {...createProps({
-            message: createMessage({ role: 'user' }),
-            onAction: vi.fn(),
-            actions: FORK_ONLY,
-          })}
-        />
-      );
-      fireEvent.click(screen.getByRole('button', { name: 'Message details' }));
-      expect(screen.getByTitle('Fork chat from here')).toBeInTheDocument();
-      expect(screen.queryByTitle('Edit message')).not.toBeInTheDocument();
+    // agy chats hand each message its own set, e.g. fork-only where a rewind
+    // would drop an unstamped agy turn. Each set is tried on an ordinary middle
+    // message; the provider and position exceptions on the full set.
+    const CONDITIONS: {
+      label: string;
+      actions?: ReadonlySet<MessageAction>;
+      isClaudeAgentChat: boolean;
+      isLastMessage: boolean;
+    }[] = [
+      ...(
+        [
+          ['all (no set)', undefined],
+          ['none', new Set()],
+          ['fork only', new Set(['fork'])],
+          ['edit and fork', new Set(['edit', 'fork'])],
+          ['rollback only', new Set(['rollback'])],
+        ] satisfies [string, ReadonlySet<MessageAction> | undefined][]
+      ).map(([label, actions]) => ({
+        label,
+        actions,
+        isClaudeAgentChat: false,
+        isLastMessage: false,
+      })),
+      { label: 'claude-agent', isClaudeAgentChat: true, isLastMessage: false },
+      { label: 'last message', isClaudeAgentChat: false, isLastMessage: true },
+      { label: 'claude-agent, last message', isClaudeAgentChat: true, isLastMessage: true },
+    ];
+
+    it("renders each kind's bubble with the actions the list allows, minus provider and position exceptions", () => {
+      const kinds = [
+        ['user', createMessage({ role: 'user' })],
+        ['assistant', assistant()],
+        ['tool result', toolResult()],
+      ] as const;
+      for (const [kind, message] of kinds) {
+        const onAction = vi.fn();
+        const { container, rerender, unmount } = render(
+          <MessageBubble {...createProps({ message, onAction })} />
+        );
+        // Only a typed user message gets the right-aligned blue bubble
+        expect
+          .soft(container.querySelector('.items-end .bg-blue-600') !== null, kind)
+          .toBe(kind === 'user');
+        fireEvent.click(screen.getByLabelText('Message details'));
+        const actionButton = (title: string) =>
+          container.querySelector<HTMLElement>(`button[title="${title}"]`);
+        const offered = () =>
+          ACTION_TITLES.filter(([, title]) => actionButton(title)).map(([action]) => action);
+
+        for (const { label, actions, isClaudeAgentChat, isLastMessage } of CONDITIONS) {
+          rerender(
+            <MessageBubble
+              {...createProps({ message, onAction, actions, isClaudeAgentChat, isLastMessage })}
+            />
+          );
+          expect
+            .soft(offered(), `${kind}, ${label}`)
+            .toEqual(expectedActions(kind, actions, isClaudeAgentChat, isLastMessage));
+        }
+
+        rerender(<MessageBubble {...createProps({ message, onAction })} />);
+        for (const [action, title] of ACTION_TITLES) {
+          const button = actionButton(title);
+          if (!button) continue;
+          fireEvent.click(button);
+          expect.soft(onAction, `${kind}: ${action}`).toHaveBeenLastCalledWith(action, message.id);
+        }
+        expect(onAction).toHaveBeenCalledTimes(
+          expectedActions(kind, undefined, false, false).length
+        );
+
+        rerender(<MessageBubble {...createProps({ message, onAction: undefined })} />);
+        // Still expanded, so an empty list means no buttons rather than a closed panel
+        expect(screen.getByLabelText('Message details')).toHaveAttribute('aria-expanded', 'true');
+        expect.soft(offered(), `${kind} without a handler`).toEqual([]);
+        unmount();
+      }
     });
   });
 

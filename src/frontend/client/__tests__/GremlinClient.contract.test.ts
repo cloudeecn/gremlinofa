@@ -19,9 +19,13 @@ import type { Transport } from '../../../shared/protocol/protocol';
 import type { APIService } from '../../../shared/services/api/apiService';
 import type { EncryptionCore } from '../../../shared/services/encryption/encryptionCore';
 import type { VfsService } from '../../../shared/services/vfs/vfsService';
-import type { UnifiedStorage } from '../../../shared/services/storage/unifiedStorage';
+import { UnifiedStorage } from '../../../shared/services/storage/unifiedStorage';
+import {
+  createMockAdapter,
+  createMockEncryptionService,
+} from '../../../shared/services/storage/__tests__/testUtils';
 import type { ClientSideToolRegistry } from '../../../shared/services/tools/clientSideTools';
-import { Tables } from '../../../shared/services/storage/StorageAdapter';
+import { Tables, type StorageAdapter } from '../../../shared/services/storage/StorageAdapter';
 import type {
   APIDefinition,
   Chat,
@@ -141,7 +145,6 @@ function makeStorageStub(): UnifiedStorage {
     saveProject: vi.fn(async () => {}),
     patchProject: vi.fn(async (_id: string, fields: Record<string, unknown>) => ({ ...fields })),
     deleteProject: vi.fn(async () => {}),
-    updatePinnedChats: vi.fn(async (projectId: string) => mkProject(projectId)),
     getChats: vi.fn(async () => []),
     getChatsPage: vi.fn(async () => ({ chats: [] })),
     getChat: vi.fn(async () => null),
@@ -240,71 +243,6 @@ describe('GremlinClient (in-process contract)', () => {
   });
 
   describe('chats', () => {
-    it('getChats / getChat / saveChat / deleteChat round-trip', async () => {
-      const chat = { ...mkChat('c1', 'p1'), summary: 'what it was about', messageCount: 2 };
-      const position = { timestamp: chat.lastModifiedAt.toISOString(), id: 'c1' };
-      vi.mocked(storage.getChatsPage).mockResolvedValue({ chats: [chat], nextCursor: position });
-      vi.mocked(storage.getChat).mockResolvedValue(chat);
-      vi.mocked(storage.getProject).mockResolvedValue({
-        ...mkProject('p1'),
-        pinnedChatIds: ['c1'],
-      });
-      const row = {
-        id: 'c1',
-        projectId: 'p1',
-        name: chat.name,
-        summary: 'what it was about',
-        lastModifiedAt: chat.lastModifiedAt,
-        messageCount: 2,
-      };
-
-      expect(await client.getChats('p1', { limit: 1 })).toEqual({
-        chats: [row],
-        nextCursor: JSON.stringify([position.timestamp, 'c1']),
-        pinned: [row],
-      });
-      expect(await client.getChat('c1')).toEqual(chat);
-      await client.saveChat(chat);
-      await client.deleteChat('c1');
-
-      expect(storage.getChatsPage).toHaveBeenCalledWith('p1', { limit: 1, before: undefined });
-      expect(storage.getChat).toHaveBeenCalledWith('c1');
-      expect(storage.saveChat).toHaveBeenCalledWith(chat);
-      expect(storage.deleteChat).toHaveBeenCalledWith('c1');
-    });
-
-    it('setChatPinned returns the merged project; searchChats returns matching rows', async () => {
-      const chat = { ...mkChat('c1', 'p1'), summary: 'Pinned for later', messageCount: 3 };
-      vi.mocked(storage.getChat).mockResolvedValue(chat);
-      vi.mocked(storage.updatePinnedChats).mockImplementation(async (projectId, mutate) => ({
-        ...mkProject(projectId),
-        pinnedChatIds: mutate(['c0']),
-      }));
-
-      expect(await client.setChatPinned('c1', true)).toMatchObject({
-        id: 'p1',
-        pinnedChatIds: ['c1', 'c0'],
-      });
-      expect(await client.setChatPinned('c1', false)).toMatchObject({ pinnedChatIds: ['c0'] });
-
-      vi.mocked(storage.getChatsPage).mockResolvedValue({
-        chats: [chat, { ...mkChat('c2', 'p1'), messageCount: 1 }],
-      });
-      expect(await client.searchChats('p1', 'for LATER', { limit: 10 })).toEqual({
-        chats: [
-          {
-            id: 'c1',
-            projectId: 'p1',
-            name: chat.name,
-            summary: 'Pinned for later',
-            lastModifiedAt: chat.lastModifiedAt,
-            messageCount: 3,
-          },
-        ],
-        truncated: false,
-      });
-    });
-
     it('cloneChat returns the new chat id', async () => {
       const source = mkChat('source', 'p1');
       const cloned = mkChat('cloned', 'p1');
@@ -356,6 +294,13 @@ describe('GremlinClient (in-process contract)', () => {
       expect(await client.getMinionMessages('mc1')).toHaveLength(1);
       expect(storage.getMinionChat).toHaveBeenCalledWith('mc1');
       expect(storage.getMinionMessages).toHaveBeenCalledWith('mc1');
+
+      // A minion message delete names its minion chat, so the engine can
+      // refuse it while that minion runs
+      vi.mocked(storage.getMinionChat).mockClear();
+      await client.deleteSingleMessage('m2', 'mc1');
+      expect(storage.getMinionChat).toHaveBeenCalledWith('mc1');
+      expect(storage.deleteSingleMessage).toHaveBeenCalledWith('m2');
     });
   });
 
@@ -535,6 +480,122 @@ describe('GremlinClient (in-process contract)', () => {
 
     it('abortLoop throws LOOP_NOT_FOUND for unknown id', async () => {
       await expect(client.abortLoop('nope')).rejects.toMatchObject({ code: 'LOOP_NOT_FOUND' });
+    });
+  });
+});
+
+describe('GremlinClient chat list over real storage', () => {
+  // UnifiedStorage over the in-memory test adapter, so paging, pins and search
+  // run the engine's real reads and writes end to end.
+  async function setupWithStorage() {
+    const storage = new UnifiedStorage(
+      createMockAdapter() as unknown as StorageAdapter,
+      createMockEncryptionService() as unknown as EncryptionCore
+    );
+    const client = new GremlinClient(
+      new InProcessTransport(new GremlinServer(makeBackendDepsStub(storage)))
+    );
+    await client.init();
+    return client;
+  }
+  const on = (day: number) => new Date(Date.UTC(2026, 0, day));
+  /** A list row: the summary fields only, nothing else of the chat. */
+  const rowOf = (chat: Chat) => ({
+    id: chat.id,
+    projectId: chat.projectId,
+    name: chat.name,
+    summary: chat.summary,
+    lastModifiedAt: chat.lastModifiedAt,
+    messageCount: chat.messageCount,
+  });
+
+  it('pages, pins, searches and unpins on delete, sending list rows', async () => {
+    const client = await setupWithStorage();
+    await client.saveProject(mkProject('p1'));
+    await client.saveProject(mkProject('p2'));
+    const groceries: Chat = {
+      ...mkChat('c1', 'p1'),
+      name: 'Groceries',
+      summary: 'Pinned for LATER reading',
+      lastModifiedAt: on(1),
+      messageCount: 3,
+    };
+    // No messageCount: the list counts its stored messages once
+    const trip: Chat = {
+      ...mkChat('c2', 'p1'),
+      name: 'Trip plans for\nlater',
+      lastModifiedAt: on(2),
+    };
+    const taxes: Chat = {
+      ...mkChat('c3', 'p1'),
+      name: 'Taxes',
+      summary: 'nothing for now',
+      lastModifiedAt: on(3),
+      messageCount: 1,
+    };
+    const elsewhere: Chat = {
+      ...mkChat('c4', 'p2'),
+      name: 'Elsewhere, for later',
+      lastModifiedAt: on(4),
+      messageCount: 0,
+    };
+    for (const chat of [groceries, trip, taxes, elsewhere]) await client.saveChat(chat);
+    await client.saveMessage('c2', mkMessage('m1'));
+    await client.saveMessage('c2', mkMessage('m2'));
+    // Saving a message touched the chat; put its place in the list back
+    await client.saveChat(trip);
+    const countedTrip = { ...trip, messageCount: 2 };
+
+    const firstPage = await client.getChats('p1', { limit: 2 });
+    expect(firstPage).toEqual({
+      chats: [rowOf(taxes), rowOf(countedTrip)],
+      nextCursor: JSON.stringify([on(2).toISOString(), 'c2']),
+      pinned: [],
+    });
+    expect(await client.getChats('p1', { limit: 2, before: firstPage.nextCursor })).toEqual({
+      chats: [rowOf(groceries)],
+    });
+    expect(await client.getChat('c2')).toEqual(countedTrip);
+    await expect(client.getChats('p1', { before: 'not-a-cursor' })).rejects.toMatchObject({
+      code: 'INVALID_PARAMS',
+    });
+
+    expect(await client.setChatPinned('c1', true)).toMatchObject({
+      id: 'p1',
+      pinnedChatIds: ['c1'],
+    });
+    expect((await client.setChatPinned('c3', true)).pinnedChatIds).toEqual(['c3', 'c1']);
+    // Pinning again moves a chat to the front
+    expect((await client.setChatPinned('c1', true)).pinnedChatIds).toEqual(['c1', 'c3']);
+    expect((await client.getChat('c1'))?.lastModifiedAt).toEqual(on(1));
+    expect(await client.getChats('p1', { limit: 2 })).toEqual({
+      ...firstPage,
+      pinned: [rowOf(groceries), rowOf(taxes)],
+    });
+
+    expect((await client.setChatPinned('c3', false)).pinnedChatIds).toEqual(['c1']);
+    // A phrase, any case and whitespace: the pinned (and oldest) hit first,
+    // then the rest newest first
+    expect(await client.searchChats('p1', '  for   LATER ')).toEqual({
+      chats: [rowOf(groceries), rowOf(countedTrip)],
+      truncated: false,
+    });
+    expect(await client.searchChats('p1', 'for later', { limit: 1 })).toEqual({
+      chats: [rowOf(groceries)],
+      truncated: true,
+    });
+    expect(await client.searchChats('p1', '   ')).toEqual({ chats: [], truncated: false });
+
+    await client.deleteChat('c1');
+    expect(await client.getChat('c1')).toBeNull();
+    expect(await client.getProject('p1')).not.toHaveProperty('pinnedChatIds');
+
+    // Pins naming a missing chat or another project's chat are pruned on list
+    await client.saveProject({ ...mkProject('p1'), pinnedChatIds: ['ghost', 'c3', 'c4'] });
+    expect((await client.getChats('p1')).pinned).toEqual([rowOf(taxes)]);
+    expect((await client.getProject('p1'))?.pinnedChatIds).toEqual(['c3']);
+    await expect(client.setChatPinned('ghost', true)).rejects.toMatchObject({
+      code: 'CHAT_NOT_FOUND',
     });
   });
 });

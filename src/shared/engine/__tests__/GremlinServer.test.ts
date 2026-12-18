@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, vi } from 'vitest';
 import { GremlinServer, ProtocolError } from '../GremlinServer';
 import { LoopRegistry } from '../LoopRegistry';
 import { ChatRunner } from '../ChatRunner';
@@ -18,11 +18,14 @@ import {
 } from '../../services/storage/__tests__/testUtils';
 import type { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
 import { FILESYSTEM_TOOL_GROUP } from '../../services/tools/toolGroups';
+import { SAVEPOINT_START } from '../../services/tools/minionTool';
 import type {
   APIDefinition,
+  APIType,
   Chat,
   ClientSideTool,
   Message,
+  MinionChat,
   Project,
   RenderingBlockGroup,
 } from '../../protocol/types';
@@ -164,6 +167,67 @@ function makeBackendDepsStub(storage: UnifiedStorage): BackendDeps {
     loopRegistry: new LoopRegistry(),
   };
 }
+
+const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
+
+/** GremlinServer over real UnifiedStorage on the in-memory adapter: stored rows can be read back. */
+async function makeRealServer() {
+  const storage = new UnifiedStorage(
+    createMockAdapter() as unknown as StorageAdapter,
+    createMockEncryptionService() as unknown as EncryptionCore
+  );
+  const deps = makeBackendDepsStub(storage);
+  const server = new GremlinServer(deps);
+  await server.handleRequest('init', {});
+  return { storage, deps, server };
+}
+
+/** A loop registered the way ChatRunner registers one; the test ends it. */
+function startLoop(
+  registry: LoopRegistry,
+  chatId: string,
+  loopId = `loop_${chatId}`,
+  parentLoopId?: string
+): AbortController {
+  const controller = new AbortController();
+  registry.register(
+    {
+      loopId,
+      chatId,
+      parentLoopId,
+      startedAt: Date.now(),
+      status: 'running',
+      apiDefinitionId: 'api_1',
+      modelId: 'm1',
+    },
+    controller
+  );
+  return controller;
+}
+
+/** 'ok', or the rejection's protocol code (its message when it has none). */
+const outcomeOf = (request: Promise<unknown>): Promise<string> =>
+  request.then(
+    () => 'ok',
+    (err: { code?: string; message?: string }) => err.code ?? String(err.message)
+  );
+
+const idsOf = (rows: readonly { id: string }[] | undefined) => rows?.map(row => row.id);
+
+const human = (id: string, minute: number): Message<unknown> => ({
+  id,
+  role: 'user',
+  content: { type: 'text', content: `ask ${id}` },
+  timestamp: at(minute),
+});
+
+const agyReply = (id: string, minute: number, agyMessageId: string): Message<unknown> => ({
+  id,
+  role: 'assistant',
+  content: { type: 'text', content: `answer ${id}`, modelFamily: 'agy', stopReason: 'end_turn' },
+  timestamp: at(minute),
+  metadata: { agyMessageId },
+});
 
 describe('GremlinServer', () => {
   let storage: UnifiedStorage;
@@ -341,32 +405,23 @@ describe('GremlinServer', () => {
       });
     });
 
-    describe('pinned chats', () => {
-      // Real storage over the in-memory adapter: pins live on the project
-      // record, so the lock, the merge and the key removal are under test too.
-      let pinStorage: UnifiedStorage;
-      let pinServer: GremlinServer;
-      const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
-      const pinsOf = async (projectId: string) =>
-        (await pinStorage.getProject(projectId))?.pinnedChatIds;
+    describe('pins on real storage', () => {
+      // Pins live on the project record, so the lock, the merge and the key
+      // removal are under test too.
+      let real: Awaited<ReturnType<typeof makeRealServer>>;
       const pin = (chatId: string, pinned = true) =>
-        pinServer.handleRequest('setChatPinned', { chatId, pinned });
+        real.server.handleRequest('setChatPinned', { chatId, pinned });
+      const listPage = (limit?: number, before?: string) =>
+        real.server.handleRequest('listChats', { projectId: 'p1', limit, before });
+      const pinsOf = async () => (await real.storage.getProject('p1'))?.pinnedChatIds;
+      const CHAT_MINUTES = { a: 1, b: 2, c: 3 };
 
       beforeEach(async () => {
-        pinStorage = new UnifiedStorage(
-          createMockAdapter() as unknown as StorageAdapter,
-          createMockEncryptionService() as unknown as EncryptionCore
-        );
-        pinServer = new GremlinServer(makeBackendDepsStub(pinStorage));
-        await pinServer.handleRequest('init', {});
-        await pinStorage.saveProject(createTestProject({ id: 'p1' }));
-        await pinStorage.saveProject(createTestProject({ id: 'p2' }));
-        for (const [id, minute] of [
-          ['a', 1],
-          ['b', 2],
-          ['c', 3],
-        ] as const) {
-          await pinStorage.saveChat(
+        real = await makeRealServer();
+        await real.storage.saveProject(createTestProject({ id: 'p1' }));
+        await real.storage.saveProject(createTestProject({ id: 'p2' }));
+        for (const [id, minute] of Object.entries(CHAT_MINUTES)) {
+          await real.storage.saveChat(
             createTestChat({
               id,
               projectId: 'p1',
@@ -376,113 +431,235 @@ describe('GremlinServer', () => {
             })
           );
         }
-        await pinStorage.saveChat(createTestChat({ id: 'elsewhere', projectId: 'p2' }));
+        await real.storage.saveChat(createTestChat({ id: 'elsewhere', projectId: 'p2' }));
       });
 
-      it('setChatPinned moves the chat to the front, unpins, and drops the key with the last pin', async () => {
-        const lastUsedAt = (await pinStorage.getProject('p1'))?.lastUsedAt;
-        await pin('a');
-        await pin('c');
-        expect(await pinsOf('p1')).toEqual(['c', 'a']);
+      it('keep a move-to-front list on page one of listChats; stale ones are pruned, deletes unpin, failed pin writes fail nothing', async () => {
+        const lastUsedAt = (await real.storage.getProject('p1'))?.lastUsedAt;
+        const steps: Array<[chatId: string, pinned: boolean]> = [
+          ['a', true],
+          ['c', true],
+          ['a', true], // back to the front
+          ['a', true], // already in front
+          ['b', true],
+          ['c', false], // from the middle
+          ['c', false], // not pinned
+          ['b', false],
+          ['a', false], // the last pin takes the key with it
+        ];
+        let expected: string[] = [];
+        for (const [chatId, pinned] of steps) {
+          const label = `${pinned ? 'pin' : 'unpin'} ${chatId} over [${expected.join(',')}]`;
+          expected = [...(pinned ? [chatId] : []), ...expected.filter(id => id !== chatId)];
 
-        const repinned = await pin('a');
-        expect(repinned.pinnedChatIds).toEqual(['a', 'c']);
-        expect(repinned.name).toBe('Test Project');
-        // Neither the chat nor the project moves in its own list
-        expect(repinned.lastUsedAt).toEqual(lastUsedAt);
-        expect((await pinStorage.getChat('a'))?.lastModifiedAt).toEqual(at(1));
+          const returned = await pin(chatId, pinned);
+          const stored = await real.storage.getProject('p1');
+          const first = await listPage(2);
 
-        expect((await pin('a', false)).pinnedChatIds).toEqual(['c']);
-        expect(await pin('c', false)).not.toHaveProperty('pinnedChatIds');
-        expect(await pinStorage.getProject('p1')).not.toHaveProperty('pinnedChatIds');
-
+          expect.soft(returned.pinnedChatIds ?? [], `${label}: returned`).toEqual(expected);
+          expect.soft(returned.name, `${label}: returned`).toBe('Test Project');
+          expect.soft(stored?.pinnedChatIds ?? [], `${label}: stored`).toEqual(expected);
+          expect
+            .soft(!!stored && 'pinnedChatIds' in stored, `${label}: key`)
+            .toBe(expected.length > 0);
+          expect.soft(stored?.lastUsedAt, `${label}: project untouched`).toEqual(lastUsedAt);
+          expect.soft(idsOf(first.pinned), `${label}: first page pins`).toEqual(expected);
+          expect.soft(idsOf(first.chats), `${label}: pages keep their order`).toEqual(['c', 'b']);
+        }
+        for (const [id, minute] of Object.entries(CHAT_MINUTES)) {
+          expect((await real.storage.getChat(id))?.lastModifiedAt, `chat ${id}`).toEqual(
+            at(minute)
+          );
+        }
         await expect(pin('missing')).rejects.toMatchObject({ code: 'CHAT_NOT_FOUND' });
-      });
 
-      it('listChats sends the pins on the first page only, in pin order, and prunes stale ids', async () => {
         await pin('a');
         await pin('b');
         // A deleted chat's id, and a chat that now belongs to another project
-        await pinStorage.updatePinnedChats('p1', ids => [...ids, 'gone', 'elsewhere']);
-        // On the page and pinned: still counted only once
-        await pinStorage.patchChat('b', {}, { unset: ['messageCount'] });
-        const countMessages = vi.spyOn(pinStorage, 'getMessageCount');
+        await real.storage.updatePinnedChats('p1', ids => [...ids, 'gone', 'elsewhere']);
+        // Pinned and on the page: counted once
+        await real.storage.patchChat('b', {}, { unset: ['messageCount'] });
+        const countMessages = vi.spyOn(real.storage, 'getMessageCount');
 
-        const first = await pinServer.handleRequest('listChats', { projectId: 'p1', limit: 2 });
-
-        expect(first.pinned?.map(row => row.id)).toEqual(['b', 'a']);
+        const first = await listPage(2);
+        expect(idsOf(first.pinned)).toEqual(['b', 'a']);
         expect(first.pinned?.[0]).toMatchObject({ name: 'chat b', messageCount: 0 });
-        // Pages are unchanged: pinned chats keep their own place there too
-        expect(first.chats.map(row => row.id)).toEqual(['c', 'b']);
+        expect(idsOf(first.chats)).toEqual(['c', 'b']);
         expect(countMessages).toHaveBeenCalledTimes(1);
-        expect(await pinsOf('p1')).toEqual(['b', 'a']);
+        expect(await pinsOf()).toEqual(['b', 'a']);
+        const second = await listPage(2, first.nextCursor);
+        expect(idsOf(second.chats)).toEqual(['a']);
+        expect(second, 'pins ride on the first page only').not.toHaveProperty('pinned');
 
-        const second = await pinServer.handleRequest('listChats', {
-          projectId: 'p1',
-          limit: 2,
-          before: first.nextCursor,
-        });
-        expect(second.chats.map(row => row.id)).toEqual(['a']);
-        expect(second).not.toHaveProperty('pinned');
-      });
+        await real.server.handleRequest('deleteChat', { chatId: 'c' });
+        expect(await pinsOf(), 'an unpinned chat deleted').toEqual(['b', 'a']);
+        await real.server.handleRequest('deleteChat', { chatId: 'a' });
+        expect(await pinsOf(), 'a pinned chat deleted').toEqual(['b']);
 
-      it('deleteChat unpins the chat it deletes; deleteProject still runs with pins', async () => {
-        await pin('a');
-        await pin('b');
-
-        await pinServer.handleRequest('deleteChat', { chatId: 'c' });
-        expect(await pinsOf('p1')).toEqual(['b', 'a']);
-        await pinServer.handleRequest('deleteChat', { chatId: 'a' });
-        expect(await pinsOf('p1')).toEqual(['b']);
-
-        // deleteProject holds the project lock while deleting chats: no unpin there
-        await pinServer.handleRequest('deleteProject', { projectId: 'p1' });
-        expect(await pinStorage.getProject('p1')).toBeNull();
-        expect(await pinStorage.getChat('b')).toBeNull();
-      });
-
-      it('a failed prune or unpin fails neither listChats nor deleteChat', async () => {
-        await pin('a');
-        await pinStorage.updatePinnedChats('p1', ids => [...ids, 'gone']);
+        await real.storage.updatePinnedChats('p1', ids => [...ids, 'gone']);
         const writePins = vi
-          .spyOn(pinStorage, 'updatePinnedChats')
-          .mockRejectedValue(new Error('project write failed'));
-
-        const first = await pinServer.handleRequest('listChats', { projectId: 'p1' });
-        expect(first.pinned?.map(row => row.id)).toEqual(['a']);
-        expect(first.chats.map(row => row.id)).toEqual(['c', 'b', 'a']);
-
-        await expect(pinServer.handleRequest('deleteChat', { chatId: 'a' })).resolves.toEqual({
+          .spyOn(real.storage, 'updatePinnedChats')
+          .mockRejectedValueOnce('project locked')
+          .mockRejectedValueOnce(new Error('project write failed'))
+          .mockRejectedValueOnce(new Error('project write failed'));
+        for (const attempt of ['rejected with a string', 'rejected with an Error']) {
+          const unpruned = await listPage();
+          expect.soft(idsOf(unpruned.pinned), attempt).toEqual(['b']);
+          expect.soft(idsOf(unpruned.chats), attempt).toEqual(['b']);
+        }
+        await expect(real.server.handleRequest('deleteChat', { chatId: 'b' })).resolves.toEqual({
           ok: true,
         });
-        expect(writePins).toHaveBeenCalledTimes(2);
-        expect(await pinStorage.getChat('a')).toBeNull();
+        expect(writePins).toHaveBeenCalledTimes(3);
+        expect(await real.storage.getChat('b')).toBeNull();
         // Left for the next listChats to prune
-        expect(await pinsOf('p1')).toEqual(['a', 'gone']);
+        expect(await pinsOf()).toEqual(['b', 'gone']);
+
+        expect(await listPage()).toEqual({ chats: [], pinned: [] });
+        expect(await real.storage.getProject('p1')).not.toHaveProperty('pinnedChatIds');
+
+        // deleteProject holds the project lock while deleting chats: no unpin there
+        await real.storage.saveChat(createTestChat({ id: 'd', projectId: 'p1' }));
+        await pin('d');
+        await real.server.handleRequest('deleteProject', { projectId: 'p1' });
+        expect(await real.storage.getProject('p1')).toBeNull();
+        expect(await real.storage.getChat('d')).toBeNull();
       });
     });
 
     describe('searchChats', () => {
-      const at = (minute: number) => new Date(Date.UTC(2026, 0, 1, 0, minute));
-      const chat = (id: string, minute: number, fields: Partial<Chat> = {}): Chat => ({
-        ...mkChat(id, 'p1'),
-        lastModifiedAt: at(minute),
-        messageCount: 1,
-        ...fields,
-      });
-      const idsOf = (result: { chats: { id: string }[] }) => result.chats.map(row => row.id);
+      it('finds a whitespace-tolerant, case-blind phrase in titles and summaries, pins first, for every query and limit', async () => {
+        const { storage, server } = await makeRealServer();
+        const PINS = ['take-one', 'groceries', 'gone', 'elsewhere', 'notes-v2'];
+        await storage.saveProject(createTestProject({ id: 'p1', pinnedChatIds: PINS }));
+        await storage.saveProject(createTestProject({ id: 'p2' }));
+        const SEARCHABLE: Array<Partial<Chat> & { id: string; name: string; messages?: number }> = [
+          { id: 'notes-v2', name: 'Release notes v2', lastModifiedAt: at(9) },
+          { id: 'groceries', name: 'Groceries', lastModifiedAt: at(8) },
+          { id: 'misc', name: 'Misc', summary: 'nothing to see', lastModifiedAt: at(7) },
+          { id: 'shouting', name: 'RELEASE   NOTES', lastModifiedAt: at(5) },
+          {
+            id: 'drafted',
+            name: 'Planning',
+            summary: 'drafted the release notes',
+            lastModifiedAt: at(4),
+            messageCount: undefined,
+            messages: 3,
+          },
+          { id: 'quiet', name: 'Quiet', lastModifiedAt: at(3), messageCount: undefined },
+          { id: 'cpp', name: 'C++ (draft) notes?', lastModifiedAt: at(2) },
+          {
+            id: 'take-one',
+            name: 'Old',
+            summary: 'Release\nnotes, take one',
+            lastModifiedAt: at(1),
+          },
+        ];
+        for (const { messages = 0, ...fields } of SEARCHABLE) {
+          for (let i = 0; i < messages; i++) {
+            await storage.saveMessage(fields.id, human(`${fields.id}-m${i}`, i));
+          }
+          await storage.saveChat(createTestChat({ projectId: 'p1', messageCount: 1, ...fields }));
+        }
+        await storage.saveChat(
+          createTestChat({ id: 'elsewhere', projectId: 'p2', name: 'Release notes elsewhere' })
+        );
 
-      it('returns pinned hits in pin order, then the rest newest first across pages', async () => {
+        const phrase = (text: string) => text.toLowerCase().split(/\s+/).filter(Boolean).join(' ');
+        const isHit = (chat: { name: string; summary?: string }, query: string) =>
+          phrase(query) !== '' &&
+          [chat.name, chat.summary ?? ''].some(field => phrase(field).includes(phrase(query)));
+        const byId = new Map(SEARCHABLE.map(chat => [chat.id, chat]));
+        const pinnedHere = PINS.flatMap(id => byId.get(id) ?? []);
+        const newestFirst = SEARCHABLE.filter(chat => !PINS.includes(chat.id)).sort(
+          (x, y) => y.lastModifiedAt!.getTime() - x.lastModifiedAt!.getTime()
+        );
+        const ranked = [...pinnedHere, ...newestFirst];
+
+        const QUERIES = ['release notes', '  RELEASE\tnotes ', 'notes, take', 'c++', '(draft)'];
+        const NO_HITS = ['.*', 'zzz', ' \n\t '];
+        const LIMITS = [0, 1, 2, 3, 4, 5];
+        // The limit runs go first: the small ones find 'drafted' past the cap
+        // while it still has no stored count
+        const runs: Array<[query: string, limit?: number]> = [
+          ...LIMITS.map((limit): [string, number] => ['release notes', limit]),
+          ...[...QUERIES, ...NO_HITS].map((query): [string] => [query]),
+        ];
+        // Stored without a count: their `messageCount: undefined` overrides the default
+        const uncounted = SEARCHABLE.filter(
+          chat => 'messageCount' in chat && chat.messageCount === undefined
+        );
+        const returned = new Set<string>();
+        for (const [query, limit] of runs) {
+          const label = `${JSON.stringify(query)} limit ${limit}`;
+          const cap = Math.max(1, limit ?? 100);
+          const hits = idsOf(ranked.filter(chat => isHit(chat, query)))!;
+          const result = await server.handleRequest('searchChats', {
+            projectId: 'p1',
+            query,
+            limit,
+          });
+          expect.soft(idsOf(result.chats), label).toEqual(hits.slice(0, cap));
+          expect.soft(result.truncated, label).toBe(hits.length > cap);
+          // Only rows a search returned get their messageCount backfilled
+          idsOf(result.chats)?.forEach(id => returned.add(id));
+          for (const { id, messages } of uncounted) {
+            expect
+              .soft((await storage.getChat(id))?.messageCount, `${label}: ${id} count`)
+              .toBe(returned.has(id) ? messages : undefined);
+          }
+        }
+        // The oracle has to find something for the runs to mean anything
+        expect(QUERIES.every(query => ranked.some(chat => isHit(chat, query)))).toBe(true);
+        expect(uncounted.map(chat => [chat.id, returned.has(chat.id)])).toEqual([
+          ['drafted', true],
+          ['quiet', false],
+        ]);
+
+        const rows = await server.handleRequest('searchChats', {
+          projectId: 'p1',
+          query: 'the release',
+        });
+        expect(rows).toEqual({
+          chats: [
+            {
+              id: 'drafted',
+              projectId: 'p1',
+              name: 'Planning',
+              summary: 'drafted the release notes',
+              lastModifiedAt: at(4),
+              messageCount: 3,
+              totalCost: 0,
+            },
+          ],
+          truncated: false,
+        });
+        // A search never prunes pins
+        expect((await storage.getProject('p1'))?.pinnedChatIds).toEqual(PINS);
+      });
+
+      it('reads 500-chat pages by cursor while it has at most limit hits, skipping rows it already judged', async () => {
+        const chat = (id: string, minute: number, fields: Partial<Chat> = {}): Chat => ({
+          ...mkChat(id, 'p1'),
+          lastModifiedAt: at(minute),
+          messageCount: 1,
+          ...fields,
+        });
+        const search = (query: string, limit?: number) =>
+          server.handleRequest('searchChats', { projectId: 'p1', query, limit });
+
+        expect(await search(' \n\t ')).toEqual({ chats: [], truncated: false });
+        expect(storage.getProject, 'a blank query reads nothing').not.toHaveBeenCalled();
+        expect(storage.getChatsPage, 'a blank query reads nothing').not.toHaveBeenCalled();
+
         const pinnedOld = chat('pinned-old', 1, { summary: 'Release\nnotes, take one' });
         const pinnedNew = chat('pinned-new', 9, { name: 'Release notes v2' });
-        const pinnedMiss = chat('pinned-miss', 8, { name: 'Groceries' });
-        const pinnedChats = [pinnedOld, pinnedNew, pinnedMiss];
         vi.mocked(storage.getProject).mockResolvedValue({
           ...mkProject('p1'),
-          pinnedChatIds: ['pinned-old', 'pinned-miss', 'gone', 'pinned-new'],
+          pinnedChatIds: ['pinned-old', 'pinned-new'],
         });
         vi.mocked(storage.getChat).mockImplementation(
-          async id => pinnedChats.find(pinned => pinned.id === id) ?? null
+          async id => [pinnedOld, pinnedNew].find(pinned => pinned.id === id) ?? null
         );
         const firstPageEnd = { timestamp: at(5).toISOString(), id: 'title-hit' };
         vi.mocked(storage.getChatsPage).mockImplementation(async (_projectId, page) =>
@@ -491,102 +668,39 @@ describe('GremlinServer', () => {
                 chats: [
                   pinnedNew,
                   chat('miss', 7),
-                  chat('title-hit', 5, { name: 'RELEASE   NOTES' }),
+                  chat('title-hit', 5, { name: 'RELEASE NOTES' }),
                 ],
                 nextCursor: firstPageEnd,
               }
             : {
                 chats: [
-                  chat('summary-hit', 4, {
-                    summary: 'drafted the release notes',
-                    messageCount: undefined,
-                  }),
-                  chat('uncounted-miss', 3, { messageCount: undefined }),
+                  chat('summary-hit', 4, { summary: 'drafted the release notes' }),
                   // Rewritten mid-walk by a device whose clock runs behind:
                   // its timestamp moved back below the cursor
-                  chat('title-hit', 2, { name: 'RELEASE   NOTES' }),
+                  chat('title-hit', 2, { name: 'RELEASE NOTES' }),
                   pinnedOld,
                 ],
               }
         );
-        vi.mocked(storage.getMessageCount).mockResolvedValue(12);
+        const ALL_HITS = ['pinned-old', 'pinned-new', 'title-hit', 'summary-hit'];
+        const PAGE_STARTS = [undefined, firstPageEnd];
+        // Hits known before each page: the pinned ones, then those plus the first page's
+        const HITS_BEFORE_PAGE = [2, 3];
 
-        const result = await server.handleRequest('searchChats', {
-          projectId: 'p1',
-          query: '  release  notes ',
-        });
+        for (const limit of [undefined, 0, 1, 2, 3, 4, 5]) {
+          const label = `limit ${limit}`;
+          const cap = Math.max(1, limit ?? 100);
+          vi.mocked(storage.getChatsPage).mockClear();
 
-        expect(idsOf(result)).toEqual(['pinned-old', 'pinned-new', 'title-hit', 'summary-hit']);
-        expect(result.truncated).toBe(false);
-        expect(result.chats[3]).toEqual({
-          id: 'summary-hit',
-          projectId: 'p1',
-          name: 'chat-summary-hit',
-          summary: 'drafted the release notes',
-          lastModifiedAt: at(4),
-          messageCount: 12,
-        });
-        expect(storage.getChatsPage).toHaveBeenNthCalledWith(1, 'p1', {
-          limit: 500,
-          before: undefined,
-        });
-        expect(storage.getChatsPage).toHaveBeenNthCalledWith(2, 'p1', {
-          limit: 500,
-          before: firstPageEnd,
-        });
-        // Only returned rows get the messageCount backfill, and a search never prunes pins
-        expect(storage.getMessageCount).toHaveBeenCalledTimes(1);
-        expect(storage.getMessageCount).toHaveBeenCalledWith('summary-hit');
-        expect(storage.updatePinnedChats).not.toHaveBeenCalled();
-      });
+          const result = await search('release notes', limit);
 
-      it('stops one hit past the limit and says the result is truncated', async () => {
-        const hits = Array.from({ length: 5 }, (_, i) =>
-          chat(`hit-${i}`, 10 - i, { name: `needle ${i}` })
-        );
-        vi.mocked(storage.getChatsPage)
-          .mockResolvedValueOnce({
-            chats: hits.slice(0, 3),
-            nextCursor: { timestamp: at(8).toISOString(), id: 'hit-2' },
-          })
-          .mockResolvedValueOnce({ chats: hits.slice(3) });
-
-        const limited = await server.handleRequest('searchChats', {
-          projectId: 'p1',
-          query: 'needle',
-          limit: 2,
-        });
-
-        expect(idsOf(limited)).toEqual(['hit-0', 'hit-1']);
-        expect(limited.truncated).toBe(true);
-        // The third hit settled it: the second page is never read
-        expect(storage.getChatsPage).toHaveBeenCalledTimes(1);
-
-        // Drops the unread second page queued above
-        vi.mocked(storage.getChatsPage).mockReset().mockResolvedValue({ chats: hits });
-        const exact = await server.handleRequest('searchChats', {
-          projectId: 'p1',
-          query: 'needle',
-          limit: 5,
-        });
-        expect(idsOf(exact)).toHaveLength(5);
-        expect(exact.truncated).toBe(false);
-
-        const clamped = await server.handleRequest('searchChats', {
-          projectId: 'p1',
-          query: 'needle',
-          limit: 0,
-        });
-        expect(idsOf(clamped)).toEqual(['hit-0']);
-        expect(clamped.truncated).toBe(true);
-      });
-
-      it('answers a blank query with nothing, without reading storage', async () => {
-        expect(
-          await server.handleRequest('searchChats', { projectId: 'p1', query: ' \n\t ' })
-        ).toEqual({ chats: [], truncated: false });
-        expect(storage.getProject).not.toHaveBeenCalled();
-        expect(storage.getChatsPage).not.toHaveBeenCalled();
+          expect.soft(idsOf(result.chats), label).toEqual(ALL_HITS.slice(0, cap));
+          expect.soft(result.truncated, label).toBe(ALL_HITS.length > cap);
+          const pagesRead = HITS_BEFORE_PAGE.filter(known => known <= cap).length;
+          expect
+            .soft(vi.mocked(storage.getChatsPage).mock.calls, `${label}: pages read`)
+            .toEqual(PAGE_STARTS.slice(0, pagesRead).map(before => ['p1', { limit: 500, before }]));
+        }
       });
     });
 
@@ -597,28 +711,50 @@ describe('GremlinServer', () => {
       });
     });
 
-    it('cloneChat returns the new chat id on success', async () => {
-      const source = mkChat('source', 'p1');
-      const cloned = mkChat('cloned', 'p1');
-      vi.mocked(storage.getChat).mockResolvedValue(source);
-      vi.mocked(storage.cloneChat).mockResolvedValue(cloned);
-      const result = await server.handleRequest('cloneChat', { chatId: 'source' });
-      expect(result).toEqual({ newChatId: 'cloned' });
-      expect(storage.cloneChat).toHaveBeenCalledWith('source', 'p1', undefined, undefined);
-    });
+    it('cloneChat refuses CHAT_BUSY only while a chat with agy lineage runs, and otherwise forks its agy session', async () => {
+      const real = await makeRealServer();
+      const LINEAGES: Array<[lineage: string, fields: Partial<Chat>, agySession?: string]> = [
+        ['no managed session', {}],
+        // A running claude-agent turn retires no session the clone resumes through
+        ['claude-agent session', { claudeAgentSessionId: 'ca-1' }],
+        ['live agy session', { agySessionId: 'agy-1' }, 'agy-1'],
+        [
+          'pending agy fork',
+          { agyForkFromSessionId: 'agy-0', agyForkFromMessageId: null },
+          'agy-0',
+        ],
+      ];
+      for (const [lineage, fields, agySession] of LINEAGES) {
+        for (const running of [false, true]) {
+          const chatId = `${lineage}, ${running ? 'running' : 'idle'}`;
+          await real.storage.saveChat({
+            ...createTestChat({ id: chatId, projectId: 'p1' }),
+            ...fields,
+          });
+          if (running) startLoop(real.server.registry, chatId);
 
-    it('cloneChat forwards optional anchor + fork message content', async () => {
-      const source = mkChat('source', 'p1');
-      const cloned = mkChat('cloned', 'p1');
-      vi.mocked(storage.getChat).mockResolvedValue(source);
-      vi.mocked(storage.cloneChat).mockResolvedValue(cloned);
-      const result = await server.handleRequest('cloneChat', {
-        chatId: 'source',
-        upToMessageId: 'msg_anchor',
-        forkMessageContent: 'forked text',
-      });
-      expect(result).toEqual({ newChatId: 'cloned' });
-      expect(storage.cloneChat).toHaveBeenCalledWith('source', 'p1', 'msg_anchor', 'forked text');
+          const outcome = await real.server.handleRequest('cloneChat', { chatId }).then(
+            ({ newChatId }) => newChatId,
+            (err: ProtocolError) => err.code
+          );
+
+          // agy only: the running turn may be consuming the fork source and retiring it
+          if (running && agySession) {
+            expect.soft(outcome, chatId).toBe('CHAT_BUSY');
+            const clones = (await real.storage.getChats('p1')).filter(
+              chat => chat.forkedFromChatId === chatId
+            );
+            expect.soft(clones, `${chatId}: refused before copying`).toEqual([]);
+            continue;
+          }
+          const clone = await real.storage.getChat(outcome);
+          expect.soft(clone, chatId).toMatchObject({ projectId: 'p1', forkedFromChatId: chatId });
+          expect.soft(clone?.claudeAgentSessionId, chatId).toBe(fields.claudeAgentSessionId);
+          expect.soft(clone?.agyForkFromSessionId, chatId).toBe(agySession);
+          expect.soft(clone?.agyForkFromMessageId, chatId).toBe(agySession && null);
+          expect.soft(clone, chatId).not.toHaveProperty('agySessionId');
+        }
+      }
     });
 
     it('cloneMinionChat throws MINION_CHAT_NOT_FOUND when the source is missing', async () => {
@@ -665,14 +801,6 @@ describe('GremlinServer', () => {
       const result = await server.handleRequest('listMessages', { chatId: 'c1' });
       expect(storage.getMessages).toHaveBeenCalledWith('c1');
       expect(result).toEqual([]);
-    });
-
-    it("deleteMessageAndAfter recounts a chat's messages after the delete", async () => {
-      vi.mocked(storage.getChat).mockResolvedValue(mkChat('c1', 'p1'));
-      vi.mocked(storage.getMessageCount).mockResolvedValue(3);
-      await server.handleRequest('deleteMessageAndAfter', { chatId: 'c1', messageId: 'm4' });
-      expect(storage.deleteMessageAndAfter).toHaveBeenCalledWith('c1', 'm4');
-      expect(storage.patchChat).toHaveBeenCalledWith('c1', { messageCount: 3 });
     });
 
     it('deleteMessageAndAfter leaves minion chats uncounted', async () => {
@@ -2119,137 +2247,564 @@ describe('GremlinServer', () => {
     });
   });
 
-  describe('agy session GC on delete', () => {
-    it('deleteChat cleans up owned agySessionIds on the chat and its minions after storage delete', async () => {
-      const order: string[] = [];
-      vi.mocked(storage.getChat).mockResolvedValue({
-        ...mkChat('c1', 'p1'),
-        agySessionId: 'agy-chat-1',
-        agyForkFromSessionId: 'agy-should-not-delete',
-      });
-      vi.mocked(storage.getMinionChats).mockResolvedValue([
-        {
-          id: 'm1',
-          parentChatId: 'c1',
-          projectId: 'p1',
-          createdAt: new Date(0),
-          lastModifiedAt: new Date(0),
-          agySessionId: 'agy-minion-1',
-        },
-        {
-          id: 'm2',
-          parentChatId: 'c1',
-          projectId: 'p1',
-          createdAt: new Date(0),
-          lastModifiedAt: new Date(0),
-        },
-      ]);
-      vi.mocked(storage.deleteChat).mockImplementation(async () => {
-        order.push('storage.deleteChat');
-      });
-      vi.mocked(deps.apiService.deleteProviderSession).mockImplementation(async (_t, sid) => {
-        order.push(`gc:${sid}`);
-      });
+  describe('agy lineage through clone, rollback and delete, on real storage', () => {
+    let real: Awaited<ReturnType<typeof makeRealServer>>;
+    let owners: ReturnType<typeof sessionOwners>;
+    /** deleteProviderSession calls, each noting whether the deleted rows were gone by then. */
+    let providerDeletes: Array<{ args: unknown[]; rowsGone: boolean }>;
+    let rowsGone: () => Promise<boolean>;
+    let failingSession: string | undefined;
 
-      await server.handleRequest('deleteChat', { chatId: 'c1' });
+    /**
+     * The rule the delete GC follows: a session goes once no surviving chat or
+     * minion chat names it, live or as a fork source. A chat hangs off its
+     * project, a minion chat off its parent chat or minion.
+     */
+    function sessionOwners() {
+      const rows = new Map<string, { parentId: string; sessions: string[] }>();
+      return {
+        add(id: string, parentId: string, row: Partial<Chat> | Partial<MinionChat>) {
+          const sessions = [row.agySessionId, row.agyForkFromSessionId].filter(
+            (session): session is string => !!session
+          );
+          rows.set(id, { parentId, sessions });
+        },
+        chatsOf: (projectId: string) =>
+          [...rows].filter(([, row]) => row.parentId === projectId).map(([id]) => id),
+        /** Drops the rows and every minion chat under them. */
+        remove(ids: string[]) {
+          const removed = new Set<string>();
+          const visit = (id: string) => {
+            if (removed.has(id) || !rows.has(id)) return;
+            removed.add(id);
+            for (const [childId, row] of rows) if (row.parentId === id) visit(childId);
+          };
+          ids.forEach(visit);
+          const named = new Set([...removed].flatMap(id => rows.get(id)!.sessions));
+          removed.forEach(id => rows.delete(id));
+          const stillNamed = new Set([...rows.values()].flatMap(row => row.sessions));
+          return { named: [...named], freed: [...named].filter(id => !stillNamed.has(id)).sort() };
+        },
+      };
+    }
 
-      expect(order).toEqual(['storage.deleteChat', 'gc:agy-chat-1', 'gc:agy-minion-1']);
-      expect(deps.apiService.deleteProviderSession).not.toHaveBeenCalledWith(
-        'agy',
-        'agy-should-not-delete'
-      );
+    const seedChat = async (
+      id: string,
+      projectId: string,
+      fields: Partial<Chat> = {},
+      messages: Message<unknown>[] = []
+    ) => {
+      for (const message of messages) await real.storage.saveMessage(id, message);
+      await real.storage.saveChat({
+        ...createTestChat({ id, projectId, messageCount: messages.length }),
+        ...fields,
+      });
+      owners.add(id, projectId, fields);
+    };
+    const seedMinion = async (
+      id: string,
+      parentChatId: string,
+      fields: Partial<MinionChat> = {},
+      messages: Message<unknown>[] = []
+    ) => {
+      await real.storage.saveMinionChat({
+        id,
+        parentChatId,
+        projectId: 'p1',
+        createdAt: at(0),
+        lastModifiedAt: at(0),
+        ...fields,
+      });
+      for (const message of messages) await real.storage.saveMinionMessage(id, message);
+      owners.add(id, parentChatId, fields);
+    };
+    // The order freed ids are sorted in
+    const bySession = (x: unknown[], y: unknown[]) => (String(x[1]) < String(y[1]) ? -1 : 1);
+
+    beforeEach(async () => {
+      real = await makeRealServer();
+      owners = sessionOwners();
+      await real.storage.saveProject(createTestProject({ id: 'p1' }));
+      await real.storage.saveProject(createTestProject({ id: 'p2' }));
+      providerDeletes = [];
+      rowsGone = async () => true;
+      failingSession = undefined;
+      vi.mocked(real.deps.apiService.deleteProviderSession).mockImplementation(async (...args) => {
+        providerDeletes.push({ args, rowsGone: await rowsGone() });
+        if (args[1] === failingSession) throw new Error('agy refused the delete');
+      });
     });
 
-    it('deleteProject cleans up agySessionIds across all chats and minion chats', async () => {
-      vi.mocked(storage.getChats).mockResolvedValue([
-        { ...mkChat('c1', 'p1'), agySessionId: 'agy-c1' },
-        { ...mkChat('c2', 'p1'), agyForkFromSessionId: 'agy-fork-only' },
+    it('each delete retires exactly the sessions no surviving chat or minion names', async () => {
+      await seedChat('root', 'p1', { agySessionId: 's-root' }, [
+        human('u1', 1),
+        agyReply('a1', 2, 'turn-1'),
+        human('u2', 3),
+        agyReply('a2', 4, 'turn-2'),
       ]);
-      vi.mocked(storage.getMinionChats).mockImplementation(async parentId =>
-        parentId === 'c2'
-          ? [
-              {
-                id: 'm1',
-                parentChatId: 'c2',
-                projectId: 'p1',
-                createdAt: new Date(0),
-                lastModifiedAt: new Date(0),
-                agySessionId: 'agy-m1',
-              },
-            ]
-          : []
-      );
+      await seedMinion('m-agy', 'root', { agySessionId: 's-minion' }, [
+        human('mu1', 1),
+        agyReply('ma1', 2, 'mturn-1'),
+      ]);
+      await seedMinion('m-nested', 'm-agy', { agyForkFromSessionId: 's-nested' });
+      await seedMinion('m-free', 'root', { agySessionId: 's-free' });
+      await seedMinion('m-plain', 'root');
+      await seedChat('plain', 'p1');
+      await seedChat('std-source', 'p1', { agySessionId: 's-std' });
+      await seedMinion('stand', 'standalone', { agyForkFromSessionId: 's-std' });
+      await seedChat('leaky', 'p1', { agySessionId: 's-leak' });
+      await seedChat('rolled', 'p1', {
+        agyForkFromSessionId: 's-rolled',
+        agyForkFromMessageId: null,
+      });
+      await seedChat('shared', 'p1', { agySessionId: 's-shared' });
+      // A row naming a live session and a fork source: each counts on its own
+      await seedChat('far', 'p2', { agySessionId: 's-far', agyForkFromSessionId: 's-shared' });
+      await seedMinion('far-m', 'far');
+      await seedMinion('far-nested', 'far-m', { agyForkFromSessionId: 's-nested' });
+      await real.storage.saveProject(createTestProject({ id: 'p3' }));
+      await seedChat('p3-chat', 'p3', { agySessionId: 's-p3' });
+      // A chat row already gone, its minion chats left under its id
+      await seedMinion('ghost-m', 'ghost', { agySessionId: 's-ghost' });
+      owners.add('ghost', 'no project', {});
 
-      await server.handleRequest('deleteProject', { projectId: 'p1' });
+      // A running turn may be consuming the very fork a clone would copy
+      startLoop(real.server.registry, 'root');
+      await expect(
+        real.server.handleRequest('cloneChat', { chatId: 'root' })
+      ).rejects.toMatchObject({
+        code: 'CHAT_BUSY',
+      });
+      real.server.registry.end('loop_root', 'complete');
 
-      expect(storage.deleteProject).toHaveBeenCalledWith('p1');
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledTimes(2);
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-c1');
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-m1');
+      const { newChatId: cloneId } = await real.server.handleRequest('cloneChat', {
+        chatId: 'root',
+        upToMessageId: 'u2',
+        forkMessageContent: 'try again',
+      });
+      const clone = await real.storage.getChat(cloneId);
+      expect(clone).toMatchObject({
+        projectId: 'p1',
+        messageCount: 2,
+        agyForkFromSessionId: 's-root',
+        agyForkFromMessageId: 'turn-1',
+        pendingState: { type: 'forkMessage', content: { message: 'try again' } },
+      });
+      expect(clone).not.toHaveProperty('agySessionId');
+      owners.add(cloneId, 'p1', clone!);
+
+      const copied = await real.storage.getMessages(cloneId);
+      expect(copied.map(message => message.content)).toEqual([
+        human('u1', 1).content,
+        agyReply('a1', 2, 'turn-1').content,
+      ]);
+      await real.server.handleRequest('deleteMessageAndAfter', {
+        chatId: cloneId,
+        messageId: copied[1].id,
+      });
+      expect(idsOf(await real.storage.getMessages(cloneId))).toEqual([copied[0].id]);
+      expect((await real.storage.getChat(cloneId))?.messageCount, 'recounted').toBe(1);
+
+      const { newChatId: promotedId } = await real.server.handleRequest('cloneMinionChat', {
+        minionChatId: 'm-agy',
+        targetProjectId: 'p2',
+      });
+      const promoted = await real.storage.getChat(promotedId);
+      expect(promoted).toMatchObject({
+        projectId: 'p2',
+        agyForkFromSessionId: 's-minion',
+        agyForkFromMessageId: 'mturn-1',
+      });
+      owners.add(promotedId, 'p2', promoted!);
+
+      const steps: Array<{
+        label: string;
+        method: 'deleteChat' | 'deleteProject';
+        id: string;
+        fault?: 'stale listing' | 'scan fails' | 'listing fails';
+        failingSession?: string;
+      }> = [
+        { label: 'a chat without agy lineage', method: 'deleteChat', id: 'plain' },
+        {
+          label: 'a chat whose row is gone but not its minions',
+          method: 'deleteChat',
+          id: 'ghost',
+        },
+        { label: 'the source of a clone and a promoted minion', method: 'deleteChat', id: 'root' },
+        {
+          label: 'the clone, last to name its source, still in a lagging chat list',
+          method: 'deleteChat',
+          id: cloneId,
+          fault: 'stale listing',
+        },
+        { label: 'a chat a standalone minion forks', method: 'deleteChat', id: 'std-source' },
+        {
+          label: 'a chat while the scan fails',
+          method: 'deleteChat',
+          id: 'leaky',
+          fault: 'scan fails',
+        },
+        { label: 'a project another project forks', method: 'deleteProject', id: 'p1' },
+        {
+          label: 'a project whose chats cannot be listed',
+          method: 'deleteProject',
+          id: 'p3',
+          fault: 'listing fails',
+        },
+        {
+          label: 'the last project, one provider delete failing',
+          method: 'deleteProject',
+          id: 'p2',
+          failingSession: 's-minion',
+        },
+      ];
+      const scans = vi.spyOn(real.storage, 'getProjects');
+      const listChats = real.storage.getChats.bind(real.storage);
+      const chatLists = vi.spyOn(real.storage, 'getChats');
+      for (const step of steps) {
+        const { label, method, id, fault } = step;
+        const { named, freed } = owners.remove(method === 'deleteChat' ? [id] : owners.chatsOf(id));
+        providerDeletes = [];
+        failingSession = step.failingSession;
+        rowsGone =
+          method === 'deleteChat'
+            ? async () =>
+                !(await real.storage.getChat(id)) &&
+                (await real.storage.getMinionChats(id)).length === 0
+            : async () => !(await real.storage.getProject(id));
+        scans.mockClear();
+        chatLists.mockImplementation(listChats);
+        if (fault === 'scan fails') scans.mockRejectedValueOnce(new Error('storage locked'));
+        if (fault === 'listing fails') chatLists.mockRejectedValueOnce(new Error('storage locked'));
+        if (fault === 'stale listing') {
+          const stale = (await real.storage.getChat(id))!;
+          chatLists.mockImplementation(async projectId =>
+            projectId === stale.projectId
+              ? [...(await listChats(projectId)), stale]
+              : listChats(projectId)
+          );
+        }
+
+        const outcome = await outcomeOf(
+          real.server.handleRequest(
+            method,
+            method === 'deleteChat' ? { chatId: id } : { projectId: id }
+          )
+        );
+
+        expect.soft(outcome, label).toBe('ok');
+        // A failed read keeps every session: one still named must never go,
+        // and a session nobody can find any more only leaks
+        const unreadable = fault === 'scan fails' || fault === 'listing fails';
+        const retired = unreadable ? [] : freed;
+        expect
+          .soft(providerDeletes.map(call => call.args).sort(bySession), `${label}: retired`)
+          .toEqual(retired.map(session => ['agy', session, { force: true }]));
+        expect
+          .soft(
+            providerDeletes.filter(call => !call.rowsGone),
+            `${label}: retired before the delete`
+          )
+          .toEqual([]);
+        expect
+          .soft(scans.mock.calls.length > 0, `${label}: reference scan`)
+          .toBe(named.length > 0 && fault !== 'listing fails');
+        if (method === 'deleteChat') {
+          expect.soft(await real.storage.getChat(id), label).toBeNull();
+          expect.soft(await real.storage.getMinionChats(id), label).toEqual([]);
+        } else {
+          expect.soft(await real.storage.getProject(id), label).toBeNull();
+          expect.soft(await real.storage.getChats(id), label).toEqual([]);
+        }
+      }
     });
 
-    it('swallows provider cleanup errors so delete still succeeds and cleans up remaining sessions', async () => {
-      vi.mocked(storage.getChat).mockResolvedValue({
-        ...mkChat('c1', 'p1'),
-        agySessionId: 'agy-fail',
-      });
-      vi.mocked(storage.getMinionChats).mockResolvedValue([
-        {
-          id: 'm1',
-          parentChatId: 'c1',
-          projectId: 'p1',
-          createdAt: new Date(0),
-          lastModifiedAt: new Date(0),
-          agySessionId: 'agy-ok',
-        },
-      ]);
-      vi.mocked(deps.apiService.deleteProviderSession).mockImplementation(async (_t, sid) => {
-        if (sid === 'agy-fail') throw new Error('disk busy');
-      });
+    it('deleteChat and deleteProject stop the running loops first and retire the session the stopped turn saved', async () => {
+      for (const method of ['deleteChat', 'deleteProject'] as const) {
+        await real.storage.saveProject(createTestProject({ id: 'p1' }));
+        await seedChat('busy', 'p1', {
+          agyForkFromSessionId: 'agy-src',
+          agyForkFromMessageId: null,
+        });
+        providerDeletes = [];
+        const root = startLoop(real.server.registry, 'busy');
+        // A minion call of the chat registers under the same chat id, and unwinds at once
+        const minion = startLoop(real.server.registry, 'busy', 'loop_minion', 'loop_busy');
+        minion.signal.addEventListener('abort', () =>
+          real.server.registry.end('loop_minion', 'aborted')
+        );
+        let rowAtAbort: Chat | null = null;
+        root.signal.addEventListener('abort', () => {
+          void (async () => {
+            rowAtAbort = await real.storage.getChat('busy');
+            // The aborted turn had just forked: the row adopts the fork first
+            await real.storage.patchChat(
+              'busy',
+              { agySessionId: 'agy-forked' },
+              { unset: ['agyForkFromSessionId', 'agyForkFromMessageId'] }
+            );
+            real.server.registry.end('loop_busy', 'aborted');
+          })();
+        });
 
-      await expect(server.handleRequest('deleteChat', { chatId: 'c1' })).resolves.toEqual({
-        ok: true,
-      });
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-fail');
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith('agy', 'agy-ok');
+        await real.server.handleRequest(
+          method,
+          method === 'deleteChat' ? { chatId: 'busy' } : { projectId: 'p1' }
+        );
+
+        expect.soft(rowAtAbort, `${method}: stopped before the delete`).toMatchObject({
+          agyForkFromSessionId: 'agy-src',
+        });
+        expect.soft(minion.signal.aborted, `${method}: minion call stopped`).toBe(true);
+        // force: a turn still holding the session is killed with it
+        expect
+          .soft(
+            providerDeletes.map(call => call.args),
+            method
+          )
+          .toEqual([['agy', 'agy-forked', { force: true }]]);
+        expect.soft(await real.storage.getChat('busy'), method).toBeNull();
+      }
+    });
+  });
+
+  describe('minion rollback on real storage', () => {
+    // Each test seeds the whole minion chat again, so one server serves them all
+    let real: Awaited<ReturnType<typeof makeRealServer>>;
+    beforeAll(async () => {
+      real = await makeRealServer();
     });
 
-    it('spares agy sessions still referenced by a surviving sibling chat agyForkFromSessionId', async () => {
-      vi.mocked(storage.getChat).mockResolvedValue({
-        ...mkChat('c1', 'p1'),
-        agySessionId: 'agy-parent-1',
-      });
-      vi.mocked(storage.getMinionChats).mockResolvedValue([
-        {
-          id: 'm1',
-          parentChatId: 'c1',
-          projectId: 'p1',
-          createdAt: new Date(0),
-          lastModifiedAt: new Date(0),
-          agySessionId: 'agy-minion-promoted',
-        },
-        {
-          id: 'm2',
-          parentChatId: 'c1',
-          projectId: 'p1',
-          createdAt: new Date(0),
-          lastModifiedAt: new Date(0),
-          agySessionId: 'agy-minion-orphan',
-        },
-      ]);
-      vi.mocked(storage.getChats).mockResolvedValue([
-        { ...mkChat('c1', 'p1'), agySessionId: 'agy-parent-1' },
-        { ...mkChat('c-clone', 'p1'), agyForkFromSessionId: 'agy-parent-1' },
-        { ...mkChat('c-promoted', 'p1'), agyForkFromSessionId: 'agy-minion-promoted' },
-      ]);
+    type MinionTurn = {
+      id: string;
+      kind: 'ask' | 'toolResult' | 'legacy' | 'reply' | 'failed';
+      session?: string;
+    };
+    /**
+     * One history for every provider: a reply from before replies were
+     * stamped, finished replies around a failed one, and a user turn that
+     * hands back tool results.
+     */
+    const MINION_HISTORY: MinionTurn[] = [
+      { id: 'u1', kind: 'ask' },
+      { id: 'a1', kind: 'legacy' },
+      { id: 'u2', kind: 'ask' },
+      { id: 'a2', kind: 'reply', session: 'old' },
+      { id: 'u3', kind: 'ask' },
+      { id: 'a3', kind: 'failed', session: 'live' },
+      { id: 'u4', kind: 'toolResult' },
+      { id: 'a4', kind: 'reply', session: 'live' },
+    ];
+    /** Where a savepoint moved off a deleted message may land. */
+    const ENDS_RUN = new Set<MinionTurn['kind']>(['legacy', 'reply', 'toolResult']);
 
-      await server.handleRequest('deleteChat', { chatId: 'c1' });
-
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledTimes(1);
-      expect(deps.apiService.deleteProviderSession).toHaveBeenCalledWith(
-        'agy',
-        'agy-minion-orphan'
+    interface MinionProvider {
+      name: string;
+      modelFamily: APIType;
+      row: Partial<MinionChat>;
+      /** Metadata on a stamped reply, finished or failed. */
+      stamp: (turn: MinionTurn) => Message<unknown>['metadata'];
+      /** Lineage fields after a rewind whose last kept finished stamped reply is `anchor`. */
+      rewound: (anchor: MinionTurn | undefined) => Partial<MinionChat>;
+      /** Refuses a cut that keeps a pre-stamp reply after the last anchor. */
+      refusesBehindLegacy: boolean;
+    }
+    // The managed-loop providers share the rules. They differ in where the
+    // next turn continues (claude-agent resumes the anchor in the session
+    // that wrote it, agy forks the row's session after it) and in that agy
+    // can't continue past a reply it never stamped.
+    const MINION_PROVIDERS: MinionProvider[] = [
+      {
+        name: 'claude-agent',
+        modelFamily: 'claude-agent',
+        row: { claudeAgentSessionId: 'ca-live', claudeAgentResumeAt: 'stale' },
+        stamp: turn => ({
+          claudeAgentMessageUuid: `uuid-${turn.id}`,
+          claudeAgentSessionId: `ca-${turn.session}`,
+        }),
+        rewound: anchor =>
+          anchor
+            ? {
+                claudeAgentResumeAt: `uuid-${anchor.id}`,
+                claudeAgentSessionId: `ca-${anchor.session}`,
+              }
+            : {},
+        refusesBehindLegacy: false,
+      },
+      {
+        name: 'agy',
+        modelFamily: 'agy',
+        row: { agySessionId: 'agy-live' },
+        stamp: turn => ({ agyMessageId: `turn-${turn.id}` }),
+        // A pending fork keeps its source and moves only the fork point
+        rewound: anchor => ({
+          agyForkFromSessionId: 'agy-live',
+          agyForkFromMessageId: anchor ? `turn-${anchor.id}` : null,
+        }),
+        refusesBehindLegacy: true,
+      },
+      {
+        name: 'agy without a session',
+        modelFamily: 'agy',
+        row: {},
+        stamp: turn => ({ agyMessageId: `turn-${turn.id}` }),
+        rewound: () => ({}),
+        refusesBehindLegacy: false,
+      },
+      {
+        name: 'API-provider',
+        modelFamily: 'anthropic',
+        row: {},
+        stamp: () => undefined,
+        rewound: () => ({}),
+        refusesBehindLegacy: false,
+      },
+    ];
+    const LINEAGE_FIELDS = [
+      'claudeAgentSessionId',
+      'claudeAgentResumeAt',
+      'agySessionId',
+      'agyForkFromSessionId',
+      'agyForkFromMessageId',
+      'savepoint',
+    ] as const;
+    const lineageOf = (row: MinionChat | null) =>
+      Object.fromEntries(
+        LINEAGE_FIELDS.filter(key => row && key in row).map(key => [key, row![key]])
       );
+
+    const minionMessage = (
+      provider: MinionProvider,
+      turn: MinionTurn,
+      minute: number
+    ): Message<unknown> => {
+      if (turn.kind === 'ask') return human(turn.id, minute);
+      if (turn.kind === 'toolResult') {
+        return {
+          ...human(turn.id, minute),
+          content: {
+            type: 'text',
+            content: '',
+            toolResults: [{ type: 'tool_result', tool_use_id: `tool-${turn.id}`, content: 'done' }],
+          },
+        };
+      }
+      return {
+        id: turn.id,
+        role: 'assistant',
+        content: {
+          type: 'text',
+          content: `answer ${turn.id}`,
+          modelFamily: provider.modelFamily,
+          stopReason: turn.kind === 'failed' ? 'error' : 'end_turn',
+        },
+        timestamp: at(minute),
+        metadata: turn.kind === 'legacy' ? undefined : provider.stamp(turn),
+      };
+    };
+    const seedMinionChat = async (provider: MinionProvider, fields: Partial<MinionChat> = {}) => {
+      await real.storage.saveMinionChat({
+        id: 'mc',
+        parentChatId: 'parent',
+        projectId: 'p1',
+        createdAt: at(0),
+        lastModifiedAt: at(0),
+        ...provider.row,
+        ...fields,
+      });
+      for (const [i, turn] of MINION_HISTORY.entries()) {
+        await real.storage.saveMinionMessage('mc', minionMessage(provider, turn, i + 1));
+      }
+    };
+    const minionIds = async () => idsOf(await real.storage.getMinionMessages('mc'));
+    const rollBack = (messageId: string) =>
+      outcomeOf(real.server.handleRequest('deleteMessageAndAfter', { chatId: 'mc', messageId }));
+    /** Probes the minion hold without keeping it. */
+    const holdIsFree = () => {
+      const free = real.server.registry.acquireMinionChat('mc');
+      if (free) real.server.registry.releaseMinionChat('mc');
+      return free;
+    };
+
+    it.each(MINION_PROVIDERS)(
+      '$name: rewinds a minion to its last finished stamped reply, one message at a time',
+      async provider => {
+        await seedMinionChat(provider, { savepoint: 'a4' });
+        const rowWrites = vi.spyOn(real.storage, 'patchMinionChat');
+        let expected: Record<string, unknown> = { ...provider.row, savepoint: 'a4' };
+        let remaining = MINION_HISTORY.map(turn => turn.id);
+
+        for (let cut = MINION_HISTORY.length - 1; cut >= 0; cut--) {
+          const label = `${provider.name}: roll back to before ${MINION_HISTORY[cut].id}`;
+          const kept = MINION_HISTORY.slice(0, cut);
+          const anchorIndex = kept.findLastIndex(turn => turn.kind === 'reply');
+          const refused =
+            provider.refusesBehindLegacy &&
+            kept.slice(anchorIndex + 1).some(turn => turn.kind === 'legacy');
+          const before = expected;
+          if (!refused) {
+            const savepoint = remaining.slice(cut).includes(String(expected.savepoint))
+              ? (kept.findLast(turn => ENDS_RUN.has(turn.kind))?.id ?? SAVEPOINT_START)
+              : expected.savepoint;
+            expected = { ...provider.rewound(kept[anchorIndex]), savepoint };
+            remaining = kept.map(turn => turn.id);
+          }
+          rowWrites.mockClear();
+
+          expect
+            .soft(await rollBack(MINION_HISTORY[cut].id), label)
+            .toBe(refused ? 'INVALID_PARAMS' : 'ok');
+          expect.soft(await minionIds(), label).toEqual(remaining);
+          expect.soft(lineageOf(await real.storage.getMinionChat('mc')), label).toEqual(expected);
+          // One row write to repoint a managed session or move the savepoint;
+          // none when there is neither
+          const repoints = Object.keys(before).some(key => key !== 'savepoint');
+          const writes = !refused && (repoints || expected.savepoint !== before.savepoint);
+          expect.soft(rowWrites.mock.calls.length, `${label}: row writes`).toBe(writes ? 1 : 0);
+        }
+        rowWrites.mockRestore();
+        expect(holdIsFree(), 'hold released').toBe(true);
+      }
+    );
+
+    it('edits a minion only while idle, trims before rewinding, and gives the hold back', async () => {
+      await seedMinionChat(MINION_PROVIDERS[1]);
+      const deleteOne = (messageId: string) =>
+        outcomeOf(
+          real.server.handleRequest('deleteSingleMessage', { messageId, minionChatId: 'mc' })
+        );
+      const everyId = MINION_HISTORY.map(turn => turn.id);
+
+      // The parent chat's loop may call the minion; its whole-row saves would undo an edit
+      startLoop(real.server.registry, 'parent');
+      expect.soft(await rollBack('u3'), 'parent chat running').toBe('CHAT_BUSY');
+      expect.soft(await deleteOne('a4'), 'parent chat running').toBe('CHAT_BUSY');
+      real.server.registry.end('loop_parent', 'complete');
+
+      expect(real.server.registry.acquireMinionChat('mc')).toBe(true);
+      expect.soft(await rollBack('u3'), 'a minion call holds it').toBe('CHAT_BUSY');
+      expect.soft(await deleteOne('a4'), 'a minion call holds it').toBe('CHAT_BUSY');
+      real.server.registry.releaseMinionChat('mc');
+      expect(await minionIds()).toEqual(everyId);
+
+      expect(await deleteOne('a4')).toBe('ok');
+      expect(await rollBack('not-in-this-chat')).toBe('ok');
+      expect(await minionIds()).toEqual(everyId.slice(0, -1));
+
+      // A rewind write that never lands leaves agy holding the dropped turns,
+      // never a fork point with kept turns after it
+      let heldWhileWriting: boolean | undefined;
+      vi.spyOn(real.storage, 'patchMinionChat').mockImplementationOnce(async () => {
+        heldWhileWriting = !holdIsFree();
+        throw new Error('disk full');
+      });
+      expect(await rollBack('u3')).toBe('disk full');
+      expect(heldWhileWriting, 'no minion call can start mid-edit').toBe(true);
+      expect(await minionIds()).toEqual(['u1', 'a1', 'u2', 'a2']);
+      expect(lineageOf(await real.storage.getMinionChat('mc'))).toEqual({
+        agySessionId: 'agy-live',
+      });
+      expect(holdIsFree(), 'hold released').toBe(true);
     });
   });
 });

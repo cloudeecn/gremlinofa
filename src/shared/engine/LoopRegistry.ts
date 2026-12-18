@@ -134,6 +134,9 @@ export class LoopRegistry {
    */
   private readonly streamingGroupsByChat = new Map<string, RenderingBlockGroup[]>();
 
+  /** Resolvers for `whenEnded`, settled by `end()`. */
+  private readonly endWaiters = new Map<LoopId, Array<() => void>>();
+
   /**
    * Register a new running loop. The caller owns the `AbortController`; the
    * registry just keeps a reference for `abort()` to fire on demand.
@@ -170,6 +173,33 @@ export class LoopRegistry {
     if (!this.entries.has(loopId)) return;
     this.entries.delete(loopId);
     this.broadcast({ type: 'ended', loopId, status });
+    const waiters = this.endWaiters.get(loopId);
+    this.endWaiters.delete(loopId);
+    waiters?.forEach(resolve => resolve());
+  }
+
+  /**
+   * Resolves once `end()` removes the loop, at once when it isn't registered.
+   * `timeoutMs` bounds the wait for a loop that doesn't unwind (resolves
+   * `false` then; `true` when the loop ended).
+   */
+  whenEnded(loopId: LoopId, timeoutMs: number): Promise<boolean> {
+    if (!this.entries.has(loopId)) return Promise.resolve(true);
+    return new Promise(resolve => {
+      const onEnd = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      const timer = setTimeout(() => {
+        const remaining = (this.endWaiters.get(loopId) ?? []).filter(w => w !== onEnd);
+        if (remaining.length > 0) this.endWaiters.set(loopId, remaining);
+        else this.endWaiters.delete(loopId);
+        resolve(false);
+      }, timeoutMs);
+      const waiters = this.endWaiters.get(loopId) ?? [];
+      waiters.push(onEnd);
+      this.endWaiters.set(loopId, waiters);
+    });
   }
 
   /**

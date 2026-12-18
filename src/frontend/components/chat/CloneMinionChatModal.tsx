@@ -103,10 +103,10 @@ export default function CloneMinionChatModal({
             </div>
           )}
 
-          {minionChat?.agySessionId && (
+          {(minionChat?.agySessionId || minionChat?.agyForkFromSessionId) && (
             <div className="rounded-lg border border-yellow-200 bg-yellow-50 px-3 py-2 text-sm text-yellow-800">
               This minion runs on agy. The clone forks off its session on the first message
-              (requires <code className="font-mono">agy</code> 1.5.23+ in server mode), and both
+              (requires <code className="font-mono">agy</code> 1.5.28+ in server mode), and both
               keep their own history from there.
             </div>
           )}

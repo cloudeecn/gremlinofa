@@ -18,9 +18,14 @@ import { RemoteVfsAdapter } from '../shared/services/vfs/RemoteVfsAdapter';
 import { ClaudeAgentClient } from './claudeAgentClient';
 import { AgyClient } from './agyClient';
 import { installLogTimestamps } from './installLogTimestamps';
+import { JsEngineManager } from './jsHost/JsEngineManager';
+import { secretPathsFromConfig } from './jsHost/jail/separateUid';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 // Stamp every server log with an ISO timestamp before anything logs — lets
 // interleaved request/turn lines be correlated. Server-only; worker untouched.
@@ -126,6 +131,68 @@ server.setBootstrapServerClientFactories({
   agy: () => agyClient,
 });
 
+// Server-only: the javascript tool's V8 engines. Code runs in child
+// processes (the engine host bundle next to this file), one per mode and
+// project scope. `isolated-vm` and `koffi` are optional dependencies, so a
+// missing one only makes the modes that need it unsupported. Both are only
+// located here, never loaded: the engine host and the jail launcher load
+// them. The worker never registers a runtime.
+function resolveOptional(specifier: string): string | null {
+  try {
+    return createRequire(import.meta.url).resolve(specifier);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The empty dir the jail builds its namespace root on: `JS_JAIL_ROOT`, or
+ * `jail-root` next to `jshost/`. Created when missing; anything else wrong
+ * with it turns the namespace layer off, with the probe saying why.
+ */
+function jailStagingDir(serverDir: string): string {
+  const dir = config.jsJailRoot ?? path.join(serverDir, 'jail-root');
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o755 });
+  } catch (error) {
+    console.debug('[server] jail staging dir not created:', dir, error);
+  }
+  return dir;
+}
+
+const serverDir = path.dirname(fileURLToPath(import.meta.url));
+const jsEngines = new JsEngineManager({
+  hostBundlePath: path.join(serverDir, 'jshost', 'host.js'),
+  launcherPath: path.join(serverDir, 'jshost', 'launcher.js'),
+  tracerPath: path.join(serverDir, 'jshost', 'tracer.js'),
+  ivmEntryPath: resolveOptional('isolated-vm'),
+  koffiEntryPath: resolveOptional('koffi'),
+  memoryLimitMb: config.jsV8MemoryMb,
+  jail: {
+    stagingDir: jailStagingDir(serverDir),
+    memoryMb: config.jsJailMemoryMb,
+    cpus: config.jsJailCpus,
+    uid: config.jsJailUid,
+    gid: config.jsJailGid,
+    secretPaths: secretPathsFromConfig(config, { envFile: loadedEnvFile, homeDir: os.homedir() }),
+  },
+});
+server.setBootstrapJsEngineRuntime(jsEngines);
+// Background probe: the settings UI reads the cached answer later
+void jsEngines.getSupport().then(
+  support => {
+    for (const [mode, answer] of Object.entries(support)) {
+      console.debug(
+        '[server] JavaScript engine',
+        mode,
+        answer.supported ? 'supported' : 'unsupported:',
+        answer.reason ?? ''
+      );
+    }
+  },
+  error => console.debug('[server] JavaScript engine probe failed:', error)
+);
+
 // Best-effort: warn at startup if the host `claude` CLI is missing.
 // The SDK fails at first use otherwise, with a less obvious error.
 try {
@@ -191,6 +258,7 @@ async function shutdown(signal: string) {
   await wsTransport.close();
 
   agyClient.dispose();
+  jsEngines.dispose();
 
   process.exit(0);
 }

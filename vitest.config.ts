@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { defineConfig } from 'vitest/config';
+import { BaseSequencer, type TestSpecification } from 'vitest/node';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 const PWA_STUB = path.resolve(ROOT, 'src/test/pwaRegisterStub.ts');
@@ -79,6 +80,21 @@ function classifyTestFiles(): { node: string[]; jsdom: string[] } {
 
 const classified = classifyTestFiles();
 
+// Vitest queues projects by name, so every jsdom file would go before any node
+// file and the slowest files (the V8 engine tests, several seconds each) would
+// start last. Queue the node project first; within a project the base order
+// (slowest first by the last run) stays. Projects stay contiguous because a
+// shared worker is only kept when the next queued file is of its project.
+class NodeProjectFirstSequencer extends BaseSequencer {
+  async sort(files: TestSpecification[]): Promise<TestSpecification[]> {
+    const sorted = await super.sort(files);
+    return [
+      ...sorted.filter(spec => spec.project.name === 'node'),
+      ...sorted.filter(spec => spec.project.name !== 'node'),
+    ];
+  }
+}
+
 // Cap worker threads at 6 on hybrid/high-core CPUs: each worker loads jsdom +
 // React/RTL or Node SDKs once, so 6 workers maximizes P-core turbo + L3 cache
 // hit rate while avoiding duplicate module evaluation and thermal throttling.
@@ -106,6 +122,7 @@ export default defineConfig({
   test: {
     pool: 'threads',
     maxWorkers,
+    sequence: { sequencer: NodeProjectFirstSequencer },
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json', 'html'],

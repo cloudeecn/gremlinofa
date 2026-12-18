@@ -1633,6 +1633,7 @@ export async function* runAgenticLoop(
     // minions show up as indented rows under the parent in the sidebar
     // Running Loops section.
     loopRegistry: options.deps.loopRegistry,
+    jsEngines: options.deps.jsEngines,
   };
 
   // Copy to avoid mutating caller's array (React state safety)

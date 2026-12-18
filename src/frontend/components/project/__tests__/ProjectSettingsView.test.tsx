@@ -74,7 +74,7 @@ vi.mock('../../../client', () => ({
       {
         name: 'javascript',
         displayName: 'JavaScript Execution',
-        displaySubtitle: 'Execute code in a secure sandbox in your browser',
+        displaySubtitle: 'Run JavaScript: QuickJS anywhere, V8 engines in server mode',
         optionDefinitions: [
           {
             id: 'loadLib',

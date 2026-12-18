@@ -3167,6 +3167,7 @@ async function* executeMinionInner(
       apiService: context.apiService,
       toolRegistry: context.toolRegistry,
       loopRegistry: context.loopRegistry,
+      jsEngines: context.jsEngines,
     },
     claudeAgentSessionId: minionChat.claudeAgentSessionId,
     claudeAgentResumeAt: minionChat.claudeAgentResumeAt,

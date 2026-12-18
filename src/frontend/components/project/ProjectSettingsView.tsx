@@ -9,12 +9,17 @@ import type {
   APIType,
   GptCacheTtl,
   ModelReference,
+  SelectChoice,
+  SelectToolOption,
   ToolGroupInfo,
+  ToolOptionDefinition,
+  ToolOptions,
   ToolOptionValue,
   Verbosity,
 } from '../../../shared/protocol/types';
 import type { ToolInventoryEntry } from '../../../shared/protocol/protocol';
 import {
+  acceptedOptionId,
   isBooleanOption,
   isNumberOption,
   isTextOption,
@@ -43,6 +48,9 @@ import {
   projectSettingsReducer,
   type ProjectSettingsForm,
 } from './projectSettingsForm';
+import { recordFor, recordsAcceptance, reviewRecord } from './capabilitySupport';
+import { useCapabilitySupport } from './useCapabilitySupport';
+import SelectChoiceDetails from './SelectChoiceDetails';
 
 interface ProjectSettingsViewProps {
   projectId: string;
@@ -51,6 +59,52 @@ interface ProjectSettingsViewProps {
 
 const TOOL_TEXT_INPUT_CLASS =
   'w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none';
+
+/** `visibleWhen`: the option shows only while a sibling option has the given value(s). */
+function isOptionVisible(
+  definitions: readonly ToolOptionDefinition[],
+  opt: ToolOptionDefinition,
+  options: ToolOptions | undefined
+): boolean {
+  if (!opt.visibleWhen) return true;
+  const { optionId, value } = opt.visibleWhen;
+  const siblingDef = definitions.find(o => o.id === optionId);
+  const siblingDefault = siblingDef && 'default' in siblingDef ? siblingDef.default : undefined;
+  const current = options?.[optionId] ?? siblingDefault;
+  return Array.isArray(value)
+    ? (value as ReadonlyArray<unknown>).includes(current)
+    : current === value;
+}
+
+function hasCapabilityChoice(opt: SelectToolOption): boolean {
+  return opt.choices.some(choice => choice.capability);
+}
+
+/** A capability pick made before its support loaded; it records once the support shows. */
+interface WaitingPick {
+  toolName: string;
+  optionId: string;
+  capability: string;
+  choice: SelectChoice;
+}
+
+const pickKeyOf = (toolName: string, optionId: string) => `${toolName}\n${optionId}`;
+
+/** Capabilities named by the select options on screen: their tool is on and they're visible. */
+function capabilitiesOnScreen(
+  tools: readonly ToolInventoryEntry[],
+  form: ProjectSettingsForm
+): string[] {
+  return tools.flatMap(tool => {
+    if (!form.enabledTools.includes(tool.name)) return [];
+    const definitions = tool.optionDefinitions ?? [];
+    return definitions.flatMap(opt =>
+      isSelectOption(opt) && isOptionVisible(definitions, opt, form.toolOptions[tool.name])
+        ? opt.choices.flatMap(choice => (choice.capability ? [choice.capability] : []))
+        : []
+    );
+  });
+}
 
 export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectSettingsViewProps) {
   const navigate = useNavigate();
@@ -104,6 +158,13 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
   } | null>(null);
 
   const availableTools = useToolInventory();
+  const capabilitySupport = useCapabilitySupport(
+    form ? capabilitiesOnScreen(availableTools, form) : []
+  );
+  // At most one per select: a later pick on it replaces or settles it.
+  const [waitingPicks, setWaitingPicks] = useState<ReadonlyMap<string, WaitingPick>>(
+    () => new Map()
+  );
 
   if (!project || !form) return null;
 
@@ -149,6 +210,127 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
 
   const setToolOptionValue = (toolName: string, optionId: string, value: ToolOptionValue) =>
     dispatch({ type: 'setToolOption', toolName, optionId, value });
+
+  const selectedValueOf = (toolName: string, opt: SelectToolOption): string => {
+    const raw = getToolOptionValue(toolName, opt.id, opt.default);
+    return typeof raw === 'string' ? raw : opt.default;
+  };
+
+  /** Write or remove the accepted record of select option `optionId`. */
+  const writeRecord = (toolName: string, optionId: string, record: string | null) => {
+    const recordId = acceptedOptionId(optionId);
+    if (record) setToolOptionValue(toolName, recordId, record);
+    else dispatch({ type: 'removeToolOption', toolName, optionId: recordId });
+  };
+
+  const stopWaiting = (pickKey: string) =>
+    setWaitingPicks(prev => {
+      if (!prev.has(pickKey)) return prev;
+      const next = new Map(prev);
+      next.delete(pickKey);
+      return next;
+    });
+
+  // A waiting pick records once its support shows, whichever fetch brought it
+  // (the first one, or a Retry after a failure). Adjusting state while
+  // rendering, like the seed above.
+  const loadedSupports = capabilitySupport.supports;
+  if (loadedSupports) {
+    const settled = [...waitingPicks].filter(([, pick]) => loadedSupports[pick.capability]);
+    if (settled.length > 0) {
+      for (const [, pick] of settled) {
+        writeRecord(
+          pick.toolName,
+          pick.optionId,
+          recordFor(pick.choice, loadedSupports[pick.capability])
+        );
+      }
+      setWaitingPicks(prev => {
+        const next = new Map(prev);
+        for (const [pickKey] of settled) next.delete(pickKey);
+        return next;
+      });
+    }
+  }
+
+  const selectShows = (toolName: string, optionId: string): boolean => {
+    if (!isToolEnabled(toolName)) return false;
+    const definitions = availableTools.find(t => t.name === toolName)?.optionDefinitions ?? [];
+    const opt = definitions.find(o => o.id === optionId);
+    return !!opt && isOptionVisible(definitions, opt, form.toolOptions[toolName]);
+  };
+  // Saving now would drop a pick's record. A pick whose select is hidden (its
+  // tool turned off) doesn't hold Save; it still records if support arrives.
+  const saveWaits = [...waitingPicks.values()].some(pick =>
+    selectShows(pick.toolName, pick.optionId)
+  );
+
+  /**
+   * Set a select option. A select with capability choices also keeps the
+   * user's acceptance under `<optionId>Accepted`: a capability choice records
+   * the support on screen (fetched first when there's none yet, with Save
+   * waiting for it), any other choice drops the record. Only picks and Accept
+   * write it.
+   */
+  const pickSelectChoice = (toolName: string, opt: SelectToolOption, choice: SelectChoice) => {
+    const pickKey = pickKeyOf(toolName, opt.id);
+    const { capability } = choice;
+    const records = hasCapabilityChoice(opt);
+    const support = capability ? capabilitySupport.supports?.[capability] : undefined;
+    // Re-picking the selected choice before support shows replaces nothing
+    // stale, so its record stays (and a pick already waiting keeps waiting).
+    const reselected = choice.value === selectedValueOf(toolName, opt);
+    if (records && recordsAcceptance(choice) && !support && reselected) return;
+
+    setToolOptionValue(toolName, opt.id, choice.value);
+    if (!records) return;
+    if (!capability || !recordsAcceptance(choice)) {
+      writeRecord(toolName, opt.id, null);
+      stopWaiting(pickKey);
+      return;
+    }
+    if (support) {
+      writeRecord(toolName, opt.id, recordFor(choice, support));
+      stopWaiting(pickKey);
+      return;
+    }
+    // Nothing accepted until the support arrives and shows.
+    writeRecord(toolName, opt.id, null);
+    setWaitingPicks(prev =>
+      new Map(prev).set(pickKey, { toolName, optionId: opt.id, capability, choice })
+    );
+    // Starts a fetch when none runs (after a failed one); a failure shows
+    // under the select with Retry, and the pick keeps waiting.
+    capabilitySupport.ensure().catch(() => {});
+  };
+
+  const renderChoiceDetails = (toolName: string, opt: SelectToolOption, choice: SelectChoice) => {
+    const { capability } = choice;
+    if (!capability) return <SelectChoiceDetails choice={choice} />;
+    const support = capabilitySupport.supports?.[capability];
+    const recordId = acceptedOptionId(opt.id);
+    const review = support
+      ? reviewRecord(choice, form.toolOptions[toolName]?.[recordId], support)
+      : null;
+    return (
+      <SelectChoiceDetails
+        choice={choice}
+        capability={{
+          status: capabilitySupport.status,
+          support,
+          error: capabilitySupport.error,
+          review,
+          pickWaiting: waitingPicks.has(pickKeyOf(toolName, opt.id)),
+          onRecheck: capabilitySupport.recheck,
+          onRetry: capabilitySupport.retry,
+          onAccept: () => {
+            const record = support ? recordFor(choice, support) : null;
+            if (record) setToolOptionValue(toolName, recordId, record);
+          },
+        }}
+      />
+    );
+  };
 
   const getModelDisplayText = (modelRef: ModelReference | undefined): string => {
     if (!modelRef) return 'Not configured';
@@ -242,21 +424,8 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
       {isToolEnabled(tool.name) && tool.optionDefinitions && tool.optionDefinitions.length > 0 && (
         <div className="mt-2 ml-4 space-y-3 border-l-2 border-gray-200 pl-4">
           {tool.optionDefinitions.map(opt => {
-            // visibleWhen: skip if sibling option doesn't match
-            if (opt.visibleWhen) {
-              const { optionId, value } = opt.visibleWhen;
-              const siblingDef = tool.optionDefinitions?.find(o => o.id === optionId);
-              const siblingDefault =
-                siblingDef && 'default' in siblingDef ? siblingDef.default : undefined;
-              const current = getToolOptionValue(
-                tool.name,
-                optionId,
-                siblingDefault as ToolOptionValue
-              );
-              const matches = Array.isArray(value)
-                ? (value as ReadonlyArray<unknown>).includes(current)
-                : current === value;
-              if (!matches) return null;
+            if (!isOptionVisible(tool.optionDefinitions ?? [], opt, form.toolOptions[tool.name])) {
+              return null;
             }
 
             // Boolean option - checkbox
@@ -285,8 +454,8 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
 
             // Select option - segmented button group
             if (isSelectOption(opt)) {
-              const raw = getToolOptionValue(tool.name, opt.id, opt.default);
-              const selectedValue = typeof raw === 'string' ? raw : opt.default;
+              const selectedValue = selectedValueOf(tool.name, opt);
+              const selectedChoice = opt.choices.find(choice => choice.value === selectedValue);
               return (
                 <div key={opt.id}>
                   <div className="mb-1">
@@ -298,7 +467,8 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                       <button
                         key={choice.value}
                         type="button"
-                        onClick={() => setToolOptionValue(tool.name, opt.id, choice.value)}
+                        aria-pressed={selectedValue === choice.value}
+                        onClick={() => pickSelectChoice(tool.name, opt, choice)}
                         className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                           selectedValue === choice.value
                             ? 'border-blue-500 bg-blue-50 text-blue-700'
@@ -309,6 +479,7 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                       </button>
                     ))}
                   </div>
+                  {selectedChoice && renderChoiceDetails(tool.name, opt, selectedChoice)}
                 </div>
               );
             }
@@ -1646,10 +1817,11 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
           </button>
           <button
             onClick={handleSave}
-            disabled={isSaving}
+            disabled={isSaving || saveWaits}
+            title={saveWaits ? 'Waiting for support to record a pick' : undefined}
             className="flex flex-1 items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-3 font-semibold text-white transition-colors hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-400"
           >
-            {isSaving && <Spinner size={16} colorClass="border-white" />}
+            {(isSaving || saveWaits) && <Spinner size={16} colorClass="border-white" />}
             Save
           </button>
         </div>

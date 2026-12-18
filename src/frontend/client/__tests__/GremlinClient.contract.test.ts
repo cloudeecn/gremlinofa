@@ -387,6 +387,21 @@ describe('GremlinClient (in-process contract)', () => {
     });
   });
 
+  describe('javascript engines', () => {
+    it('getJsEngineSupport reports every V8 mode as server-mode-only without a runtime', async () => {
+      const support = await client.getJsEngineSupport(true);
+      expect(Object.keys(support)).toEqual(['v8-jail', 'v8-isolate', 'v8-unsandboxed']);
+      for (const entry of Object.values(support)) {
+        expect(entry).toEqual({
+          supported: false,
+          reason: 'Runs only in server mode, since the browser has no Node to host it.',
+          fix: ['Run the GremlinOFA server.'],
+          layers: [],
+        });
+      }
+    });
+  });
+
   describe('storage / data', () => {
     it('getStorageQuota returns the storage value', async () => {
       const quota = await client.getStorageQuota();

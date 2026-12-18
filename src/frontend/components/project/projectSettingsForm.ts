@@ -171,7 +171,8 @@ type FormAction =
       enabled: boolean;
       optionDefinitions?: ToolOptionDefinition[];
     }
-  | { type: 'setToolOption'; toolName: string; optionId: string; value: ToolOptionValue };
+  | { type: 'setToolOption'; toolName: string; optionId: string; value: ToolOptionValue }
+  | { type: 'removeToolOption'; toolName: string; optionId: string };
 
 /** `seed` replaces the form with a newly arrived project instance. */
 export type ProjectSettingsAction = { type: 'seed'; project: Project | null } | FormAction;
@@ -212,6 +213,13 @@ function updateForm(form: ProjectSettingsForm, action: FormAction): ProjectSetti
           [toolName]: { ...form.toolOptions[toolName], [optionId]: value },
         },
       };
+    }
+    case 'removeToolOption': {
+      const { toolName, optionId } = action;
+      const options = form.toolOptions[toolName];
+      if (!options || !(optionId in options)) return form;
+      const { [optionId]: _removed, ...rest } = options;
+      return { ...form, toolOptions: { ...form.toolOptions, [toolName]: rest } };
     }
   }
 }

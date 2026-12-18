@@ -120,6 +120,25 @@ describe('projectToForm -> formToProjectPatch', () => {
     expect(Object.keys(formToProjectPatch(form)).sort()).toEqual(Object.keys(form).sort());
   });
 
+  it('carries an accepted engine record through an untouched save', () => {
+    const project: Project = {
+      ...fullProject,
+      toolOptions: {
+        javascript: {
+          engine: 'v8-jail',
+          engineAccepted: 'v8-jail|isolate,seccomp',
+          loadLib: false,
+        },
+      },
+    };
+    const patch = formToProjectPatch(projectToForm(project));
+    expect(patch.toolOptions?.javascript).toEqual({
+      engine: 'v8-jail',
+      engineAccepted: 'v8-jail|isolate,seccomp',
+      loadLib: false,
+    });
+  });
+
   it('clears the remote VFS in server mode', () => {
     const patch = formToProjectPatch(projectToForm(fullProject), { serverMode: true });
     expect(patch.remoteVfsUrl).toBeUndefined();
@@ -247,5 +266,51 @@ describe('projectSettingsReducer', () => {
     });
     expect(next.form?.toolOptions.memory).toEqual({ useSystemPrompt: true, depth: 3 });
     expect(next.form?.toolOptions.javascript).toEqual({ loadLib: false });
+  });
+
+  it('records an engine pick and its accepted layers, and a save carries both', () => {
+    const picked = [
+      { optionId: 'engine', value: 'v8-isolate' },
+      { optionId: 'engineAccepted', value: 'v8-isolate|isolate' },
+    ].reduce(
+      (state, { optionId, value }) =>
+        projectSettingsReducer(state, {
+          type: 'setToolOption',
+          toolName: 'javascript',
+          optionId,
+          value,
+        }),
+      loaded(fullProject)
+    );
+    expect(formToProjectPatch(picked.form!).toolOptions).toEqual({
+      memory: { useSystemPrompt: true },
+      javascript: { loadLib: false, engine: 'v8-isolate', engineAccepted: 'v8-isolate|isolate' },
+    });
+  });
+
+  it('removeToolOption drops one key, so a save no longer carries it', () => {
+    const project: Project = {
+      ...fullProject,
+      toolOptions: { javascript: { engine: 'quickjs', engineAccepted: 'v8-jail|isolate' } },
+    };
+    const next = projectSettingsReducer(loaded(project), {
+      type: 'removeToolOption',
+      toolName: 'javascript',
+      optionId: 'engineAccepted',
+    });
+    expect(formToProjectPatch(next.form!).toolOptions).toEqual({
+      javascript: { engine: 'quickjs' },
+    });
+  });
+
+  it('removeToolOption leaves the form alone when there is nothing to remove', () => {
+    const state = loaded(fullProject);
+    for (const [toolName, optionId] of [
+      ['javascript', 'engineAccepted'],
+      ['grep', 'engineAccepted'],
+    ]) {
+      const next = projectSettingsReducer(state, { type: 'removeToolOption', toolName, optionId });
+      expect(next.form).toBe(state.form);
+    }
   });
 });

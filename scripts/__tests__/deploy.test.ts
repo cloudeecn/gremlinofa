@@ -7,8 +7,10 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -116,6 +118,22 @@ describe('TARGETS', () => {
     const { scripts } = readRepoJson('package.json') as { scripts: Record<string, string> };
     for (const spec of Object.values(TARGETS)) {
       expect(scripts).toHaveProperty([spec.buildScript]);
+    }
+  });
+
+  it('builds the v8-jail pieces into the server dist, which the sync ships whole', () => {
+    const { scripts } = readRepoJson('package.json') as { scripts: Record<string, string> };
+    const build = scripts[TARGETS.server.buildScript];
+    expect(TARGETS.server.distDir).toBe('dist/server');
+    expect(build).toContain('--outfile=dist/server/jshost/host.js');
+    expect(build).toContain('--outfile=dist/server/jshost/launcher.js');
+    expect(build).toContain('--outfile=dist/server/jshost/tracer.js');
+    expect(build).toContain("printf '' > dist/server/jshost/empty-openssl.cnf");
+    // Shipped, so an instance whose /opt is read-only never has to create it
+    expect(build).toContain('mkdir -p dist/server/jail-root');
+    // None of them is kept out of the sync
+    for (const rule of TARGETS.server.protect) {
+      expect(rule).not.toMatch(/jshost|jail-root|openssl/);
     }
   });
 });
@@ -425,6 +443,41 @@ describe.skipIf(!hasRsync)('planned rsync against a real destination', () => {
       }
       expect(readFileSync(path.join(dest, 'index.js'), 'utf8')).toBe('new');
       expect(existsSync(path.join(dest, 'stale.js'))).toBe(false);
+    }
+  );
+
+  it.concurrent(
+    'ships the jail launcher, the startup tracer, the empty OpenSSL config and the empty jail-root',
+    async () => {
+      const scratch = path.join(scratchRoot, 'server-jail');
+      const repoRoot = path.join(scratch, 'repo');
+      const distDir = path.join(repoRoot, 'dist/server');
+      mkdirSync(path.join(distDir, 'jshost'), { recursive: true });
+      mkdirSync(path.join(distDir, 'jail-root'));
+      writeFileSync(path.join(distDir, 'server.js'), 'new');
+      for (const file of ['host.js', 'launcher.js', 'tracer.js', 'package.json']) {
+        writeFileSync(path.join(distDir, 'jshost', file), 'new');
+      }
+      writeFileSync(path.join(distDir, 'jshost', 'empty-openssl.cnf'), '');
+      const dest = path.join(scratch, 'dest');
+      mkdirSync(dest, { recursive: true });
+
+      const { steps } = planDeploy({ server: { dest } }, ['server'], {
+        repoRoot,
+        configPath: path.join(repoRoot, 'deploy.config.json'),
+        build: false,
+        dryRun: false,
+      });
+      for (let run = 0; run < 2; run++) {
+        const rsync = await runRsync(steps[0].argv);
+        expect(rsync.stderr).toBe('');
+        expect(rsync.status).toBe(0);
+        expect(readFileSync(path.join(dest, 'jshost/launcher.js'), 'utf8')).toBe('new');
+        expect(readFileSync(path.join(dest, 'jshost/tracer.js'), 'utf8')).toBe('new');
+        expect(readFileSync(path.join(dest, 'jshost/empty-openssl.cnf'), 'utf8')).toBe('');
+        expect(statSync(path.join(dest, 'jail-root')).isDirectory()).toBe(true);
+        expect(readdirSync(path.join(dest, 'jail-root'))).toEqual([]);
+      }
     }
   );
 

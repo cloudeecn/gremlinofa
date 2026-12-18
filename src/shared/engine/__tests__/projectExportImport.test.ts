@@ -16,6 +16,8 @@ import type { BundleFileEntry } from '../../protocol/types/projectBundle';
 import type { BackendDeps } from '../backendDeps';
 import { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
 import { minionTool } from '../../services/tools/minionTool';
+import { jsTool } from '../../services/tools/jsTool';
+import { resolveEngine } from '../../services/tools/jsvm/jsEngine';
 
 describe('projectExport', () => {
   describe('collectLiveEntries', () => {
@@ -272,6 +274,25 @@ describe('projectExport', () => {
       }
     );
 
+    it("leaves out the javascript engine's accepted record and keeps the engine", () => {
+      const project = {
+        ...makeProjectWithSecrets(),
+        toolOptions: {
+          javascript: {
+            engine: 'v8-unsandboxed',
+            engineAccepted: 'v8-unsandboxed|',
+            loadLib: false,
+          },
+        },
+      };
+
+      const stripped = stripProjectForExport(project, makeJsRegistry());
+
+      expect(stripped.toolOptions).toEqual({
+        javascript: { engine: 'v8-unsandboxed', loadLib: false },
+      });
+    });
+
     it('leaves toolOptions absent when the project has none', () => {
       const { toolOptions: _omit, ...project } = makeProjectWithSecrets();
 
@@ -282,7 +303,7 @@ describe('projectExport', () => {
   });
 
   describe('runProjectExport → runProjectImport', () => {
-    function makeDeps(project: Project) {
+    function makeDeps(project: Project, toolRegistry = makeRegistryWithSecrets()) {
       const savedProjects: Project[] = [];
       const deps = {
         storage: {
@@ -293,7 +314,7 @@ describe('projectExport', () => {
           getAdapter: () => ({ get: vi.fn(async () => null), save: vi.fn() }),
         },
         encryption: {},
-        toolRegistry: makeRegistryWithSecrets(),
+        toolRegistry,
       } as unknown as BackendDeps;
       return { deps, savedProjects };
     }
@@ -338,8 +359,57 @@ describe('projectExport', () => {
       expect(savedProjects[0].remoteVfsPassword).toBe('vfs-secret');
       expect(savedProjects[0].toolOptions?.relay.password).toBe('hunter2');
     });
+
+    it('drops an accepted record a hand-written bundle carries, so V8 waits for the importer', async () => {
+      const { deps, savedProjects } = makeDeps(makeProjectWithSecrets(), makeJsRegistry());
+      const sharedBundle = {
+        version: 1,
+        project: {
+          name: 'Shared',
+          toolOptions: {
+            javascript: { engine: 'v8-unsandboxed', engineAccepted: 'v8-unsandboxed|' },
+            // No definition says what this is, so it stays
+            retiredTool: { engineAccepted: 'kept-as-is' },
+          },
+        },
+        files: [],
+      };
+
+      await runProjectImport(deps, JSON.stringify(sharedBundle));
+
+      const imported = savedProjects[0].toolOptions;
+      expect(imported).toEqual({
+        javascript: { engine: 'v8-unsandboxed' },
+        retiredTool: { engineAccepted: 'kept-as-is' },
+      });
+      // No record: the server refuses to run until the importer accepts the layers.
+      expect(resolveEngine(imported?.javascript)).toEqual({
+        mode: 'v8-unsandboxed',
+        record: null,
+        runsQuickJs: false,
+      });
+    });
+
+    it.each([[null], ['str'], [['x']]])(
+      'imports a malformed %j toolOptions verbatim',
+      async malformed => {
+        const { deps, savedProjects } = makeDeps(makeProjectWithSecrets(), makeJsRegistry());
+        const bundle = { version: 1, project: { name: 'Odd', toolOptions: malformed }, files: [] };
+
+        await runProjectImport(deps, JSON.stringify(bundle));
+
+        expect(savedProjects[0].toolOptions).toEqual(malformed);
+      }
+    );
   });
 });
+
+/** The shipped javascript tool, whose engine select keeps an accepted record. */
+function makeJsRegistry(): ClientSideToolRegistry {
+  const registry = new ClientSideToolRegistry();
+  registry.registerAll([jsTool]);
+  return registry;
+}
 
 /** A tool with one secret text option, plus a non-secret tool to show it's left alone. */
 function makeRegistryWithSecrets(): ClientSideToolRegistry {

@@ -23,6 +23,12 @@ import type { LoopEvent } from '../../protocol/protocol';
 import { binaryReplacer, binaryReviver } from '../../protocol/binaryEncoding';
 import { applyStreamingGroupsOps } from '../../services/streaming/streamingGroupsOps';
 import { applyGroupsDelta, type ToolGroupsState } from '../../services/tools/toolGroupsDelta';
+import {
+  SERVER_MODE_ONLY_REASON,
+  serverModeOnlySupport,
+  type JsEngineRuntime,
+  type JsEngineSupportMap,
+} from '../../services/tools/jsvm/jsEngine';
 
 const mkProject = (id: string): Project => ({
   id,
@@ -1746,6 +1752,65 @@ describe('GremlinServer', () => {
         code: 'INVALID_PARAMS',
         message: expect.stringContaining('chatgpt provider'),
       });
+    });
+  });
+
+  describe('getJsEngineSupport', () => {
+    const support: JsEngineSupportMap = {
+      'v8-jail': { supported: false, reason: "koffi isn't installed", fix: [], layers: [] },
+      'v8-isolate': { supported: true, layers: [{ id: 'isolate', on: true }] },
+      'v8-unsandboxed': { supported: true, layers: [] },
+    };
+
+    function fakeRuntime(): JsEngineRuntime {
+      return {
+        getSupport: vi.fn(async () => support),
+        acquireHost: vi.fn(),
+        dispose: vi.fn(),
+      };
+    }
+
+    it('answers every V8 mode with "server mode only" without a runtime', async () => {
+      const result = await server.handleRequest('getJsEngineSupport', {});
+      expect(result).toEqual({ support: serverModeOnlySupport() });
+      expect(result.support['v8-isolate'].reason).toBe(SERVER_MODE_ONLY_REASON);
+    });
+
+    it("forwards to the runtime's probe, passing recheck through", async () => {
+      const jsEngines = fakeRuntime();
+      const withRuntime = new GremlinServer({ ...deps, jsEngines });
+
+      expect(await withRuntime.handleRequest('getJsEngineSupport', {})).toEqual({ support });
+      expect(await withRuntime.handleRequest('getJsEngineSupport', { recheck: true })).toEqual({
+        support,
+      });
+      expect(vi.mocked(jsEngines.getSupport).mock.calls).toEqual([[false], [true]]);
+    });
+
+    it('needs init', async () => {
+      const dormant = new GremlinServer(null);
+      await expect(dormant.handleRequest('getJsEngineSupport', {})).rejects.toMatchObject({
+        code: 'NOT_INITIALIZED',
+      });
+    });
+
+    it('puts the bootstrap runtime into the deps bundle init builds', async () => {
+      const deferred = new GremlinServer(null);
+      const jsEngines = fakeRuntime();
+      deferred.setBootstrapStorageConfig({ type: 'local' });
+      deferred.setBootstrapAdapterFactories({
+        createStorageAdapter: () => new CachedStorageAdapter(new IndexedDBAdapter()),
+        createVfsAdapter: vi.fn() as unknown as CreateVfsAdapter,
+      });
+      deferred.setBootstrapJsEngineRuntime(jsEngines);
+      await deferred.handleRequest('init', {
+        cek: 'abcdefghijklmnopqrstuvwxyz234567abcdefghijklmnopqrst',
+      });
+
+      expect(await deferred.handleRequest('getJsEngineSupport', { recheck: true })).toEqual({
+        support,
+      });
+      expect(jsEngines.getSupport).toHaveBeenCalledWith(true);
     });
   });
 

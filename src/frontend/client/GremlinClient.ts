@@ -59,6 +59,7 @@ import type {
   PromptSegment,
   TableName,
 } from '../../shared/protocol/methods';
+import type { JsEngineSupportMap } from '../../shared/protocol/jsEngineSupport';
 import type {
   ActiveLoop,
   ConnectionState,
@@ -604,6 +605,12 @@ export class GremlinClient {
   async listTools(): Promise<ToolInventoryEntry[]> {
     const { tools } = await this.request('listTools', {});
     return tools;
+  }
+
+  /** V8 engine support per mode for the javascript tool; `recheck` re-runs the server's probe. */
+  async getJsEngineSupport(recheck?: boolean): Promise<JsEngineSupportMap> {
+    const { support } = await this.request('getJsEngineSupport', { recheck });
+    return support;
   }
 
   // ==========================================================================

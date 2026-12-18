@@ -16,6 +16,8 @@ import {
   isModelReference,
   isModelReferenceArray,
   initializeToolOptions,
+  acceptedOptionId,
+  acceptedOptionIds,
   type BooleanToolOption,
   type LongtextToolOption,
   type ModelToolOption,
@@ -202,6 +204,34 @@ describe('Tool Option Type Guards', () => {
         false
       );
     });
+  });
+});
+
+describe('acceptedOptionIds', () => {
+  it('names one record per select with capability choices', () => {
+    const definitions: ToolOptionDefinition[] = [
+      {
+        type: 'select',
+        id: 'engine',
+        label: 'Engine',
+        default: 'quickjs',
+        choices: [
+          { value: 'quickjs', label: 'QuickJS' },
+          { value: 'v8-jail', label: 'V8', capability: 'jsEngine:v8-jail' },
+        ],
+      },
+      {
+        type: 'select',
+        id: 'mode',
+        label: 'Mode',
+        default: 'a',
+        choices: [{ value: 'a', label: 'A' }],
+      },
+      { type: 'boolean', id: 'loadLib', label: 'Load', default: true },
+    ];
+    expect(acceptedOptionId('engine')).toBe('engineAccepted');
+    expect(acceptedOptionIds(definitions)).toEqual(['engineAccepted']);
+    expect(acceptedOptionIds([])).toEqual([]);
   });
 });
 

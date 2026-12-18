@@ -29,6 +29,7 @@ import type {
   ToolUseBlock,
 } from './types';
 import type { TableName } from '../services/storage/StorageAdapter';
+import type { JsEngineSupportMap } from './jsEngineSupport';
 // Re-exported so the frontend (restricted to `shared/protocol/**` imports)
 // can type the admin record editor's table parameter.
 export type { TableName };
@@ -568,6 +569,17 @@ export interface GremlinMethods {
   listTools: {
     params: Record<string, never>;
     result: { tools: ToolInventoryEntry[] };
+    streams: never;
+  };
+  /**
+   * Which V8 engines of the `javascript` tool can run here, with each
+   * sandbox layer's state. The server probes at startup and caches the
+   * result; `recheck` probes again. Worker mode answers every V8 mode
+   * unsupported ("server mode only").
+   */
+  getJsEngineSupport: {
+    params: { recheck?: boolean };
+    result: { support: JsEngineSupportMap };
     streams: never;
   };
 

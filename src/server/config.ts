@@ -42,11 +42,48 @@ export interface ServerConfig {
    * evicted once this cap is reached.
    */
   agyMaxProcesses: number;
+  /**
+   * Heap limit of one javascript-tool run on a V8 engine, in MB
+   * (`JS_V8_MEMORY_MB`, default 512): the isolate's `memoryLimit`, or the
+   * worker thread's old-generation limit for `v8-unsandboxed`.
+   */
+  jsV8MemoryMb: number;
+  /**
+   * `memory.max` of a `v8-jail` engine host's cgroup, in MB
+   * (`JS_JAIL_MEMORY_MB`, default 768: the isolates plus Node's own ~60 MB).
+   */
+  jsJailMemoryMb: number;
+  /** CPU cap of a `v8-jail` engine host's cgroup, in CPUs (`JS_JAIL_CPUS`, default 2) */
+  jsJailCpus: number;
+  /**
+   * UID and GID a `v8-jail` engine host runs as when the server runs as root
+   * (`JS_JAIL_UID` / `JS_JAIL_GID`, default 65534, `nobody`). Never 0.
+   */
+  jsJailUid: number;
+  jsJailGid: number;
+  /**
+   * Empty dir the jail mounts its tmpfs root on (`JS_JAIL_ROOT`). null when
+   * unset: the `jail-root` dir next to the engine host bundle dir.
+   */
+  jsJailRoot: string | null;
+}
+
+/** Highest UID / GID a process can switch to: `(uid_t)-1` means "unchanged". */
+const MAX_ID = 4_294_967_294;
+
+function parseJailId(name: string, raw: string | undefined): number {
+  const text = raw ?? '65534';
+  const id = Number(text);
+  if (!/^\d+$/.test(text.trim()) || id < 1 || id > MAX_ID) {
+    throw new Error(`Invalid ${name}: ${raw} (a whole number from 1 to ${MAX_ID}; 0 is root)`);
+  }
+  return id;
 }
 
 /**
  * @param baseDir When set (server started with `--instance-env`), relative
- *   STORAGE_PATH / VFS_BASE_PATH / CLAUDE_AGENT_SESSION_DIR / AGY_SESSION_DIR values resolve
+ *   STORAGE_PATH / VFS_BASE_PATH / CLAUDE_AGENT_SESSION_DIR / AGY_SESSION_DIR /
+ *   JS_JAIL_ROOT values resolve
  *   against it so the env file's directory acts as the instance root. When
  *   undefined, values pass through untouched (implicit cwd resolution —
  *   the single-instance behavior).
@@ -100,6 +137,29 @@ export function loadServerConfig(
     throw new Error(`Invalid AGY_MAX_PROCESSES: ${env.AGY_MAX_PROCESSES}`);
   }
 
+  const jsV8MemoryRaw = env.JS_V8_MEMORY_MB ?? '512';
+  const jsV8MemoryMb = Number(jsV8MemoryRaw);
+  if (!/^\d+$/.test(jsV8MemoryRaw.trim()) || jsV8MemoryMb < 16) {
+    throw new Error(`Invalid JS_V8_MEMORY_MB: ${env.JS_V8_MEMORY_MB} (whole MB, at least 16)`);
+  }
+
+  const jsJailMemoryRaw = env.JS_JAIL_MEMORY_MB ?? '768';
+  const jsJailMemoryMb = Number(jsJailMemoryRaw);
+  if (!/^\d+$/.test(jsJailMemoryRaw.trim()) || jsJailMemoryMb < 64) {
+    throw new Error(`Invalid JS_JAIL_MEMORY_MB: ${env.JS_JAIL_MEMORY_MB} (whole MB, at least 64)`);
+  }
+
+  // The cgroup takes the quota in whole percent of a CPU
+  const jsJailCpusRaw = env.JS_JAIL_CPUS ?? '2';
+  const jsJailCpus = Number(jsJailCpusRaw);
+  if (!/^(\d+(\.\d*)?|\.\d+)$/.test(jsJailCpusRaw.trim()) || Math.round(jsJailCpus * 100) < 1) {
+    throw new Error(`Invalid JS_JAIL_CPUS: ${env.JS_JAIL_CPUS} (a number of CPUs, at least 0.01)`);
+  }
+
+  const jsJailUid = parseJailId('JS_JAIL_UID', env.JS_JAIL_UID);
+  const jsJailGid = parseJailId('JS_JAIL_GID', env.JS_JAIL_GID);
+  const jsJailRoot = env.JS_JAIL_ROOT?.trim() ? resolveMaybe(env.JS_JAIL_ROOT.trim()) : null;
+
   return {
     port,
     host,
@@ -111,5 +171,11 @@ export function loadServerConfig(
     agySessionDir,
     agyIdleTimeoutMs,
     agyMaxProcesses,
+    jsV8MemoryMb,
+    jsJailMemoryMb,
+    jsJailCpus,
+    jsJailUid,
+    jsJailGid,
+    jsJailRoot,
   };
 }

@@ -20,6 +20,7 @@ import variant from '@jitl/quickjs-ng-wasmfile-release-sync';
 import { injectPolyfills } from './polyfills';
 import { FsBridge, type FsBridgeOptions } from './fsPolyfill';
 import type { VfsAdapter } from '../../vfs/vfsAdapter';
+import { yieldToHost } from '../../../engine/lib/yieldToHost';
 
 export type ConsoleLevel = 'LOG' | 'WARN' | 'ERROR' | 'INFO' | 'DEBUG';
 
@@ -40,25 +41,6 @@ const TIMEOUT_MS = 300_000;
 const JOB_BATCH_SIZE = 256;
 /** Longest stretch of microtask work between host yields. */
 const YIELD_INTERVAL_MS = 10;
-
-/**
- * Hand control back to the host for one macrotask. Not `setTimeout(0)`:
- * that clamps to ~1 ms in Node and 4 ms for nested browser timers, which a
- * per-microtask yield used to pay on every `await`.
- */
-function yieldToHost(): Promise<void> {
-  if (typeof globalThis.setImmediate === 'function') {
-    return new Promise(resolve => globalThis.setImmediate(resolve));
-  }
-  return new Promise(resolve => {
-    const channel = new MessageChannel();
-    channel.port1.onmessage = () => {
-      channel.port1.close();
-      resolve();
-    };
-    channel.port2.postMessage(null);
-  });
-}
 
 // Module singleton - loaded once, reused across all contexts
 let modulePromise: Promise<QuickJSWASMModule> | null = null;

@@ -803,6 +803,15 @@ export class GremlinClient {
     return content;
   }
 
+  async vfsReadVersion(
+    projectId: string,
+    path: string,
+    version: number
+  ): Promise<ReadFileResult | null> {
+    const { file } = await this.request('vfsReadVersion', { projectId, path, version });
+    return file;
+  }
+
   async vfsDropOldVersions(projectId: string, fileId: string, keepCount: number): Promise<number> {
     const { dropped } = await this.request('vfsDropOldVersions', { projectId, fileId, keepCount });
     return dropped;
@@ -929,6 +938,7 @@ export class GremlinClient {
       getFileId: path => this.vfsGetFileId(projectId, path),
       listVersions: fileId => this.vfsListVersions(projectId, fileId),
       getVersion: (fileId, version) => this.vfsGetVersion(projectId, fileId, version),
+      readVersion: (path, version) => this.vfsReadVersion(projectId, path, version),
       dropOldVersions: (fileId, keepCount) => this.vfsDropOldVersions(projectId, fileId, keepCount),
 
       // ---- orphans ----
@@ -955,6 +965,9 @@ export class GremlinClient {
       // ---- compact (streaming) ----
       compactProject: (onProgress, options) =>
         this.vfsCompactProject(projectId, onProgress, options),
+
+      // The `grep` tool searches in the backend; the UI has no grep RPC.
+      grep: () => Promise.reject(new Error('grep is not available through the client VFS facade')),
     };
   }
 

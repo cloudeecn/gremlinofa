@@ -3088,6 +3088,46 @@ describe('agenticLoopGenerator', () => {
       // keepSegments=-1 disables tidy entirely
       expect(callOptions.checkpointMessageId).toBeUndefined();
     });
+
+    it('tidies grep blocks unless tidyGrep is false', async () => {
+      const finalResult = {
+        textContent: 'ok',
+        fullContent: [{ type: 'text', text: 'ok' }],
+        stopReason: 'end_turn',
+        inputTokens: 100,
+        outputTokens: 50,
+      };
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(
+        createMockStream([], finalResult) as never
+      );
+      vi.mocked(apiService.extractToolUseBlocks).mockReturnValue([]);
+      const context = [createMockUserMessage('test')];
+
+      // Saved before tidyGrep existed: the unset option counts as on.
+      await collectAgenticLoop(
+        runAgenticLoop(
+          createMockOptions({
+            checkpointMessageIds: ['cp_1'],
+            toolOptions: { checkpoint: { keepSegments: 0, tidyFilesystem: true } },
+          }),
+          context
+        )
+      );
+      await collectAgenticLoop(
+        runAgenticLoop(
+          createMockOptions({
+            checkpointMessageIds: ['cp_1'],
+            toolOptions: { checkpoint: { keepSegments: 0, tidyGrep: false } },
+          }),
+          context
+        )
+      );
+
+      const calls = vi.mocked(apiService.sendMessageStream).mock.calls;
+      expect(calls[0][3].tidyToolNames?.has('grep')).toBe(true);
+      expect(calls[1][3].tidyToolNames?.has('grep')).toBe(false);
+      expect(calls[1][3].tidyToolNames?.has('filesystem')).toBe(true);
+    });
   });
 
   describe('soft stop', () => {

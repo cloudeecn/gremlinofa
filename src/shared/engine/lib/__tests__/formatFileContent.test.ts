@@ -1,5 +1,10 @@
 import { describe, it, expect } from 'vitest';
-import { formatFileWithLineNumbers, resolveNoLineNumbers } from '../formatFileContent';
+import {
+  formatFileWithLineNumbers,
+  formatSize,
+  formatViewContent,
+  resolveNoLineNumbers,
+} from '../formatFileContent';
 
 describe('formatFileWithLineNumbers', () => {
   it('numbers all lines starting from 1 by default', () => {
@@ -59,5 +64,34 @@ describe('resolveNoLineNumbers', () => {
 
   it('treats an undefined project setting as show line numbers', () => {
     expect(resolveNoLineNumbers(undefined, undefined, undefined)).toBe(false);
+  });
+});
+
+describe('formatViewContent', () => {
+  const content = 'a\nb\nc';
+
+  it('numbers every line by default', () => {
+    expect(formatViewContent(content)).toBe('     1\ta\n     2\tb\n     3\tc');
+  });
+
+  it('numbers only the requested range', () => {
+    expect(formatViewContent(content, [2, 3])).toBe('     2\tb\n     3\tc');
+  });
+
+  it('returns the raw content or range without line numbers', () => {
+    expect(formatViewContent(content, undefined, true)).toBe(content);
+    expect(formatViewContent(content, [1, 2], true)).toBe('a\nb');
+  });
+});
+
+describe('formatSize', () => {
+  it.each([
+    [0, '0'],
+    [1023, '1023'],
+    [1024, '1.0K'],
+    [1536, '1.5K'],
+    [1024 * 1024, '1.0M'],
+  ])('%i -> %s', (bytes, expected) => {
+    expect(formatSize(bytes)).toBe(expected);
   });
 });

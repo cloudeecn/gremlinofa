@@ -10,6 +10,7 @@
 import { Tables } from '../services/storage/StorageAdapter';
 import { generateUniqueId } from '../protocol/idGenerator';
 import { normalizePath, getPathSegments } from './lib/vfsPaths';
+import { getChildNode, setChildNode } from './lib/vfsTreeChildren';
 import { isTextOption } from '../protocol/types';
 import type {
   BundleFileEntry,
@@ -206,16 +207,12 @@ export function buildTreeFromEntries(entries: BundleFileEntry[]): {
           'children' in current ? current.children : undefined;
         if (!children) break;
 
-        if (!(seg in children)) {
-          children[seg] = {
-            type: 'dir',
-            deleted: false,
-            createdAt: now,
-            updatedAt: now,
-            children: {},
-          };
+        let next = getChildNode(children, seg);
+        if (!next) {
+          next = { type: 'dir', deleted: false, createdAt: now, updatedAt: now, children: {} };
+          setChildNode(children, seg, next);
         }
-        current = children[seg];
+        current = next;
       }
     } else {
       // File entry: create parent dirs, then file node
@@ -229,16 +226,12 @@ export function buildTreeFromEntries(entries: BundleFileEntry[]): {
           'children' in current ? current.children : undefined;
         if (!children) break;
 
-        if (!(seg in children)) {
-          children[seg] = {
-            type: 'dir',
-            deleted: false,
-            createdAt: now,
-            updatedAt: now,
-            children: {},
-          };
+        let next = getChildNode(children, seg);
+        if (!next) {
+          next = { type: 'dir', deleted: false, createdAt: now, updatedAt: now, children: {} };
+          setChildNode(children, seg, next);
         }
-        current = children[seg];
+        current = next;
       }
 
       // Add file node
@@ -257,7 +250,7 @@ export function buildTreeFromEntries(entries: BundleFileEntry[]): {
         if (entry.isBinary) fileNode.isBinary = true;
         if (entry.mime) fileNode.mime = entry.mime;
 
-        parentChildren[fileName] = fileNode;
+        setChildNode(parentChildren, fileName, fileNode);
         fileEntries.push({ fileId, entry });
       }
     }

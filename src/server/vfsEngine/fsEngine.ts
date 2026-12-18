@@ -14,6 +14,7 @@
  * follow is off) are rejected with HTTP 403.
  */
 
+import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { DeletePathResult, VfsErrorCode } from '../../shared/services/vfs/vfsService';
@@ -169,7 +170,29 @@ export async function resolveCanonicalPath(
     throw new FsError('Path outside allowed roots', 403);
   }
 
+  await assertFileOrDirectory(canonical, `/${cleaned}`);
   return canonical;
+}
+
+/**
+ * A VFS path names a regular file, a directory, or nothing yet. Anything else
+ * (FIFO, socket, device) is refused here, once for every operation, because
+ * opening a FIFO blocks until the other end shows up: a `view` would park a
+ * libuv thread, and a write would hold the file lock, forever. One `stat`
+ * costs a few µs next to the `realpath` above. A swap to a FIFO between this
+ * check and the open still gets through; that takes someone racing us on the
+ * host.
+ */
+async function assertFileOrDirectory(canonical: string, vfsPath: string): Promise<void> {
+  let stats: Stats;
+  try {
+    stats = await fs.stat(canonical);
+  } catch {
+    return; // Missing or unreadable: the operation itself reports that.
+  }
+  if (!stats.isFile() && !stats.isDirectory()) {
+    throw new FsError(`Not a regular file or directory: ${vfsPath}`, 400, 'NOT_A_FILE');
+  }
 }
 
 // ============================================================================
@@ -207,46 +230,62 @@ export function detectMimeByExtension(filePath: string): string {
 // Read operations (no lock)
 // ============================================================================
 
-export async function ls(
+export interface ListedEntry {
+  name: string;
+  type: 'file' | 'dir';
+  size: number;
+  mtime: number;
+}
+
+export async function ls(ctx: VfsContext, dirPath: string): Promise<ListedEntry[]> {
+  return listVisibleEntries(ctx, await resolveCanonicalPath(dirPath, ctx));
+}
+
+/**
+ * The entries of an already resolved directory that `ls` shows, directories
+ * first. Left out:
+ * - dotfiles, the `.name.ver/` history dirs among them
+ * - symlinks while `followSymlinks` is off: every other operation refuses
+ *   them, so listing them would be a lie. With it on, a link to a target
+ *   outside the allowed roots still shows and fails on access
+ * - anything that, links followed, isn't a regular file or a directory
+ *   (FIFO, socket, device), which `resolveCanonicalPath` refuses anyway
+ * - entries `stat` fails on (a dangling or looping symlink, a file deleted
+ *   mid-listing), instead of failing the whole listing
+ */
+export async function listVisibleEntries(
   ctx: VfsContext,
-  dirPath: string
-): Promise<Array<{ name: string; type: 'file' | 'dir'; size: number; mtime: number }>> {
-  const resolved = await resolveCanonicalPath(dirPath, ctx);
-  const entries = await fs.readdir(resolved, { withFileTypes: true });
-
-  // Filter: hide dotfiles always. In follow=off mode, also hide symlinks (we
-  // refuse to traverse them anywhere else, so listing them would be a lie).
-  // In follow=on mode, leave them visible — access-time resolution enforces
-  // the allow-list per entry, so a link pointing to a forbidden target shows
-  // up but errors on read.
-  const visible = entries.filter(entry => {
-    if (entry.name.startsWith('.')) return false;
-    if (!ctx.followSymlinks && entry.isSymbolicLink()) return false;
-    return true;
-  });
-
-  const results = await Promise.all(
-    visible.map(async entry => {
-      const fullPath = path.join(resolved, entry.name);
-      const stat = await fs.stat(fullPath);
+  resolvedDir: string
+): Promise<ListedEntry[]> {
+  const dirents = await fs.readdir(resolvedDir, { withFileTypes: true });
+  const listed = await Promise.all(
+    dirents.map(async (dirent): Promise<ListedEntry | null> => {
+      if (dirent.name.startsWith('.')) return null;
+      if (!ctx.followSymlinks && dirent.isSymbolicLink()) return null;
+      const fullPath = path.join(resolvedDir, dirent.name);
+      let stats: Stats;
+      try {
+        stats = await fs.stat(fullPath);
+      } catch (e) {
+        console.debug('[fsEngine] listing skips', fullPath, (e as { code?: string }).code);
+        return null;
+      }
+      if (!stats.isFile() && !stats.isDirectory()) return null;
       return {
-        name: entry.name,
-        type: (entry.isDirectory() || (entry.isSymbolicLink() && stat.isDirectory())
-          ? 'dir'
-          : 'file') as 'file' | 'dir',
-        size: stat.size,
-        mtime: stat.mtimeMs,
+        name: dirent.name,
+        type: stats.isDirectory() ? 'dir' : 'file',
+        size: stats.size,
+        mtime: stats.mtimeMs,
       };
     })
   );
 
-  // Sort: directories first, then alphabetical
-  results.sort((a, b) => {
+  const entries = listed.filter(entry => entry !== null);
+  entries.sort((a, b) => {
     if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
     return a.name.localeCompare(b.name);
   });
-
-  return results;
+  return entries;
 }
 
 export async function stat(
@@ -283,6 +322,17 @@ export async function read(ctx: VfsContext, filePath: string): Promise<Buffer> {
 // Write operations (locked)
 // ============================================================================
 
+const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+/** The buffer as text, or null when it isn't valid UTF-8 (the VFS's rule for a binary file). */
+export function decodeStrictUtf8(buf: Buffer): string | null {
+  try {
+    return strictUtf8.decode(buf);
+  } catch {
+    return null;
+  }
+}
+
 export async function write(
   ctx: VfsContext,
   filePath: string,
@@ -304,8 +354,12 @@ export async function write(
     // Auto-create parent directories
     await fs.mkdir(path.dirname(resolved), { recursive: true });
 
-    await fs.writeFile(resolved, content);
-    await versioning.saveVersion(resolved);
+    if (createOnly) {
+      await fs.writeFile(resolved, content);
+      await versioning.saveVersion(resolved);
+    } else {
+      await versioning.writeVersionedFile(resolved, content);
+    }
   });
 }
 
@@ -436,7 +490,9 @@ export async function strReplace(
 ): Promise<StrReplaceResult> {
   const resolved = await resolveCanonicalPath(filePath, ctx);
   return withFileLock(resolved, async () => {
-    const content = await fs.readFile(resolved, 'utf-8');
+    const rawBuf = await fs.readFile(resolved);
+    const strictText = decodeStrictUtf8(rawBuf);
+    const content = strictText ?? rawBuf.toString('utf-8');
 
     // Count occurrences
     let count = 0;
@@ -458,8 +514,14 @@ export async function strReplace(
     const newContent =
       content.substring(0, replacePos) + newStr + content.substring(replacePos + oldStr.length);
 
-    await fs.writeFile(resolved, newContent, 'utf-8');
-    await versioning.saveVersion(resolved);
+    if (strictText !== null) {
+      await versioning.writeVersionedPatch(
+        resolved,
+        versioning.buildStrReplacePatch(content, replacePos, oldStr, newStr)
+      );
+    } else {
+      await versioning.writeVersionedFile(resolved, newContent);
+    }
 
     // Build snippet around edit line
     const lines = newContent.split('\n');
@@ -486,17 +548,25 @@ export async function insert(
 ): Promise<InsertResult> {
   const resolved = await resolveCanonicalPath(filePath, ctx);
   return withFileLock(resolved, async () => {
-    const content = await fs.readFile(resolved, 'utf-8');
+    const rawBuf = await fs.readFile(resolved);
+    const strictText = decodeStrictUtf8(rawBuf);
+    const content = strictText ?? rawBuf.toString('utf-8');
     const lines = content.split('\n');
 
     if (line < 0 || line > lines.length) {
       throw new FsError(`Invalid line ${line}. Valid range: [0, ${lines.length}]`, 400);
     }
 
-    const textLines = text.split('\n');
-    lines.splice(line, 0, ...textLines);
-    await fs.writeFile(resolved, lines.join('\n'), 'utf-8');
-    await versioning.saveVersion(resolved);
+    if (strictText !== null) {
+      await versioning.writeVersionedPatch(
+        resolved,
+        versioning.buildLineInsertPatch(lines, line, text)
+      );
+    } else {
+      const textLines = text.split('\n');
+      lines.splice(line, 0, ...textLines);
+      await versioning.writeVersionedFile(resolved, lines.join('\n'));
+    }
 
     return { insertedAt: line };
   });
@@ -509,16 +579,7 @@ export async function append(
 ): Promise<{ created: boolean }> {
   const resolved = await resolveCanonicalPath(filePath, ctx, { forWrite: true });
   return withFileLock(resolved, async () => {
-    let created = false;
-    try {
-      await fs.access(resolved);
-      await fs.appendFile(resolved, text, 'utf-8');
-    } catch {
-      await fs.mkdir(path.dirname(resolved), { recursive: true });
-      await fs.writeFile(resolved, text, 'utf-8');
-      created = true;
-    }
-    await versioning.saveVersion(resolved);
+    const { created } = await versioning.writeVersionedAppend(resolved, text);
     return { created };
   });
 }
@@ -600,7 +661,7 @@ export async function compact(
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
         await walk(fullPath);
-      } else {
+      } else if (entry.isFile()) {
         filesProcessed++;
         const dropped = await versioning.dropOldVersions(fullPath, keepCount);
         versionsDropped += dropped;

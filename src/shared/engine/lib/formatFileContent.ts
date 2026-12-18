@@ -35,3 +35,32 @@ export function resolveNoLineNumbers(
   if (fileLineNumbers !== undefined) return !fileLineNumbers;
   return !!projectNoLineNumbers;
 }
+
+/**
+ * A text file's body as the view command prints it: an optional 1-based
+ * inclusive `[start, end]` range, with or without line numbers.
+ */
+export function formatViewContent(
+  content: string,
+  viewRange?: [number, number],
+  noLineNumbers?: boolean
+): string {
+  if (noLineNumbers) {
+    if (!viewRange) return content;
+    const [start, end] = viewRange;
+    return content
+      .split('\n')
+      .slice(start - 1, end)
+      .join('\n');
+  }
+  return viewRange
+    ? formatFileWithLineNumbers(content, viewRange[0], viewRange[1])
+    : formatFileWithLineNumbers(content);
+}
+
+/** Byte count for listings: plain below 1K, then one decimal with K or M. */
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes}`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
+}

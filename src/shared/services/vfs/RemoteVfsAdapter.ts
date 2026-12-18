@@ -32,6 +32,9 @@ import {
 } from './vfsService';
 import { base64ToUint8Array, uint8ArrayToBase64 } from '../../protocol/binaryEncoding';
 import { isCoveredByDeleted, isRootPath, normalizePath } from '../../engine/lib/vfsPaths';
+import type { GrepQuery, GrepScan } from './grep/grepTypes';
+import { runGrep } from './grep/grepEngine';
+import { createAdapterGrepSource } from './grep/adapterGrepSource';
 
 export interface RemoteVfsAdapterOptions {
   baseUrl: string;
@@ -41,13 +44,45 @@ export interface RemoteVfsAdapterOptions {
   namespace?: string;
 }
 
+/** Valid UTF-8 is text; anything else is binary, base64-encoded like the local VFS stores it. */
+function toReadFileResult(buffer: ArrayBuffer): ReadFileResult {
+  const bytes = new Uint8Array(buffer);
+  try {
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return { content: text, isBinary: false, mime: 'text/plain' };
+  } catch {
+    const mime = detectMimeFromBuffer(buffer);
+    return { content: uint8ArrayToBase64(bytes), isBinary: true, mime, buffer };
+  }
+}
+
+/** What `runGrep` returns when the signal stops it before the first file. */
+function abortedScan(): GrepScan {
+  return {
+    files: [],
+    matchedFiles: 0,
+    matchCount: 0,
+    more: false,
+    stats: {
+      searched: 0,
+      skippedBinary: 0,
+      skippedLarge: 0,
+      skippedLongLines: 0,
+      ignored: 0,
+      stopped: 'aborted',
+    },
+  };
+}
+
 export class RemoteVfsAdapter implements VfsAdapter {
+  private readonly options: RemoteVfsAdapterOptions;
   private baseUrl: string;
   private authHeader: string;
   private projectId: string;
   private namespace?: string;
 
   constructor(opts: RemoteVfsAdapterOptions) {
+    this.options = opts;
     this.baseUrl = opts.baseUrl.replace(/\/+$/, '');
     this.authHeader = 'Basic ' + btoa(`${opts.userId}:${opts.password}`);
     this.projectId = opts.projectId;
@@ -107,20 +142,7 @@ export class RemoteVfsAdapter implements VfsAdapter {
     const res = await this.fetch(this.url('/read', { path: resolved }));
     if (!res.ok) throw new VfsError(`read failed: ${res.status}`, 'PATH_NOT_FOUND');
 
-    const buffer = await res.arrayBuffer();
-    const bytes = new Uint8Array(buffer);
-
-    // Check if it's text (try UTF-8 decode)
-    try {
-      const decoder = new TextDecoder('utf-8', { fatal: true });
-      const text = decoder.decode(bytes);
-      return { content: text, isBinary: false, mime: 'text/plain' };
-    } catch {
-      // Binary content
-      const mime = detectMimeFromBuffer(buffer);
-      // Base64 encode for consistency with local VFS
-      return { content: uint8ArrayToBase64(bytes), isBinary: true, mime, buffer };
-    }
+    return toReadFileResult(await res.arrayBuffer());
   }
 
   async writeFile(path: string, content: FileContent): Promise<void> {
@@ -361,9 +383,10 @@ export class RemoteVfsAdapter implements VfsAdapter {
     const res = await this.fetch(this.url('/versions', { path: fileId }));
     if (!res.ok) return [];
     const body = await res.json();
-    return (body.versions as Array<{ version: number; createdAt: number }>).map(v => ({
+    return (body.versions as VersionInfo[]).map(v => ({
       version: v.version,
       createdAt: v.createdAt,
+      size: v.size,
     }));
   }
 
@@ -371,6 +394,20 @@ export class RemoteVfsAdapter implements VfsAdapter {
     const res = await this.fetch(this.url('/version', { path: fileId, v: String(version) }));
     if (!res.ok) return null;
     return res.text();
+  }
+
+  async readVersion(path: string, version: number): Promise<ReadFileResult | null> {
+    const resolved = this.resolve(path);
+    const res = await this.fetch(this.url('/version', { path: resolved, v: String(version) }));
+    if (res.ok) return toReadFileResult(await res.arrayBuffer());
+    // The server answers 404 for a missing path and a missing version alike
+    if (!(await this.exists(path))) {
+      throw new VfsError(`Path not found: ${resolved}`, 'PATH_NOT_FOUND');
+    }
+    if (await this.isDirectory(path)) {
+      throw new VfsError(`Not a file: ${resolved}`, 'NOT_A_FILE');
+    }
+    return null;
   }
 
   async readAllVersions(fileId: string): Promise<Array<{ version: number; content: string }>> {
@@ -621,5 +658,48 @@ export class RemoteVfsAdapter implements VfsAdapter {
       fileCount: body.filesProcessed,
       totalRevisions: 0,
     };
+  }
+
+  // ============================
+  // Search
+  // ============================
+
+  /**
+   * One `/grep` request. The server roots the scan at the namespace
+   * directory (or `/` for `/share` and `/sharerw`, which sit outside it), so
+   * the paths in the query and the scan are the caller's. Servers without
+   * `/grep` get the same scan through `/ls` and `/read`, one request per
+   * directory and file. An abort ends the scan with `stats.stopped` set,
+   * as every adapter does.
+   */
+  async grep(query: GrepQuery, signal?: AbortSignal): Promise<GrepScan> {
+    const path = normalizePath(query.path);
+    // `resolve` leaves a path alone without a namespace and under the shared mounts.
+    const root = this.resolve(path) === path ? '/' : this.resolve('/');
+    let res: Response;
+    try {
+      res = await this.fetch(this.url('/grep'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, root }),
+        signal,
+      });
+      if (res.ok) return (await res.json()) as GrepScan;
+    } catch (error) {
+      if (signal?.aborted) return abortedScan();
+      throw error;
+    }
+
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string; code?: VfsErrorCode };
+    if (res.status === 404 && !errBody.code) {
+      // VFS server predating /grep. Rooted where the server would root it.
+      const adapter =
+        root === '/' && this.namespace
+          ? new RemoteVfsAdapter({ ...this.options, namespace: undefined })
+          : this;
+      return runGrep(query, createAdapterGrepSource(adapter), signal);
+    }
+    const code = errBody.code ?? (res.status === 400 ? 'INVALID_QUERY' : 'INVALID_PATH');
+    throw new VfsError(errBody.error || `grep failed: ${res.status}`, code);
   }
 }

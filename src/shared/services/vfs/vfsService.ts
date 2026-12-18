@@ -18,6 +18,7 @@
 
 import type { VfsTree, VfsNode, VfsFile, VfsVersion } from '../../protocol/types';
 import type { EncryptionCore } from '../encryption/encryptionCore';
+import type { GrepDirEntry, GrepFileSource, GrepIgnoreInfo, GrepStat } from './grep/grepTypes';
 import type { UnifiedStorage } from '../storage/unifiedStorage';
 import { Tables } from '../storage/StorageAdapter';
 import { generateUniqueId } from '../../protocol/idGenerator';
@@ -30,6 +31,7 @@ import {
   isRootPath,
   isCoveredByDeleted,
 } from '../../engine/lib/vfsPaths';
+import { getChildNode, setChildNode } from '../../engine/lib/vfsTreeChildren';
 
 // ============================================================================
 // Path Utilities
@@ -127,12 +129,12 @@ function navigateToNode(
     const children: Record<string, VfsNode> | undefined =
       'children' in current ? current.children : undefined;
 
-    if (!children || !(seg in children)) {
+    const nextNode: VfsNode | undefined = children && getChildNode(children, seg);
+    if (!nextNode) {
       return { node: null, parent: null, name: seg };
     }
 
     parent = current;
-    const nextNode: VfsNode = children[seg];
     current = nextNode;
 
     // If we're not at the last segment, the current must be a directory
@@ -165,25 +167,16 @@ function ensureParentExists(tree: VfsTree, path: string): VfsNode | VfsTree | nu
       'children' in current ? current.children : (current as VfsNode).children;
     if (!children) return null;
 
-    if (!(seg in children)) {
-      // Create intermediate directory
-      children[seg] = {
-        type: 'dir',
-        deleted: false,
-        createdAt: now,
-        updatedAt: now,
-        children: {},
-      };
-    } else {
+    let next = getChildNode(children, seg);
+    if (!next) {
+      next = { type: 'dir', deleted: false, createdAt: now, updatedAt: now, children: {} };
+      setChildNode(children, seg, next);
+    } else if (next.type === 'dir' && next.deleted) {
       // Restore deleted directory if using it as parent
-      const existing = children[seg];
-      if (existing.type === 'dir' && existing.deleted) {
-        existing.deleted = false;
-        existing.updatedAt = now;
-      }
+      next.deleted = false;
+      next.updatedAt = now;
     }
 
-    const next: VfsNode = children[seg];
     if (next.type !== 'dir') {
       return null; // Path component is a file, can't be parent
     }
@@ -227,7 +220,9 @@ export type VfsErrorCode =
   | 'BINARY_FILE'
   | 'READONLY'
   /** Host filesystem failure (permissions, busy); the message is errno-styled. */
-  | 'IO_ERROR';
+  | 'IO_ERROR'
+  /** A grep query was rejected (bad pattern, unknown type, malformed field); the message says why. */
+  | 'INVALID_QUERY';
 
 export class VfsError extends Error {
   code: VfsErrorCode;
@@ -326,6 +321,8 @@ export interface VfsStat {
 export interface VersionInfo {
   version: number;
   createdAt: number;
+  /** Stored content length, the same measure as `VfsStat.size` (base64 length for binary files in worker mode). */
+  size: number;
 }
 
 export interface OrphanInfo {
@@ -683,14 +680,14 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     const fileId = generateUniqueId('vfs_file');
 
     // Create file node in tree
-    children[basename] = {
+    setChildNode(children, basename, {
       type: 'file',
       fileId,
       deleted: false,
       createdAt: now,
       updatedAt: now,
       size: content.length,
-    };
+    });
 
     // Save file content (version 1)
     const fileData: VfsFile = {
@@ -893,7 +890,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     const now = Date.now();
     const fileId = generateUniqueId('vfs_file');
 
-    children[basename] = {
+    setChildNode(children, basename, {
       type: 'file',
       fileId,
       deleted: false,
@@ -902,7 +899,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
       isBinary,
       mime: newMime,
       size: storedContent.length,
-    };
+    });
 
     const fileData: VfsFile = {
       content: storedContent,
@@ -1030,7 +1027,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     }
 
     const fileId = generateUniqueId('vfs_file');
-    children[basename] = {
+    setChildNode(children, basename, {
       type: 'file',
       fileId,
       deleted: false,
@@ -1039,7 +1036,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
       isBinary: false,
       mime: 'text/plain',
       size: text.length,
-    };
+    });
 
     await saveFile(
       fileId,
@@ -1128,13 +1125,13 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     }
 
     const now = Date.now();
-    children[basename] = {
+    setChildNode(children, basename, {
       type: 'dir',
       deleted: false,
       createdAt: now,
       updatedAt: now,
       children: {},
-    };
+    });
 
     await saveTree(projectId, tree);
   }
@@ -1432,7 +1429,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
 
     // Add to destination
     sourceNode.updatedAt = Date.now();
-    destChildren[getBasename(newNormalized)] = sourceNode;
+    setChildNode(destChildren, getBasename(newNormalized), sourceNode);
 
     await saveTree(projectId, tree);
   }
@@ -1681,7 +1678,8 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
    */
   async function getFileMeta(
     projectId: string,
-    path: string
+    path: string,
+    namespace?: string
   ): Promise<{
     version: number;
     createdAt: number;
@@ -1690,7 +1688,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     storedVersionCount: number;
   } | null> {
     const tree = await loadTree(projectId);
-    const normalized = normalizePath(path);
+    const normalized = resolveNamespacedPath(path, namespace);
     const { node } = navigateToNode(tree, normalized);
 
     if (!node || node.type !== 'file' || node.deleted || !node.fileId) {
@@ -1715,9 +1713,13 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
   /**
    * Get fileId for a path (internal use for versioning)
    */
-  async function getFileId(projectId: string, path: string): Promise<string | null> {
+  async function getFileId(
+    projectId: string,
+    path: string,
+    namespace?: string
+  ): Promise<string | null> {
     const tree = await loadTree(projectId);
-    const normalized = normalizePath(path);
+    const normalized = resolveNamespacedPath(path, namespace);
     const { node } = navigateToNode(tree, normalized);
 
     if (!node || node.type !== 'file' || !node.fileId) {
@@ -1761,6 +1763,39 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
   }
 
   /**
+   * Content of version `version` of the file at `path`, typed like
+   * `readFileWithMeta`. A file keeps one type for its whole history (a type
+   * change orphans it), so the node's `isBinary` / `mime` hold for every version.
+   * Null when that version isn't stored.
+   */
+  async function readVersion(
+    projectId: string,
+    path: string,
+    version: number,
+    namespace?: string
+  ): Promise<ReadFileResult | null> {
+    const tree = await loadTree(projectId);
+    const normalized = resolveNamespacedPath(path, namespace);
+    const { node } = navigateToNode(tree, normalized);
+
+    if (!node) throw new VfsError(`Path not found: ${normalized}`, 'PATH_NOT_FOUND');
+    if (node.type !== 'file') throw new VfsError(`Not a file: ${normalized}`, 'NOT_A_FILE');
+    if (node.deleted) throw new VfsError(`File is deleted: ${normalized}`, 'IS_DELETED');
+
+    const content = await getVersion(projectId, node.fileId!, version);
+    if (content === null) return null;
+
+    const isBinary = node.isBinary ?? false;
+    if (!isBinary) return { content, isBinary: false, mime: 'text/plain' };
+    return {
+      content,
+      isBinary: true,
+      mime: node.mime ?? 'application/octet-stream',
+      buffer: base64ToBuffer(content),
+    };
+  }
+
+  /**
    * List all versions of a file
    * @param _projectId Project ID (reserved for future use)
    * @param fileId The file's stable UUID
@@ -1779,6 +1814,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
         versions.push({
           version: versionData.version,
           createdAt: versionData.createdAt,
+          size: versionData.content.length,
         });
       }
     }
@@ -1787,6 +1823,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     versions.push({
       version: currentFile.version,
       createdAt: currentFile.updatedAt,
+      size: currentFile.content.length,
     });
 
     return versions;
@@ -1866,8 +1903,10 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
   async function restoreOrphan(
     projectId: string,
     fileId: string,
-    targetPath: string
+    targetPath: string,
+    namespace?: string
   ): Promise<void> {
+    assertWritable(targetPath, namespace);
     const tree = await loadTree(projectId);
 
     // Find the orphan
@@ -1876,7 +1915,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
       throw new VfsError(`Orphan not found: ${fileId}`, 'PATH_NOT_FOUND');
     }
 
-    const normalized = normalizePath(targetPath);
+    const normalized = resolveNamespacedPath(targetPath, namespace);
     const basename = getBasename(normalized);
 
     if (!basename) {
@@ -1914,14 +1953,14 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     }
 
     // Create new node pointing to the orphan's fileId
-    children[basename] = {
+    setChildNode(children, basename, {
       type: 'file',
       fileId,
       deleted: false,
       createdAt: file.createdAt,
       updatedAt: now,
       size: file.content.length,
-    };
+    });
 
     // Remove from orphans list
     tree.orphans.splice(orphanIndex, 1);
@@ -2407,6 +2446,118 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
   }
 
   // ==========================================================================
+  // Grep source
+  // ==========================================================================
+
+  /**
+   * Texts of the given file nodes in one `batchGet`, decrypted in parallel.
+   * Null for a missing node, a directory, a binary file (never read) or a
+   * record that is gone or fails to decrypt.
+   */
+  async function readTextNodes(nodes: readonly (VfsNode | null)[]): Promise<(string | null)[]> {
+    const fileIds = nodes.map(node =>
+      node?.type === 'file' && !node.isBinary ? node.fileId : undefined
+    );
+    const wanted = [...new Set(fileIds.filter((id): id is string => id !== undefined))];
+    if (wanted.length === 0) return fileIds.map(() => null);
+
+    const { rows } = await storage
+      .getAdapter()
+      .batchGet(Tables.VFS_FILES, wanted, ['id', 'encryptedData']);
+    const texts = new Map<string, string>();
+    await Promise.all(
+      rows.map(async row => {
+        if (!row.id || !row.encryptedData) return;
+        try {
+          const json = await encryptionService.decryptWithDecompression(row.encryptedData);
+          texts.set(row.id, (JSON.parse(json) as VfsFile).content);
+        } catch (error) {
+          console.error('[vfsService] grep: failed to read file record', row.id, error);
+        }
+      })
+    );
+    return fileIds.map(id => (id === undefined ? null : (texts.get(id) ?? null)));
+  }
+
+  /**
+   * A `GrepFileSource` over one tree snapshot, in the caller's path space
+   * (`namespace` resolved inside). Only the snapshot is taken here, so the
+   * caller holds the tree lock for this call alone and the scan reads file
+   * records outside it. That's safe because a write replaces a record whole:
+   * a concurrent write shows either the old content or the new, and a record
+   * purged since the snapshot reads as gone.
+   *
+   * Lists the same entries as `readDir` (dotfiles included, deleted nodes
+   * not). Binary files are known from the tree, so they are never read.
+   */
+  async function createGrepSource(projectId: string, namespace?: string): Promise<GrepFileSource> {
+    const tree = await loadTree(projectId);
+    const root: VfsNode = {
+      type: 'dir',
+      deleted: false,
+      createdAt: 0,
+      updatedAt: 0,
+      children: tree.children,
+    };
+
+    function liveNodeAt(path: string): VfsNode | null {
+      const resolved = resolveNamespacedPath(path, namespace);
+      if (isRootPath(resolved)) return root;
+      const { node } = navigateToNode(tree, resolved);
+      return node && !node.deleted ? node : null;
+    }
+
+    function liveChild(dir: VfsNode | null, name: string): VfsNode | null {
+      const child =
+        dir?.type === 'dir' && dir.children ? getChildNode(dir.children, name) : undefined;
+      return child && !child.deleted ? child : null;
+    }
+
+    function toGrepStat(node: VfsNode): GrepStat {
+      if (node.type === 'dir') return { type: 'dir', mtime: node.updatedAt, size: 0 };
+      const size = node.size ?? 0;
+      return {
+        type: 'file',
+        mtime: node.updatedAt,
+        // A binary node's size is its base64 length; this is the decoded size, give or take the padding.
+        size: node.isBinary ? Math.floor(size / 4) * 3 : size,
+        isBinary: node.isBinary || undefined,
+      };
+    }
+
+    return {
+      async stat(path: string): Promise<GrepStat | null> {
+        const node = liveNodeAt(path);
+        return node ? toGrepStat(node) : null;
+      },
+
+      async list(dir: string): Promise<GrepDirEntry[]> {
+        const node = liveNodeAt(dir);
+        if (node?.type !== 'dir') return [];
+        const entries: GrepDirEntry[] = [];
+        for (const [name, child] of Object.entries(node.children ?? {})) {
+          if (!child.deleted) entries.push({ name, ...toGrepStat(child) });
+        }
+        return entries;
+      },
+
+      async readIgnoreInfo(dir: string): Promise<GrepIgnoreInfo> {
+        const node = liveNodeAt(dir);
+        const git = liveChild(node, '.git');
+        const [gitignore, infoExclude] = await readTextNodes([
+          liveChild(node, '.gitignore'),
+          liveChild(liveChild(git, 'info'), 'exclude'),
+        ]);
+        return { gitignore, isRepoRoot: git !== null, infoExclude };
+      },
+
+      readTexts(paths: string[]): Promise<(string | null)[]> {
+        return readTextNodes(paths.map(path => liveNodeAt(path)));
+      },
+    };
+  }
+
+  // ==========================================================================
   // Bulk migration read
   // ==========================================================================
 
@@ -2585,6 +2736,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     getFileMeta,
     getFileId,
     getVersion,
+    readVersion,
     listVersions,
     dropOldVersions,
     listOrphans,
@@ -2593,6 +2745,7 @@ export function createVfsService(storage: UnifiedStorage, encryptionService: Enc
     strReplace,
     insert,
     compactProject,
+    createGrepSource,
     readAllForMigration,
   };
 }

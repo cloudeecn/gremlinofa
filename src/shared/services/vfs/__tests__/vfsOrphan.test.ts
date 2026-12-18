@@ -172,6 +172,23 @@ describe('VFS Orphan Management', () => {
       expect(await readFile(projectId, '/deep/nested/path/restored.txt')).toBe('content');
     });
 
+    it('restores inside the caller namespace and refuses /share for it', async () => {
+      await createFile(projectId, '/file.txt', 'content');
+      const fileId = await getFileId(projectId, '/file.txt');
+      await deleteFile(projectId, '/file.txt');
+      await createFile(projectId, '/new.txt', 'new');
+      await rename(projectId, '/new.txt', '/file.txt');
+
+      await expect(
+        restoreOrphan(projectId, fileId!, '/share/restored.txt', '/minions/coder')
+      ).rejects.toMatchObject({ code: 'READONLY' });
+
+      await restoreOrphan(projectId, fileId!, '/restored.txt', '/minions/coder');
+
+      expect(await exists(projectId, '/minions/coder/restored.txt')).toBe(true);
+      expect(await exists(projectId, '/restored.txt')).toBe(false);
+    });
+
     it('throws when orphan not found', async () => {
       await expect(restoreOrphan(projectId, 'nonexistent', '/target.txt')).rejects.toMatchObject({
         code: 'PATH_NOT_FOUND',

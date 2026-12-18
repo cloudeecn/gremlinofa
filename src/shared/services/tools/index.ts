@@ -9,6 +9,7 @@ import type { ClientSideToolRegistry } from './clientSideTools';
 import { jsTool } from './jsTool';
 import { memoryTool } from './memoryTool';
 import { fsTool } from './fsTool';
+import { grepTool } from './grepTool';
 import { returnTool } from './returnTool';
 import { minionTool } from './minionTool';
 import { sketchbookTool } from './sketchbookTool';
@@ -18,7 +19,8 @@ import { metadataTool } from './metadataTool';
 
 /**
  * All available client-side tools.
- * Order determines display order in ProjectSettings UI.
+ * Order determines display order in ProjectSettings UI. Members of a tool
+ * group (`./toolGroups.ts`) stay next to each other.
  *
  * Note: 'return' tool is internal (for minion sub-agents) and not shown in UI.
  */
@@ -26,6 +28,7 @@ const allTools = [
   memoryTool,
   jsTool,
   fsTool,
+  grepTool,
   minionTool,
   sketchbookTool,
   checkpointTool,
@@ -50,6 +53,7 @@ export { executeClientSideTool, executeToolSimple } from './clientSideTools';
 export { jsTool } from './jsTool';
 export { memoryTool } from './memoryTool';
 export { fsTool } from './fsTool';
+export { grepTool } from './grepTool';
 export { returnTool } from './returnTool';
 export { minionTool } from './minionTool';
 export { sketchbookTool } from './sketchbookTool';

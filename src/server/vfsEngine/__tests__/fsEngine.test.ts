@@ -2,8 +2,12 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import net from 'node:net';
+import { execFileSync } from 'node:child_process';
 import * as engine from '../fsEngine.js';
 import type { VfsContext } from '../fsEngine.js';
+
+const canMakeFifo = process.platform !== 'win32';
 
 function makeCtx(opts: {
   projectRoot: string;
@@ -165,6 +169,58 @@ describe('fsEngine path resolution + symlink policy', () => {
       expect(entries.map(e => e.name).sort()).toEqual(['a.txt', 'b.txt']);
       expect((await engine.read(ctx, '/a.txt')).toString()).toBe('x');
     });
+  });
+});
+
+describe('fsEngine broken symlinks and special files', () => {
+  let tmpDir: string;
+  let projectRoot: string;
+
+  beforeEach(() => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fsengine-special-'));
+    projectRoot = path.join(tmpDir, 'proj');
+    fs.mkdirSync(projectRoot);
+    fs.writeFileSync(path.join(projectRoot, 'a.txt'), 'a');
+  });
+
+  afterEach(() => {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  it('ls leaves out dangling and looping symlinks instead of failing', async () => {
+    fs.symlinkSync(path.join(projectRoot, 'gone.txt'), path.join(projectRoot, 'dangling'));
+    fs.symlinkSync(path.join(projectRoot, 'loop'), path.join(projectRoot, 'loop'));
+    const ctx = makeCtx({ projectRoot, followSymlinks: true });
+
+    expect((await engine.ls(ctx, '/')).map(e => e.name)).toEqual(['a.txt']);
+  });
+
+  it.skipIf(!canMakeFifo)('ls leaves out FIFOs, sockets and links to them', async () => {
+    execFileSync('mkfifo', [path.join(projectRoot, 'pipe')]);
+    fs.symlinkSync(path.join(projectRoot, 'pipe'), path.join(projectRoot, 'pipe-link'));
+    const server = net.createServer();
+    await new Promise<void>(resolve => server.listen(path.join(projectRoot, 'sock'), resolve));
+    try {
+      const ctx = makeCtx({ projectRoot, followSymlinks: true });
+      expect((await engine.ls(ctx, '/')).map(e => e.name)).toEqual(['a.txt']);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  });
+
+  it.skipIf(!canMakeFifo)('refuses a FIFO for reads and writes instead of blocking', async () => {
+    execFileSync('mkfifo', [path.join(projectRoot, 'pipe')]);
+    const ctx = makeCtx({ projectRoot });
+
+    await expect(engine.read(ctx, '/pipe')).rejects.toMatchObject({
+      status: 400,
+      code: 'NOT_A_FILE',
+      message: 'Not a regular file or directory: /pipe',
+    });
+    await expect(engine.write(ctx, '/pipe', Buffer.from('x'), false)).rejects.toMatchObject({
+      code: 'NOT_A_FILE',
+    });
+    await expect(engine.stat(ctx, 'pipe')).rejects.toMatchObject({ code: 'NOT_A_FILE' });
   });
 });
 

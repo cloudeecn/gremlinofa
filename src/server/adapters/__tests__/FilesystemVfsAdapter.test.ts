@@ -3,9 +3,11 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest';
 import { FilesystemVfsAdapter } from '../FilesystemVfsAdapter';
 import { VfsError } from '../../../shared/services/vfs/vfsService';
 import type { VfsAccessConfig } from '../../vfsEngine/accessConfig';
+import { grepQuery } from '../../../shared/services/vfs/grep/__tests__/_grepQuery';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
 
 const DEFAULT_ACCESS_CONFIG: VfsAccessConfig = {
   followSymlinks: false,
@@ -351,6 +353,49 @@ describe('FilesystemVfsAdapter', () => {
       expect(versions).toHaveLength(2);
       expect(versions[0].version).toBe(3);
       expect(versions[1].version).toBe(4);
+    });
+
+    it('should report each version size in bytes', async () => {
+      await adapter.writeFile('/f.txt', 'abc');
+      await adapter.writeFile('/f.txt', 'é');
+
+      const versions = await adapter.listVersions('/f.txt');
+      expect(versions.map(v => v.size)).toEqual([3, 2]);
+    });
+  });
+
+  describe('readVersion', () => {
+    const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0xff, 0xfe]);
+
+    it('types each version by its own bytes across a type change', async () => {
+      await adapter.writeFile('/f.png', 'plain text');
+      await adapter.writeFile('/f.png', png);
+
+      expect(await adapter.readVersion('/f.png', 1)).toEqual({
+        content: 'plain text',
+        isBinary: false,
+        mime: 'text/plain',
+      });
+      const v2 = await adapter.readVersion('/f.png', 2);
+      expect(v2?.isBinary).toBe(true);
+      expect(v2?.mime).toBe('image/png');
+      expect(new Uint8Array(v2!.buffer!)).toEqual(png);
+    });
+
+    it('returns null for a version that is not stored', async () => {
+      await adapter.writeFile('/f.txt', 'data');
+      expect(await adapter.readVersion('/f.txt', 999)).toBeNull();
+      expect(await adapter.readVersion('/f.txt', 0)).toBeNull();
+    });
+
+    it('throws for missing paths and directories', async () => {
+      await adapter.mkdir('/dir');
+      await expect(adapter.readVersion('/missing.txt', 1)).rejects.toMatchObject({
+        code: 'PATH_NOT_FOUND',
+      });
+      await expect(adapter.readVersion('/dir', 1)).rejects.toMatchObject({
+        code: 'NOT_A_FILE',
+      });
     });
   });
 
@@ -703,6 +748,101 @@ describe('FilesystemVfsAdapter', () => {
     });
   });
 
+  describe('broken symlinks and special files (follow=true)', () => {
+    let altAdapter: FilesystemVfsAdapter;
+    let projectRoot: string;
+
+    beforeEach(async () => {
+      altAdapter = new FilesystemVfsAdapter(tmpDir, projectId, {
+        followSymlinks: true,
+        globalAllowedRoots: [],
+        projectAllowedRoots: new Map(),
+      });
+      await altAdapter.writeFile('/a.txt', 'a');
+      projectRoot = path.join(tmpDir, projectId);
+    });
+
+    it('readDir leaves out a dangling symlink instead of failing', async () => {
+      fs.symlinkSync(path.join(projectRoot, 'gone.txt'), path.join(projectRoot, 'dangling'));
+
+      expect((await altAdapter.readDir('/')).map(e => e.name)).toEqual(['a.txt']);
+    });
+
+    it.skipIf(process.platform === 'win32')(
+      'readDir leaves out a FIFO, and reads and writes refuse it instead of blocking',
+      async () => {
+        execFileSync('mkfifo', [path.join(projectRoot, 'pipe')]);
+
+        expect((await altAdapter.readDir('/')).map(e => e.name)).toEqual(['a.txt']);
+        expect(await altAdapter.isFile('/pipe')).toBe(false);
+        const refused = { code: 'NOT_A_FILE', message: 'Not a regular file or directory: /pipe' };
+        await expect(altAdapter.readFile('/pipe')).rejects.toMatchObject(refused);
+        await expect(altAdapter.readFileWithMeta('/pipe')).rejects.toMatchObject(refused);
+        await expect(altAdapter.writeFile('/pipe', 'x')).rejects.toMatchObject(refused);
+        await expect(altAdapter.appendFile('/pipe', 'x')).rejects.toMatchObject(refused);
+        await expect(altAdapter.strReplace('/pipe', 'a', 'b')).rejects.toMatchObject(refused);
+      }
+    );
+  });
+
+  // --------------------------------------------------------------------------
+  // grep (the disk source itself is tested in vfsEngine/__tests__/grepSource.test.ts)
+  // --------------------------------------------------------------------------
+
+  describe('grep', () => {
+    it('searches current content, never the version directories', async () => {
+      await adapter.writeFile('/a.txt', 'old needle\n');
+      await adapter.writeFile('/a.txt', 'new needle\n');
+
+      const scan = await adapter.grep(grepQuery({ mode: 'content' }));
+
+      expect(scan.files).toEqual([
+        expect.objectContaining({
+          path: '/a.txt',
+          lines: [{ n: 1, text: 'new needle', match: true }],
+        }),
+      ]);
+    });
+
+    it('keeps each repo inside its own .gitignore', async () => {
+      const root = path.join(tmpDir, projectId);
+      for (const [rel, content] of Object.entries({
+        '.gitignore': 'build/\n',
+        'build/out.txt': 'needle\n',
+        'repo/.git/HEAD': 'ref: refs/heads/main\n',
+        'repo/build/keep.txt': 'needle\n',
+      })) {
+        fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+        fs.writeFileSync(path.join(root, rel), content);
+      }
+
+      const scan = await adapter.grep(grepQuery({ mode: 'count' }));
+
+      expect(scan.files.map(file => file.path)).toEqual(['/repo/build/keep.txt']);
+      expect(scan.stats.ignored).toBe(1);
+    });
+
+    it('throws VfsErrors: a missing path, a bad pattern, a refused symlink', async () => {
+      await adapter.writeFile('/real/a.txt', 'needle\n');
+      const root = path.join(tmpDir, projectId);
+      fs.symlinkSync(path.join(root, 'real'), path.join(root, 'link'));
+
+      await expect(adapter.grep(grepQuery({ path: '/nope' }))).rejects.toMatchObject({
+        name: 'VfsError',
+        code: 'PATH_NOT_FOUND',
+      });
+      await expect(adapter.grep(grepQuery({ pattern: '(' }))).rejects.toMatchObject({
+        name: 'VfsError',
+        code: 'INVALID_QUERY',
+      });
+      await expect(adapter.grep(grepQuery({ path: '/link' }))).rejects.toMatchObject({
+        name: 'VfsError',
+        code: 'INVALID_PATH',
+        message: expect.stringContaining('Symlink'),
+      });
+    });
+  });
+
   // --------------------------------------------------------------------------
   // Orphan management (no-op for filesystem)
   // --------------------------------------------------------------------------
@@ -876,6 +1016,41 @@ describe('FilesystemVfsAdapter', () => {
       expect(await adapter.getVersion('/pic.png', 1)).toBe(Buffer.from(v1).toString('base64'));
       expect(await adapter.getVersion('/pic.png', 2)).toBe(Buffer.from(v2).toString('base64'));
       expect(await adapter.getVersion('/pic.png', 3)).toBe(Buffer.from(current).toString('base64'));
+    });
+  });
+
+  describe('large-file CoW versioning', () => {
+    it('preserves exact history across writeFile, appendFile, strReplace, insert, and overwrite copyFile', async () => {
+      const pad = 'a'.repeat(140 * 1024);
+      const v1 = `${pad}\nline-two-old\nend-line`;
+      await adapter.writeFile('/big.txt', v1);
+
+      await adapter.appendFile('/big.txt', '\nappended');
+      const v2 = `${v1}\nappended`;
+
+      await adapter.strReplace('/big.txt', 'line-two-old', 'line-two-new');
+      const v3 = v2.replace('line-two-old', 'line-two-new');
+
+      await adapter.insert('/big.txt', 3, 'inserted-line');
+      const v4Lines = v3.split('\n');
+      v4Lines.splice(2, 0, 'inserted-line');
+      const v4 = v4Lines.join('\n');
+
+      // Same-content writeFile still advances version without altering bytes
+      await adapter.writeFile('/big.txt', v4);
+
+      expect(await adapter.readFile('/big.txt')).toBe(v4);
+      expect(await adapter.getVersion('/big.txt', 1)).toBe(v1);
+      expect(await adapter.getVersion('/big.txt', 2)).toBe(v2);
+      expect(await adapter.getVersion('/big.txt', 3)).toBe(v3);
+      expect(await adapter.getVersion('/big.txt', 4)).toBe(v4);
+      expect(await adapter.getVersion('/big.txt', 5)).toBe(v4);
+
+      // Overwrite copyFile onto existing destination preserves content and creates history
+      await adapter.writeFile('/big-copy.txt', 'old small');
+      await adapter.copyFile('/big.txt', '/big-copy.txt', true);
+      expect(await adapter.readFile('/big-copy.txt')).toBe(v4);
+      expect(await adapter.getVersion('/big-copy.txt', 2)).toBe(v4);
     });
   });
 });

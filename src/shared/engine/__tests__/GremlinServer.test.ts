@@ -10,9 +10,11 @@ import type { EncryptionCore } from '../../services/encryption/encryptionCore';
 import { createVfsService } from '../../services/vfs/vfsService';
 import type { UnifiedStorage } from '../../services/storage/unifiedStorage';
 import type { ClientSideToolRegistry } from '../../services/tools/clientSideTools';
+import { FILESYSTEM_TOOL_GROUP } from '../../services/tools/toolGroups';
 import type {
   APIDefinition,
   Chat,
+  ClientSideTool,
   Message,
   Project,
   RenderingBlockGroup,
@@ -410,6 +412,25 @@ describe('GremlinServer', () => {
       await server.handleRequest('deleteMessageAndAfter', { chatId: 'minion_1', messageId: 'm4' });
       expect(storage.deleteMessageAndAfter).toHaveBeenCalledWith('minion_1', 'm4');
       expect(storage.patchChat).not.toHaveBeenCalled();
+    });
+
+    it("listTools carries each tool's settings group", async () => {
+      const tools = [
+        { name: 'filesystem', group: FILESYSTEM_TOOL_GROUP, execute: vi.fn() },
+        { name: 'grep', group: FILESYSTEM_TOOL_GROUP, execute: vi.fn() },
+        { name: 'memory', execute: vi.fn() },
+      ] as unknown as ClientSideTool[];
+      vi.mocked(deps.toolRegistry.getVisibleTools).mockReturnValue(tools);
+
+      const result = await server.handleRequest('listTools', {});
+
+      expect(result.tools.map(tool => [tool.name, tool.group])).toEqual([
+        ['filesystem', FILESYSTEM_TOOL_GROUP],
+        ['grep', FILESYSTEM_TOOL_GROUP],
+        ['memory', undefined],
+      ]);
+      // Wire-safe: no functions cross the worker boundary.
+      expect(result.tools[0]).not.toHaveProperty('execute');
     });
 
     it('discoverModels resolves the API def first then calls apiService', async () => {

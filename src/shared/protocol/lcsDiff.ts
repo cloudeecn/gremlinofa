@@ -2,7 +2,7 @@
  * Line-by-line diff: common prefix/suffix trimming plus a Longest Common
  * Subsequence (LCS) on the changed middle (a DP table for small middles, Myers
  * for large ones with few edits).
- * Produces unified diff output showing additions, removals, and unchanged lines.
+ * Produces diff lines (additions, removals, unchanged) and renders them as unified diffs.
  */
 
 export interface DiffLine {
@@ -279,4 +279,54 @@ export function filterDiffContext(diff: DiffLine[], contextLines: number): DiffH
   ranges.push([rangeStart, rangeEnd]);
 
   return ranges.map(([start, end]) => ({ startLine: start, lines: diff.slice(start, end + 1) }));
+}
+
+const UNIFIED_PREFIX: Record<DiffLine['type'], string> = { add: '+', remove: '-', same: ' ' };
+
+/** Hunk range as `diff -u` prints it: `,1` omitted, an empty side points at the line before. */
+function unifiedRange(start: number, count: number): string {
+  if (count === 0) return `${start - 1},0`;
+  return count === 1 ? `${start}` : `${start},${count}`;
+}
+
+/**
+ * Render a diff the way `diff -u` does: `---` / `+++` header, then one
+ * `@@ -start,count +start,count @@` hunk per changed region with
+ * `contextLines` of context. Only the header when nothing changed.
+ */
+export function formatUnifiedDiff(
+  diff: DiffLine[],
+  oldName: string,
+  newName: string,
+  contextLines = 3
+): string {
+  const out = [`--- ${oldName}`, `+++ ${newName}`];
+  let cursor = 0;
+  let oldLine = 1;
+  let newLine = 1;
+
+  for (const hunk of filterDiffContext(diff, contextLines)) {
+    for (; cursor < hunk.startLine; cursor++) {
+      if (diff[cursor].type !== 'add') oldLine++;
+      if (diff[cursor].type !== 'remove') newLine++;
+    }
+
+    let oldCount = 0;
+    let newCount = 0;
+    const body: string[] = [];
+    for (const line of hunk.lines) {
+      if (line.type !== 'add') oldCount++;
+      if (line.type !== 'remove') newCount++;
+      body.push(UNIFIED_PREFIX[line.type] + line.content);
+    }
+
+    out.push(`@@ -${unifiedRange(oldLine, oldCount)} +${unifiedRange(newLine, newCount)} @@`);
+    out.push(...body);
+
+    cursor += hunk.lines.length;
+    oldLine += oldCount;
+    newLine += newCount;
+  }
+
+  return out.join('\n');
 }

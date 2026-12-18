@@ -699,3 +699,65 @@ describe('VFS Project Operations', () => {
     });
   });
 });
+
+describe('VFS names that shadow Object.prototype members', () => {
+  const projectId = 'test-project';
+  const shadowNames = ['constructor', 'toString', 'hasOwnProperty', '__proto__'];
+
+  beforeEach(() => {
+    mockStorage.clear();
+  });
+
+  it.each(shadowNames)('/%s does not exist until created', async name => {
+    await createFile(projectId, '/other.txt', 'x');
+
+    expect(await exists(projectId, `/${name}`)).toBe(false);
+    expect(await isFile(projectId, `/${name}`)).toBe(false);
+    expect(await isDirectory(projectId, `/${name}`)).toBe(false);
+    await expect(readFile(projectId, `/${name}`)).rejects.toMatchObject({
+      code: 'PATH_NOT_FOUND',
+    });
+    await expect(vfs.stat(projectId, `/${name}/x`)).rejects.toMatchObject({
+      code: 'PATH_NOT_FOUND',
+    });
+  });
+
+  it.each(shadowNames)('/%s works as a file and as a parent directory', async name => {
+    await createFile(projectId, `/${name}`, 'file body');
+    await createFile(projectId, `/dir/${name}/inner.txt`, 'inner');
+
+    expect(await readFile(projectId, `/${name}`)).toBe('file body');
+    expect(await readFile(projectId, `/dir/${name}/inner.txt`)).toBe('inner');
+    expect((await readDir(projectId, '/')).map(e => e.name).sort()).toEqual(['dir', name].sort());
+    expect((await readDir(projectId, '/dir')).map(e => e.name)).toEqual([name]);
+  });
+
+  it('keeps every write path from turning __proto__ into the map prototype', async () => {
+    await mkdir(projectId, '/__proto__');
+    await vfs.writeFile(projectId, '/__proto__/w.txt', 'written');
+    await vfs.appendFile(projectId, '/a/__proto__', 'appended');
+    await createFile(projectId, '/src.txt', 'moved');
+    await rename(projectId, '/src.txt', '/b/__proto__');
+
+    expect(await isDirectory(projectId, '/__proto__')).toBe(true);
+    expect(await readFile(projectId, '/__proto__/w.txt')).toBe('written');
+    expect(await readFile(projectId, '/a/__proto__')).toBe('appended');
+    expect(await readFile(projectId, '/b/__proto__')).toBe('moved');
+    expect((await readDir(projectId, '/')).map(e => e.name).sort()).toEqual([
+      '__proto__',
+      'a',
+      'b',
+    ]);
+  });
+
+  it('restores an orphan to /__proto__', async () => {
+    await createFile(projectId, '/keep.txt', 'orphaned body');
+    await createFile(projectId, '/other.txt', 'replacement');
+    await rename(projectId, '/other.txt', '/keep.txt', undefined, true);
+    const [orphan] = await vfs.listOrphans(projectId);
+
+    await vfs.restoreOrphan(projectId, orphan.fileId, '/__proto__');
+
+    expect(await readFile(projectId, '/__proto__')).toBe('orphaned body');
+  });
+});

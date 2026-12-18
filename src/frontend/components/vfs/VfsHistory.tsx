@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Spinner from '../ui/Spinner';
 import VfsDiffView from './VfsDiffView';
 import type { VersionInfo, VfsAdapter } from '../../../shared/protocol/types/vfs';
-import { computeLcsDiff, filterDiffContext, getDiffStats, splitLines } from '../../lib/lcsDiff';
+import {
+  computeLcsDiff,
+  filterDiffContext,
+  getDiffStats,
+  splitLines,
+} from '../../../shared/protocol/lcsDiff';
 import { formatTimestamp } from '../../lib/messageFormatters';
 
 interface VfsHistoryProps {

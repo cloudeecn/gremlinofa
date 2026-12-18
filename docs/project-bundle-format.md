@@ -58,10 +58,10 @@ When imported, a fresh `id`, `createdAt`, and `lastUsedAt` are generated automat
 | `metadataIncludeCost`          | boolean                 | (off)   | Include cost in metadata.                                                                   |
 | `metadataTemplate`             | string                  | (none)  | Custom metadata template string.                                                            |
 | `metadataNewContext`           | boolean                 | (off)   | Start fresh context for metadata.                                                           |
-| `enabledTools`                 | string[]                | (none)  | Enabled tools: `"memory"`, `"javascript"`, `"filesystem"`, `"minion"`, etc.                 |
+| `enabledTools`                 | string[]                | (none)  | Enabled tools: `"memory"`, `"javascript"`, `"filesystem"`, `"grep"`, `"minion"`, etc.       |
 | `toolOptions`                  | object                  | (none)  | Per-tool config. See [tool options](#tool-options).                                         |
 | `disableStream`                | boolean                 | `false` | Disable streaming (use non-streaming API).                                                  |
-| `noLineNumbers`                | boolean                 | `false` | Strip line numbers from filesystem/memory tool output.                                      |
+| `noLineNumbers`                | boolean                 | `false` | Strip line numbers from filesystem/memory/grep tool output.                                 |
 | `remoteVfsUrl`                 | string                  | (none)  | Remote VFS backend URL. Its password is never exported, see [secrets](#secrets-stay-home).  |
 
 ### Tool Options
@@ -182,7 +182,7 @@ A project with system prompt, model config, and a few files:
     "maxOutputTokens": 8192,
     "enableReasoning": true,
     "reasoningBudgetTokens": 4000,
-    "enabledTools": ["memory", "filesystem"],
+    "enabledTools": ["memory", "filesystem", "grep"],
     "toolOptions": {
       "memory": { "useSystemPrompt": true }
     }

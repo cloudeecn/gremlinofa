@@ -61,9 +61,10 @@ describe('checkpointTool', () => {
       expect((opt as { default: number }).default).toBe(0);
     });
 
-    it('should have 6 tidy boolean options defaulting to true', () => {
+    it('should have 7 tidy boolean options defaulting to true', () => {
       const tidyIds = [
         'tidyFilesystem',
+        'tidyGrep',
         'tidyMemory',
         'tidyJavascript',
         'tidyMinion',

@@ -40,6 +40,16 @@ vi.mock('../../../hooks/useAlert', () => ({
   }),
 }));
 
+// vi.mock factories are hoisted above imports, so the group lives in vi.hoisted.
+const { FILESYSTEM_GROUP } = vi.hoisted(() => ({
+  FILESYSTEM_GROUP: {
+    id: 'filesystem',
+    displayName: 'Filesystem',
+    displaySubtitle: "Read, write and search the project's files",
+    primaryTool: 'filesystem',
+  },
+}));
+
 // Mock gremlinClient.listTools — ProjectSettingsView now reads the tool
 // inventory through the protocol instead of importing the in-process
 // registry directly.
@@ -76,9 +86,20 @@ vi.mock('../../../client', () => ({
       },
       {
         name: 'filesystem',
-        displayName: 'Filesystem Access',
+        displayName: 'Read & write',
         displaySubtitle: 'Read/write VFS files (/memories readonly)',
-        optionDefinitions: [],
+        group: FILESYSTEM_GROUP,
+        optionDefinitions: [
+          { type: 'boolean', id: 'memoriesWritable', label: 'Writable /memories', default: false },
+        ],
+      },
+      {
+        name: 'grep',
+        displayName: 'Search (grep)',
+        group: FILESYSTEM_GROUP,
+        optionDefinitions: [
+          { type: 'boolean', id: 'respectGitignore', label: 'Respect .gitignore', default: true },
+        ],
       },
       {
         name: 'minion',
@@ -343,6 +364,92 @@ describe('ProjectSettingsView tool number options', () => {
     fireEvent.change(input, { target: { value: '' } });
     fireEvent.change(input, { target: { value: '8' } });
     expect(input.value).toBe('8');
+  });
+});
+
+describe('ProjectSettingsView Filesystem umbrella', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  afterEach(() => {
+    mockProject.enabledTools = [];
+    mockProject.toolOptions = undefined;
+  });
+
+  async function renderWithTools(enabledTools: string[]) {
+    mockProject.enabledTools = enabledTools;
+    render(
+      <MemoryRouter>
+        <ProjectSettingsView projectId="project-1" />
+      </MemoryRouter>
+    );
+    await act(async () => {});
+  }
+
+  const umbrella = () => fieldByLabel('Filesystem');
+  const grepToggle = () => document.getElementById('tool-grep') as HTMLInputElement | null;
+
+  async function savedPatch() {
+    await act(async () => {
+      fireEvent.click(screen.getByText('Save'));
+    });
+    return mockUpdateProject.mock.calls[0][0] as {
+      enabledTools?: string[];
+      toolOptions?: Record<string, Record<string, unknown>>;
+    };
+  }
+
+  it('turns on both tools with their option defaults when ticked', async () => {
+    await renderWithTools([]);
+    expect(umbrella()).not.toBeChecked();
+    expect(grepToggle()).toBeNull();
+
+    fireEvent.click(umbrella());
+
+    expect(umbrella()).toBeChecked();
+    expect(grepToggle()).toBeChecked();
+    const patch = await savedPatch();
+    expect(patch.enabledTools).toEqual(['filesystem', 'grep']);
+    expect(patch.toolOptions).toEqual({
+      filesystem: { memoriesWritable: false },
+      grep: { respectGitignore: true },
+    });
+  });
+
+  it('turns off every member when unticked', async () => {
+    await renderWithTools(['memory', 'filesystem', 'grep']);
+    expect(umbrella()).toBeChecked();
+
+    fireEvent.click(umbrella());
+
+    expect(umbrella()).not.toBeChecked();
+    expect(grepToggle()).toBeNull();
+    expect((await savedPatch()).enabledTools).toEqual(['memory']);
+  });
+
+  it('shows an existing filesystem-only project ticked, with grep off', async () => {
+    await renderWithTools(['filesystem']);
+
+    expect(umbrella()).toBeChecked();
+    expect(grepToggle()).not.toBeChecked();
+    // The primary member has no checkbox of its own but keeps its options.
+    expect(screen.getByText('Read & write')).toBeInTheDocument();
+    expect(document.getElementById('tool-filesystem')).toBeNull();
+    expect(fieldByLabel('Writable /memories')).not.toBeChecked();
+
+    fireEvent.click(grepToggle()!);
+    expect((await savedPatch()).enabledTools).toEqual(['filesystem', 'grep']);
+  });
+
+  it('keeps an imported grep-only state visible, and ticking adds filesystem', async () => {
+    await renderWithTools(['grep']);
+
+    expect(umbrella()).not.toBeChecked();
+    expect(grepToggle()).toBeChecked();
+
+    fireEvent.click(umbrella());
+    expect((await savedPatch()).enabledTools).toEqual(['grep', 'filesystem']);
   });
 });
 

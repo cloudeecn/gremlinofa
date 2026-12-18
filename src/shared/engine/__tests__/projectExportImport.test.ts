@@ -435,6 +435,28 @@ describe('projectImport', () => {
   });
 
   describe('buildTreeFromEntries', () => {
+    it('stores names that shadow Object.prototype members as own entries', () => {
+      const { tree, fileEntries } = buildTreeFromEntries([
+        { path: '/__proto__/a.txt', content: 'a' },
+        { path: '/constructor', content: 'c' },
+        { path: '/toString', type: 'directory' },
+      ]);
+
+      expect(Object.getPrototypeOf(tree.children)).toBe(Object.prototype);
+      expect(Object.keys(tree.children).sort()).toEqual(['__proto__', 'constructor', 'toString']);
+      expect(tree.children['__proto__'].children!['a.txt'].type).toBe('file');
+      expect(tree.children['constructor'].type).toBe('file');
+      expect(tree.children['toString'].type).toBe('dir');
+      expect(fileEntries).toHaveLength(2);
+
+      const roundTrip = JSON.parse(JSON.stringify(tree)) as typeof tree;
+      expect(Object.keys(roundTrip.children).sort()).toEqual([
+        '__proto__',
+        'constructor',
+        'toString',
+      ]);
+    });
+
     it('should create file nodes with parent directories', () => {
       const entries: BundleFileEntry[] = [
         { path: '/src/app.ts', content: 'code' },

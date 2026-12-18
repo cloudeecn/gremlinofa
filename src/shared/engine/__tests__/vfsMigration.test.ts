@@ -1,45 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { migrateProjectVfs, migrateProjectVfsBulk } from '../vfsMigration';
 import type { VfsAdapter } from '../../services/vfs/vfsAdapter';
+import { createMockVfsAdapter } from '../../services/vfs/__tests__/_vfsTestHelpers';
 import type { DirEntry, MigrationFileData, ReadFileResult } from '../../services/vfs/vfsService';
 
-function createMockAdapter(): VfsAdapter {
-  return {
-    readDir: vi.fn(),
-    readFile: vi.fn(),
-    readFileWithMeta: vi.fn(),
-    writeFile: vi.fn(),
-    createFile: vi.fn(),
-    deleteFile: vi.fn(),
-    mkdir: vi.fn(),
-    rmdir: vi.fn(),
-    rename: vi.fn(),
-    exists: vi.fn(),
-    isFile: vi.fn(),
-    isDirectory: vi.fn(),
-    stat: vi.fn(),
-    hasVfs: vi.fn(),
-    clearVfs: vi.fn(),
-    strReplace: vi.fn(),
-    insert: vi.fn(),
-    appendFile: vi.fn(),
-    getFileMeta: vi.fn(),
-    getFileId: vi.fn(),
-    listVersions: vi.fn(),
-    getVersion: vi.fn(),
-    dropOldVersions: vi.fn(),
-    listOrphans: vi.fn(),
-    restoreOrphan: vi.fn(),
-    purgeOrphan: vi.fn(),
-    copyFile: vi.fn(),
-    deletePath: vi.fn(),
-    deletePaths: vi.fn(),
-    createFileGuarded: vi.fn(),
-    ensureDirAndWrite: vi.fn(),
-    writeFileWithHistory: vi.fn(),
-    compactProject: vi.fn(),
-  } as VfsAdapter;
-}
+const createMockAdapter = createMockVfsAdapter;
 
 describe('migrateProjectVfs', () => {
   let source: VfsAdapter;
@@ -83,9 +48,9 @@ describe('migrateProjectVfs', () => {
     vi.mocked(source.readDir).mockResolvedValue(entries);
     vi.mocked(source.getFileId).mockResolvedValue('/doc.txt');
     vi.mocked(source.listVersions).mockResolvedValue([
-      { version: 3, createdAt: 3000 },
-      { version: 1, createdAt: 1000 },
-      { version: 2, createdAt: 2000 },
+      { version: 3, createdAt: 3000, size: 10 },
+      { version: 1, createdAt: 1000, size: 10 },
+      { version: 2, createdAt: 2000, size: 10 },
     ]);
     vi.mocked(source.getVersion)
       .mockResolvedValueOnce('v1 content') // version 1

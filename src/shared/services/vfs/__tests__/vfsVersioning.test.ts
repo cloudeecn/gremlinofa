@@ -22,8 +22,18 @@ const vfs = createVfsService(
   stubStorage as unknown as UnifiedStorage,
   stubEncryption as unknown as EncryptionCore
 );
-const { createFile, updateFile, getFileMeta, getFileId, getVersion, listVersions, rename, mkdir } =
-  vfs;
+const {
+  createFile,
+  updateFile,
+  writeFile,
+  getFileMeta,
+  getFileId,
+  getVersion,
+  readVersion,
+  listVersions,
+  rename,
+  mkdir,
+} = vfs;
 
 describe('VFS Versioning', () => {
   const projectId = 'test-project';
@@ -146,6 +156,79 @@ describe('VFS Versioning', () => {
     it('returns empty array for non-existent fileId', async () => {
       const versions = await listVersions(projectId, 'non_existent_file_id');
       expect(versions).toEqual([]);
+    });
+  });
+
+  describe('version sizes', () => {
+    it('reports the stored content length of every version', async () => {
+      await createFile(projectId, '/test.txt', 'abc');
+      await updateFile(projectId, '/test.txt', 'abcdefgh');
+
+      const fileId = await getFileId(projectId, '/test.txt');
+      const versions = await listVersions(projectId, fileId!);
+
+      expect(versions.map(v => v.size)).toEqual([3, 8]);
+    });
+  });
+
+  describe('readVersion', () => {
+    it('returns a past text version typed like readFileWithMeta', async () => {
+      await createFile(projectId, '/test.txt', 'first');
+      await updateFile(projectId, '/test.txt', 'second');
+
+      expect(await readVersion(projectId, '/test.txt', 1)).toEqual({
+        content: 'first',
+        isBinary: false,
+        mime: 'text/plain',
+      });
+      expect((await readVersion(projectId, '/test.txt', 2))?.content).toBe('second');
+    });
+
+    it('returns binary versions as base64 with a buffer', async () => {
+      const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]);
+      await writeFile(projectId, '/img.png', png);
+      await writeFile(projectId, '/img.png', new Uint8Array([0x89, 0x50, 0x4e, 0x47, 3, 4]));
+
+      const v1 = await readVersion(projectId, '/img.png', 1);
+
+      expect(v1?.isBinary).toBe(true);
+      expect(v1?.mime).toBe('image/png');
+      expect(new Uint8Array(v1!.buffer!)).toEqual(png);
+    });
+
+    it('returns null for a version that is not stored', async () => {
+      await createFile(projectId, '/test.txt', 'only');
+
+      expect(await readVersion(projectId, '/test.txt', 5)).toBeNull();
+      expect(await readVersion(projectId, '/test.txt', 0)).toBeNull();
+    });
+
+    it('throws for missing paths and directories', async () => {
+      await mkdir(projectId, '/dir');
+
+      await expect(readVersion(projectId, '/missing.txt', 1)).rejects.toMatchObject({
+        code: 'PATH_NOT_FOUND',
+      });
+      await expect(readVersion(projectId, '/dir', 1)).rejects.toMatchObject({
+        code: 'NOT_A_FILE',
+      });
+    });
+  });
+
+  describe('namespaced lookups', () => {
+    const namespace = '/minions/coder';
+
+    it('resolves getFileMeta, getFileId and readVersion inside the namespace', async () => {
+      await createFile(projectId, '/notes.md', 'root');
+      await writeFile(projectId, '/notes.md', 'minion 1', namespace);
+      await writeFile(projectId, '/notes.md', 'minion 2', namespace);
+
+      expect((await getFileMeta(projectId, '/notes.md', namespace))?.version).toBe(2);
+      expect((await getFileMeta(projectId, '/notes.md'))?.version).toBe(1);
+      expect(await getFileId(projectId, '/notes.md', namespace)).toBe(
+        await getFileId(projectId, '/minions/coder/notes.md')
+      );
+      expect((await readVersion(projectId, '/notes.md', 1, namespace))?.content).toBe('minion 1');
     });
   });
 

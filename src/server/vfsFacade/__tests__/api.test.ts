@@ -7,6 +7,8 @@ import type { AddressInfo } from 'net';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
+import type { GrepScan } from '../../../shared/services/vfs/grep/grepTypes';
+import { grepQuery } from '../../../shared/services/vfs/grep/__tests__/_grepQuery';
 
 let server: Server;
 let baseUrl: string;
@@ -796,6 +798,94 @@ describe('rm-many', () => {
   it('rejects a malformed body', async () => {
     const res = await api('POST', `/rm-many?projectId=${PROJECT}`, { body: { paths: '/a' } });
     expect(res.status).toBe(400);
+  });
+});
+
+describe('grep', () => {
+  const projectDir = () => path.join(tmpDir, 'testuser', PROJECT);
+
+  /** Plain `fs` writes: `/write` keeps versions, which a search doesn't need. */
+  async function plant(files: Record<string, string>): Promise<void> {
+    for (const [rel, content] of Object.entries(files)) {
+      const abs = path.join(projectDir(), rel);
+      await fs.mkdir(path.dirname(abs), { recursive: true });
+      await fs.writeFile(abs, content);
+    }
+  }
+
+  const grep = (body: unknown) => api('POST', `/grep?projectId=${PROJECT}`, { body });
+  const paths = (scan: GrepScan) => scan.files.map(file => file.path);
+
+  beforeEach(async () => {
+    await plant({
+      'a.txt': 'needle\n',
+      '.env': 'needle=1\n',
+      '.gitignore': 'ignored/\n',
+      'ignored/c.txt': 'needle\n',
+      'minions/coder/src/b.ts': 'const needle = 1;\nexport {};\n',
+    });
+  });
+
+  it('searches what ls lists and observes .gitignore', async () => {
+    const res = await grep({ query: grepQuery({ mode: 'count' }), root: '/' });
+    expect(res.status).toBe(200);
+    const scan = (await res.json()) as GrepScan;
+    expect(paths(scan)).toEqual(['/a.txt', '/minions/coder/src/b.ts']);
+    expect(scan.stats).toEqual({
+      searched: 2,
+      skippedBinary: 0,
+      skippedLarge: 0,
+      skippedLongLines: 0,
+      ignored: 1,
+    });
+  });
+
+  it('answers in the path space of root', async () => {
+    const res = await grep({
+      query: grepQuery({ path: '/src', mode: 'content', after: 1 }),
+      root: '/minions/coder',
+    });
+    expect(res.status).toBe(200);
+    const scan = (await res.json()) as GrepScan;
+    expect(scan.files).toEqual([
+      expect.objectContaining({
+        path: '/src/b.ts',
+        lines: [
+          { n: 1, text: 'const needle = 1;', match: true },
+          { n: 2, text: 'export {};', match: false },
+        ],
+      }),
+    ]);
+  });
+
+  it.each([
+    ['no root', { query: grepQuery() }],
+    ['a relative root', { query: grepQuery(), root: 'minions' }],
+    ['no query', { root: '/' }],
+    ['a query missing fields', { query: { pattern: 'needle' }, root: '/' }],
+    ['an unknown type', { query: grepQuery({ type: 'cobol' }), root: '/' }],
+    ['an invalid pattern', { query: grepQuery({ pattern: '(?<=x)y' }), root: '/' }],
+  ])('rejects %s with 400', async (_, body) => {
+    const res = await grep(body);
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toEqual(expect.any(String));
+  });
+
+  it('tags query errors INVALID_QUERY', async () => {
+    const res = await grep({ query: grepQuery({ pattern: '(' }), root: '/' });
+    expect(await res.json()).toMatchObject({ code: 'INVALID_QUERY', error: /Invalid regex/ });
+  });
+
+  it('answers a missing path with a 404 that carries a code', async () => {
+    const res = await grep({ query: grepQuery({ path: '/nope' }), root: '/' });
+    expect(res.status).toBe(404);
+    expect(await res.json()).toEqual({ error: 'Path not found: /nope', code: 'PATH_NOT_FOUND' });
+  });
+
+  it('refuses a start path through a symlink', async () => {
+    await fs.symlink(path.join(projectDir(), 'minions'), path.join(projectDir(), 'link'));
+    const res = await grep({ query: grepQuery({ path: '/link' }), root: '/' });
+    expect(res.status).toBe(403);
   });
 });
 

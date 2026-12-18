@@ -9,9 +9,11 @@ import type {
   APIType,
   GptCacheTtl,
   ModelReference,
+  ToolGroupInfo,
   ToolOptionValue,
   Verbosity,
 } from '../../../shared/protocol/types';
+import type { ToolInventoryEntry } from '../../../shared/protocol/protocol';
 import {
   isBooleanOption,
   isNumberOption,
@@ -199,6 +201,367 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
       return;
     }
     navigate('/');
+  };
+
+  /**
+   * One tool's toggle and, while it's on, its options. `withToggle: false` is
+   * a group's primary member: the umbrella checkbox stands in for its own.
+   */
+  const renderToolRow = (tool: ToolInventoryEntry, withToggle = true) => (
+    <div key={tool.name}>
+      {/* Tool toggle */}
+      {withToggle ? (
+        <div className="flex items-center justify-between">
+          <div>
+            <label
+              htmlFor={`tool-${tool.name}`}
+              className="cursor-pointer text-sm font-medium text-gray-900"
+            >
+              {tool.displayName || tool.name}
+            </label>
+            {tool.displaySubtitle && (
+              <p className="text-xs text-gray-500">{tool.displaySubtitle}</p>
+            )}
+          </div>
+          <input
+            id={`tool-${tool.name}`}
+            type="checkbox"
+            checked={isToolEnabled(tool.name)}
+            onChange={e => toggleTool(tool.name, e.target.checked)}
+            className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+      ) : (
+        <div>
+          <span className="text-sm font-medium text-gray-900">{tool.displayName || tool.name}</span>
+          {tool.displaySubtitle && <p className="text-xs text-gray-500">{tool.displaySubtitle}</p>}
+        </div>
+      )}
+
+      {/* Tool options - nested under tool toggle when enabled */}
+      {isToolEnabled(tool.name) && tool.optionDefinitions && tool.optionDefinitions.length > 0 && (
+        <div className="mt-2 ml-4 space-y-3 border-l-2 border-gray-200 pl-4">
+          {tool.optionDefinitions.map(opt => {
+            // visibleWhen: skip if sibling option doesn't match
+            if (opt.visibleWhen) {
+              const { optionId, value } = opt.visibleWhen;
+              const siblingDef = tool.optionDefinitions?.find(o => o.id === optionId);
+              const siblingDefault =
+                siblingDef && 'default' in siblingDef ? siblingDef.default : undefined;
+              const current = getToolOptionValue(
+                tool.name,
+                optionId,
+                siblingDefault as ToolOptionValue
+              );
+              const matches = Array.isArray(value)
+                ? (value as ReadonlyArray<unknown>).includes(current)
+                : current === value;
+              if (!matches) return null;
+            }
+
+            // Boolean option - checkbox
+            if (isBooleanOption(opt)) {
+              return (
+                <div key={opt.id} className="flex items-center justify-between">
+                  <div>
+                    <label
+                      htmlFor={`tool-${tool.name}-${opt.id}`}
+                      className="cursor-pointer text-sm font-medium text-gray-900"
+                    >
+                      {opt.label}
+                    </label>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  <input
+                    id={`tool-${tool.name}-${opt.id}`}
+                    type="checkbox"
+                    checked={Boolean(getToolOptionValue(tool.name, opt.id, opt.default))}
+                    onChange={e => setToolOptionValue(tool.name, opt.id, e.target.checked)}
+                    className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
+                  />
+                </div>
+              );
+            }
+
+            // Select option - segmented button group
+            if (isSelectOption(opt)) {
+              const raw = getToolOptionValue(tool.name, opt.id, opt.default);
+              const selectedValue = typeof raw === 'string' ? raw : opt.default;
+              return (
+                <div key={opt.id}>
+                  <div className="mb-1">
+                    <span className="text-sm font-medium text-gray-900">{opt.label}</span>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {opt.choices.map(choice => (
+                      <button
+                        key={choice.value}
+                        type="button"
+                        onClick={() => setToolOptionValue(tool.name, opt.id, choice.value)}
+                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                          selectedValue === choice.value
+                            ? 'border-blue-500 bg-blue-50 text-blue-700'
+                            : 'border-gray-300 bg-white text-gray-600 hover:border-gray-400'
+                        }`}
+                      >
+                        {choice.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            }
+
+            // Number option - inline number input
+            if (isNumberOption(opt)) {
+              const raw = getToolOptionValue(tool.name, opt.id, opt.default);
+              const numValue = typeof raw === 'number' ? raw : opt.default;
+              return (
+                <div key={opt.id} className="flex items-center justify-between">
+                  <div>
+                    <label
+                      htmlFor={`tool-${tool.name}-${opt.id}`}
+                      className="cursor-pointer text-sm font-medium text-gray-900"
+                    >
+                      {opt.label}
+                    </label>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  <NumberInput
+                    id={`tool-${tool.name}-${opt.id}`}
+                    value={numValue}
+                    min={opt.min}
+                    max={opt.max}
+                    integer
+                    onChange={next => setToolOptionValue(tool.name, opt.id, next)}
+                    className="w-20 rounded border border-gray-300 px-2 py-1 text-base text-gray-900 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+              );
+            }
+
+            // Longtext option - preview with edit button
+            if (isLongtextOption(opt)) {
+              const value = getToolOptionValue(tool.name, opt.id, opt.default);
+              const textValue = typeof value === 'string' ? value : '';
+              return (
+                <div key={opt.id}>
+                  <div className="mb-1">
+                    <span className="text-sm font-medium text-gray-900">{opt.label}</span>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  <div
+                    onClick={() =>
+                      setLongtextModal({
+                        toolName: tool.name,
+                        optionId: opt.id,
+                        title: opt.label,
+                        placeholder: opt.placeholder,
+                      })
+                    }
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setLongtextModal({
+                          toolName: tool.name,
+                          optionId: opt.id,
+                          title: opt.label,
+                          placeholder: opt.placeholder,
+                        });
+                      }
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-gray-300 bg-white p-2 text-sm transition-colors hover:border-gray-400"
+                  >
+                    <span
+                      className={`min-w-0 flex-1 truncate ${textValue ? 'text-gray-900' : 'text-gray-500'}`}
+                    >
+                      {textValue || opt.placeholder || 'Not configured...'}
+                    </span>
+                    <span className="ml-2 flex-shrink-0 text-gray-600">✏️</span>
+                  </div>
+                </div>
+              );
+            }
+
+            // Model option - model selector button
+            if (isModelOption(opt)) {
+              const value = form.toolOptions[tool.name]?.[opt.id];
+              const modelRef = isModelReference(value) ? value : undefined;
+              return (
+                <div key={opt.id}>
+                  <div className="mb-1">
+                    <span className="text-sm font-medium text-gray-900">{opt.label}</span>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  <div
+                    onClick={() =>
+                      setModelOptionModal({
+                        toolName: tool.name,
+                        optionId: opt.id,
+                        title: opt.label,
+                      })
+                    }
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setModelOptionModal({
+                          toolName: tool.name,
+                          optionId: opt.id,
+                          title: opt.label,
+                        });
+                      }
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-gray-300 bg-white p-2 text-sm transition-colors hover:border-gray-400"
+                  >
+                    <span
+                      className={`min-w-0 flex-1 truncate ${modelRef ? 'text-gray-900' : 'text-gray-500'}`}
+                    >
+                      {getModelDisplayText(modelRef)}
+                    </span>
+                    <span className="ml-2 flex-shrink-0 text-gray-600">▼</span>
+                  </div>
+                </div>
+              );
+            }
+
+            // Model list option - list with add/remove
+            if (isModelListOption(opt)) {
+              const value = form.toolOptions[tool.name]?.[opt.id];
+              const modelList: ModelReference[] = isModelReferenceArray(value) ? value : [];
+              return (
+                <div key={opt.id}>
+                  <div className="mb-1">
+                    <span className="text-sm font-medium text-gray-900">{opt.label}</span>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  {/* Model rows */}
+                  <div className="space-y-1">
+                    {modelList.map((ref, idx) => (
+                      <div
+                        key={`${ref.apiDefinitionId}:${ref.modelId}`}
+                        className="flex items-center justify-between rounded-lg border border-gray-200 bg-white p-2 text-sm"
+                      >
+                        <span className="min-w-0 flex-1 truncate text-gray-900">
+                          {getModelDisplayText(ref)}
+                        </span>
+                        <button
+                          onClick={() => {
+                            const updated = modelList.filter((_, i) => i !== idx);
+                            setToolOptionValue(tool.name, opt.id, updated);
+                          }}
+                          className="ml-2 flex-shrink-0 text-gray-400 hover:text-red-500"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ))}
+                    {/* Add button */}
+                    <button
+                      onClick={() =>
+                        setModelListAddModal({
+                          toolName: tool.name,
+                          optionId: opt.id,
+                          title: `Add ${opt.label}`,
+                        })
+                      }
+                      className="flex w-full items-center justify-center rounded-lg border-2 border-dashed border-gray-300 p-2 text-sm text-gray-500 transition-colors hover:border-gray-400 hover:text-gray-700"
+                    >
+                      ＋ Add Model
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
+            // Text option - inline text input, masked when it holds a credential
+            if (isTextOption(opt)) {
+              const value = getToolOptionValue(tool.name, opt.id, opt.default);
+              const textValue = typeof value === 'string' ? value : '';
+              const inputId = `tool-${tool.name}-${opt.id}`;
+              return (
+                <div key={opt.id}>
+                  <div className="mb-1">
+                    <label htmlFor={inputId} className="text-sm font-medium text-gray-900">
+                      {opt.label}
+                    </label>
+                    {opt.subtitle && <p className="text-xs text-gray-500">{opt.subtitle}</p>}
+                  </div>
+                  {opt.secret ? (
+                    <SecretInput
+                      id={inputId}
+                      label={opt.label}
+                      value={textValue}
+                      onChange={next => setToolOptionValue(tool.name, opt.id, next)}
+                      placeholder={opt.placeholder}
+                      className={TOOL_TEXT_INPUT_CLASS}
+                    />
+                  ) : (
+                    <input
+                      id={inputId}
+                      type="text"
+                      value={textValue}
+                      onChange={e => setToolOptionValue(tool.name, opt.id, e.target.value)}
+                      placeholder={opt.placeholder}
+                      className={TOOL_TEXT_INPUT_CLASS}
+                    />
+                  )}
+                </div>
+              );
+            }
+
+            return null;
+          })}
+        </div>
+      )}
+    </div>
+  );
+
+  /**
+   * A settings umbrella (e.g. Filesystem). Its checkbox mirrors the primary
+   * member; ticking it turns on every member, unticking turns them all off.
+   * Members show while any of them is on, so a state imported without the
+   * primary member stays visible.
+   */
+  const renderToolGroup = (group: ToolGroupInfo, members: ToolInventoryEntry[]) => {
+    const setGroupEnabled = (enabled: boolean) => {
+      for (const member of members) {
+        if (isToolEnabled(member.name) !== enabled) toggleTool(member.name, enabled);
+      }
+    };
+    return (
+      <div key={`group-${group.id}`}>
+        <div className="flex items-center justify-between">
+          <div>
+            <label
+              htmlFor={`tool-group-${group.id}`}
+              className="cursor-pointer text-sm font-medium text-gray-900"
+            >
+              {group.displayName}
+            </label>
+            {group.displaySubtitle && (
+              <p className="text-xs text-gray-500">{group.displaySubtitle}</p>
+            )}
+          </div>
+          <input
+            id={`tool-group-${group.id}`}
+            type="checkbox"
+            checked={isToolEnabled(group.primaryTool)}
+            onChange={e => setGroupEnabled(e.target.checked)}
+            className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
+          />
+        </div>
+        {members.some(member => isToolEnabled(member.name)) && (
+          <div className="mt-2 ml-4 space-y-4 border-l-2 border-gray-200 pl-4">
+            {members.map(member => renderToolRow(member, member.name !== group.primaryTool))}
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -821,353 +1184,18 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                   Client-side
                 </p>
 
-                {availableTools.map(tool => (
-                  <div key={tool.name}>
-                    {/* Tool toggle */}
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <label
-                          htmlFor={`tool-${tool.name}`}
-                          className="cursor-pointer text-sm font-medium text-gray-900"
-                        >
-                          {tool.displayName || tool.name}
-                        </label>
-                        {tool.displaySubtitle && (
-                          <p className="text-xs text-gray-500">{tool.displaySubtitle}</p>
-                        )}
-                      </div>
-                      <input
-                        id={`tool-${tool.name}`}
-                        type="checkbox"
-                        checked={isToolEnabled(tool.name)}
-                        onChange={e => toggleTool(tool.name, e.target.checked)}
-                        className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
-                      />
-                    </div>
-
-                    {/* Tool options - nested under tool toggle when enabled */}
-                    {isToolEnabled(tool.name) &&
-                      tool.optionDefinitions &&
-                      tool.optionDefinitions.length > 0 && (
-                        <div className="mt-2 ml-4 space-y-3 border-l-2 border-gray-200 pl-4">
-                          {tool.optionDefinitions.map(opt => {
-                            // visibleWhen: skip if sibling option doesn't match
-                            if (opt.visibleWhen) {
-                              const { optionId, value } = opt.visibleWhen;
-                              const siblingDef = tool.optionDefinitions?.find(
-                                o => o.id === optionId
-                              );
-                              const siblingDefault =
-                                siblingDef && 'default' in siblingDef
-                                  ? siblingDef.default
-                                  : undefined;
-                              const current = getToolOptionValue(
-                                tool.name,
-                                optionId,
-                                siblingDefault as ToolOptionValue
-                              );
-                              const matches = Array.isArray(value)
-                                ? (value as ReadonlyArray<unknown>).includes(current)
-                                : current === value;
-                              if (!matches) return null;
-                            }
-
-                            // Boolean option - checkbox
-                            if (isBooleanOption(opt)) {
-                              return (
-                                <div key={opt.id} className="flex items-center justify-between">
-                                  <div>
-                                    <label
-                                      htmlFor={`tool-${tool.name}-${opt.id}`}
-                                      className="cursor-pointer text-sm font-medium text-gray-900"
-                                    >
-                                      {opt.label}
-                                    </label>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  <input
-                                    id={`tool-${tool.name}-${opt.id}`}
-                                    type="checkbox"
-                                    checked={Boolean(
-                                      getToolOptionValue(tool.name, opt.id, opt.default)
-                                    )}
-                                    onChange={e =>
-                                      setToolOptionValue(tool.name, opt.id, e.target.checked)
-                                    }
-                                    className="h-5 w-5 cursor-pointer rounded text-blue-600 focus:ring-2 focus:ring-blue-500"
-                                  />
-                                </div>
-                              );
-                            }
-
-                            // Select option - segmented button group
-                            if (isSelectOption(opt)) {
-                              const raw = getToolOptionValue(tool.name, opt.id, opt.default);
-                              const selectedValue = typeof raw === 'string' ? raw : opt.default;
-                              return (
-                                <div key={opt.id}>
-                                  <div className="mb-1">
-                                    <span className="text-sm font-medium text-gray-900">
-                                      {opt.label}
-                                    </span>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  <div className="flex flex-wrap gap-1">
-                                    {opt.choices.map(choice => (
-                                      <button
-                                        key={choice.value}
-                                        type="button"
-                                        onClick={() =>
-                                          setToolOptionValue(tool.name, opt.id, choice.value)
-                                        }
-                                        className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                                          selectedValue === choice.value
-                                            ? 'border-blue-500 bg-blue-50 text-blue-700'
-                                            : 'border-gray-300 bg-white text-gray-600 hover:border-gray-400'
-                                        }`}
-                                      >
-                                        {choice.label}
-                                      </button>
-                                    ))}
-                                  </div>
-                                </div>
-                              );
-                            }
-
-                            // Number option - inline number input
-                            if (isNumberOption(opt)) {
-                              const raw = getToolOptionValue(tool.name, opt.id, opt.default);
-                              const numValue = typeof raw === 'number' ? raw : opt.default;
-                              return (
-                                <div key={opt.id} className="flex items-center justify-between">
-                                  <div>
-                                    <label
-                                      htmlFor={`tool-${tool.name}-${opt.id}`}
-                                      className="cursor-pointer text-sm font-medium text-gray-900"
-                                    >
-                                      {opt.label}
-                                    </label>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  <NumberInput
-                                    id={`tool-${tool.name}-${opt.id}`}
-                                    value={numValue}
-                                    min={opt.min}
-                                    max={opt.max}
-                                    integer
-                                    onChange={next => setToolOptionValue(tool.name, opt.id, next)}
-                                    className="w-20 rounded border border-gray-300 px-2 py-1 text-base text-gray-900 focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
-                                  />
-                                </div>
-                              );
-                            }
-
-                            // Longtext option - preview with edit button
-                            if (isLongtextOption(opt)) {
-                              const value = getToolOptionValue(tool.name, opt.id, opt.default);
-                              const textValue = typeof value === 'string' ? value : '';
-                              return (
-                                <div key={opt.id}>
-                                  <div className="mb-1">
-                                    <span className="text-sm font-medium text-gray-900">
-                                      {opt.label}
-                                    </span>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  <div
-                                    onClick={() =>
-                                      setLongtextModal({
-                                        toolName: tool.name,
-                                        optionId: opt.id,
-                                        title: opt.label,
-                                        placeholder: opt.placeholder,
-                                      })
-                                    }
-                                    onKeyDown={e => {
-                                      if (e.key === 'Enter' || e.key === ' ') {
-                                        e.preventDefault();
-                                        setLongtextModal({
-                                          toolName: tool.name,
-                                          optionId: opt.id,
-                                          title: opt.label,
-                                          placeholder: opt.placeholder,
-                                        });
-                                      }
-                                    }}
-                                    role="button"
-                                    tabIndex={0}
-                                    className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-gray-300 bg-white p-2 text-sm transition-colors hover:border-gray-400"
-                                  >
-                                    <span
-                                      className={`min-w-0 flex-1 truncate ${textValue ? 'text-gray-900' : 'text-gray-500'}`}
-                                    >
-                                      {textValue || opt.placeholder || 'Not configured...'}
-                                    </span>
-                                    <span className="ml-2 flex-shrink-0 text-gray-600">✏️</span>
-                                  </div>
-                                </div>
-                              );
-                            }
-
-                            // Model option - model selector button
-                            if (isModelOption(opt)) {
-                              const value = form.toolOptions[tool.name]?.[opt.id];
-                              const modelRef = isModelReference(value) ? value : undefined;
-                              return (
-                                <div key={opt.id}>
-                                  <div className="mb-1">
-                                    <span className="text-sm font-medium text-gray-900">
-                                      {opt.label}
-                                    </span>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  <div
-                                    onClick={() =>
-                                      setModelOptionModal({
-                                        toolName: tool.name,
-                                        optionId: opt.id,
-                                        title: opt.label,
-                                      })
-                                    }
-                                    onKeyDown={e => {
-                                      if (e.key === 'Enter' || e.key === ' ') {
-                                        e.preventDefault();
-                                        setModelOptionModal({
-                                          toolName: tool.name,
-                                          optionId: opt.id,
-                                          title: opt.label,
-                                        });
-                                      }
-                                    }}
-                                    role="button"
-                                    tabIndex={0}
-                                    className="flex w-full cursor-pointer items-center justify-between rounded-lg border border-gray-300 bg-white p-2 text-sm transition-colors hover:border-gray-400"
-                                  >
-                                    <span
-                                      className={`min-w-0 flex-1 truncate ${modelRef ? 'text-gray-900' : 'text-gray-500'}`}
-                                    >
-                                      {getModelDisplayText(modelRef)}
-                                    </span>
-                                    <span className="ml-2 flex-shrink-0 text-gray-600">▼</span>
-                                  </div>
-                                </div>
-                              );
-                            }
-
-                            // Model list option - list with add/remove
-                            if (isModelListOption(opt)) {
-                              const value = form.toolOptions[tool.name]?.[opt.id];
-                              const modelList: ModelReference[] = isModelReferenceArray(value)
-                                ? value
-                                : [];
-                              return (
-                                <div key={opt.id}>
-                                  <div className="mb-1">
-                                    <span className="text-sm font-medium text-gray-900">
-                                      {opt.label}
-                                    </span>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  {/* Model rows */}
-                                  <div className="space-y-1">
-                                    {modelList.map((ref, idx) => (
-                                      <div
-                                        key={`${ref.apiDefinitionId}:${ref.modelId}`}
-                                        className="flex items-center justify-between rounded-lg border border-gray-200 bg-white p-2 text-sm"
-                                      >
-                                        <span className="min-w-0 flex-1 truncate text-gray-900">
-                                          {getModelDisplayText(ref)}
-                                        </span>
-                                        <button
-                                          onClick={() => {
-                                            const updated = modelList.filter((_, i) => i !== idx);
-                                            setToolOptionValue(tool.name, opt.id, updated);
-                                          }}
-                                          className="ml-2 flex-shrink-0 text-gray-400 hover:text-red-500"
-                                        >
-                                          ✕
-                                        </button>
-                                      </div>
-                                    ))}
-                                    {/* Add button */}
-                                    <button
-                                      onClick={() =>
-                                        setModelListAddModal({
-                                          toolName: tool.name,
-                                          optionId: opt.id,
-                                          title: `Add ${opt.label}`,
-                                        })
-                                      }
-                                      className="flex w-full items-center justify-center rounded-lg border-2 border-dashed border-gray-300 p-2 text-sm text-gray-500 transition-colors hover:border-gray-400 hover:text-gray-700"
-                                    >
-                                      ＋ Add Model
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            }
-
-                            // Text option - inline text input, masked when it holds a credential
-                            if (isTextOption(opt)) {
-                              const value = getToolOptionValue(tool.name, opt.id, opt.default);
-                              const textValue = typeof value === 'string' ? value : '';
-                              const inputId = `tool-${tool.name}-${opt.id}`;
-                              return (
-                                <div key={opt.id}>
-                                  <div className="mb-1">
-                                    <label
-                                      htmlFor={inputId}
-                                      className="text-sm font-medium text-gray-900"
-                                    >
-                                      {opt.label}
-                                    </label>
-                                    {opt.subtitle && (
-                                      <p className="text-xs text-gray-500">{opt.subtitle}</p>
-                                    )}
-                                  </div>
-                                  {opt.secret ? (
-                                    <SecretInput
-                                      id={inputId}
-                                      label={opt.label}
-                                      value={textValue}
-                                      onChange={next => setToolOptionValue(tool.name, opt.id, next)}
-                                      placeholder={opt.placeholder}
-                                      className={TOOL_TEXT_INPUT_CLASS}
-                                    />
-                                  ) : (
-                                    <input
-                                      id={inputId}
-                                      type="text"
-                                      value={textValue}
-                                      onChange={e =>
-                                        setToolOptionValue(tool.name, opt.id, e.target.value)
-                                      }
-                                      placeholder={opt.placeholder}
-                                      className={TOOL_TEXT_INPUT_CLASS}
-                                    />
-                                  )}
-                                </div>
-                              );
-                            }
-
-                            return null;
-                          })}
-                        </div>
-                      )}
-                  </div>
-                ))}
+                {availableTools.map((tool, index) => {
+                  const group = tool.group;
+                  if (!group) return renderToolRow(tool);
+                  // A group renders once, where its first member appears.
+                  if (availableTools.findIndex(t => t.group?.id === group.id) !== index) {
+                    return null;
+                  }
+                  return renderToolGroup(
+                    group,
+                    availableTools.filter(t => t.group?.id === group.id)
+                  );
+                })}
               </div>
             </div>
 
@@ -1285,7 +1313,7 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                         No Line Numbers
                       </label>
                       <p className="text-xs text-gray-500">
-                        Strip line number prefixes from filesystem and memory tool output
+                        Strip line number prefixes from filesystem, memory and grep tool output
                       </p>
                     </div>
                     <input

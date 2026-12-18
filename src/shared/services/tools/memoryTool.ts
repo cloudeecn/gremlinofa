@@ -2,7 +2,8 @@
  * Memory Tool
  *
  * Client-side tool that provides Claude with a persistent virtual filesystem.
- * Implements Anthropic's memory tool commands: view, create, str_replace, insert, delete, rename, copy, mkdir, append, append_raw.
+ * Implements Anthropic's memory tool commands: view, create, str_replace, insert, delete, rename, copy, mkdir, append, append_raw,
+ * view-all, plus history, diff and restore when the `fileHistory` option is on.
  *
  * Supports two modes:
  * - Native mode (Anthropic default): Uses memory_20250818 shorthand via getApiOverride()
@@ -17,6 +18,7 @@ import type {
   ClientSideTool,
   SystemPromptContext,
   ToolContext,
+  ToolInputSchema,
   ToolOptions,
   ToolResult,
   ToolStreamEvent,
@@ -24,9 +26,19 @@ import type {
 import type { VfsAdapter } from '../vfs/vfsAdapter';
 import { VfsError, normalizePath } from '../vfs';
 import {
-  formatFileWithLineNumbers,
+  formatSize,
+  formatViewContent,
   resolveNoLineNumbers,
 } from '../../engine/lib/formatFileContent';
+import {
+  FILE_HISTORY_DESCRIPTION_LINES,
+  FILE_HISTORY_OPTION_ID,
+  isHistoryCommand,
+  runHistoryCommand,
+  validateHistoryInput,
+  withHistorySchema,
+  type HistoryCommand,
+} from './fileHistory';
 
 const MEMORIES_ROOT = '/memories';
 const MAX_LINE_COUNT = 999999;
@@ -38,6 +50,7 @@ interface ViewInput {
   path: string;
   view_range?: [number, number];
   withLineNumbers?: boolean;
+  version?: number;
 }
 
 interface CreateInput {
@@ -103,6 +116,14 @@ interface ViewAllInput {
   withLineNumbers?: boolean;
 }
 
+interface HistoryCommandInput {
+  command: HistoryCommand;
+  path: string;
+  version?: number;
+  to_version?: number;
+  limit?: number;
+}
+
 type MemoryInput =
   | ViewInput
   | CreateInput
@@ -114,7 +135,8 @@ type MemoryInput =
   | MkdirInput
   | AppendInput
   | AppendRawInput
-  | ViewAllInput;
+  | ViewAllInput
+  | HistoryCommandInput;
 
 /**
  * True for `/memories` and anything under it. The filesystem and JavaScript
@@ -147,15 +169,6 @@ function normalizeToVfsPath(path: string): string {
   }
 
   return `${MEMORIES_ROOT}/${normalized}`;
-}
-
-/**
- * Format file size in human-readable format
- */
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
 }
 
 /** Entry with full path for directory listing */
@@ -257,24 +270,9 @@ async function handleView(
       };
     }
 
-    let formattedContent: string;
-    if (noLineNumbers) {
-      if (viewRange) {
-        const [start, end] = viewRange;
-        formattedContent = lines.slice(start - 1, end).join('\n');
-      } else {
-        formattedContent = content;
-      }
-    } else if (viewRange) {
-      const [start, end] = viewRange;
-      formattedContent = formatFileWithLineNumbers(content, start, end);
-    } else {
-      formattedContent = formatFileWithLineNumbers(content);
-    }
-
     const label = noLineNumbers ? '' : ' with line numbers';
     return {
-      content: `Here's the content of ${vfsPath}${label}:\n${formattedContent}`,
+      content: `Here's the content of ${vfsPath}${label}:\n${formatViewContent(content, viewRange, noLineNumbers)}`,
     };
   } catch (error) {
     if (error instanceof VfsError) {
@@ -709,7 +707,7 @@ async function handleMultiView(
 // eslint-disable-next-line require-yield -- Simple tool: generator for interface compatibility, no streaming events
 async function* executeMemoryCommand(
   input: Record<string, unknown>,
-  _toolOptions?: ToolOptions,
+  toolOptions?: ToolOptions,
   context?: ToolContext
 ): AsyncGenerator<ToolStreamEvent, ToolResult, void> {
   if (!context?.vfsAdapter) {
@@ -733,6 +731,17 @@ async function* executeMemoryCommand(
     return { content: 'Error: command is required', isError: true };
   }
 
+  const historyEnabled = toolOptions?.[FILE_HISTORY_OPTION_ID] === true;
+  if (isHistoryCommand(cmd) && !historyEnabled) {
+    return { content: `Unknown memory command: ${cmd}`, isError: true };
+  }
+  if (cmd === 'view' && input.version !== undefined && !historyEnabled) {
+    return {
+      content: 'Error: version is not supported; file history is off for this tool.',
+      isError: true,
+    };
+  }
+
   const requirePath = [
     'view',
     'create',
@@ -742,9 +751,17 @@ async function* executeMemoryCommand(
     'mkdir',
     'append',
     'append_raw',
+    'history',
+    'diff',
+    'restore',
   ];
   if (requirePath.includes(cmd) && (!input.path || typeof input.path !== 'string')) {
     return { content: `Error: path is required for ${cmd} command`, isError: true };
+  }
+
+  if (historyEnabled) {
+    const historyInputError = validateHistoryInput(input);
+    if (historyInputError) return { content: historyInputError, isError: true };
   }
 
   if (cmd === 'rename' || cmd === 'copy') {
@@ -778,6 +795,14 @@ async function* executeMemoryCommand(
 
   switch (memoryInput.command) {
     case 'view':
+      if (memoryInput.version !== undefined) {
+        return runHistoryCommand(
+          adapter,
+          normalizeToVfsPath(memoryInput.path),
+          memoryInput,
+          noLineNumbers
+        );
+      }
       return handleView(adapter, memoryInput.path, memoryInput.view_range, noLineNumbers);
     case 'create':
       return handleCreate(
@@ -819,6 +844,10 @@ async function* executeMemoryCommand(
       return handleAppendRaw(adapter, memoryInput.path, memoryInput.file_text ?? '');
     case 'view-all':
       return handleMultiView(adapter, memoryInput.paths, noLineNumbers);
+    case 'history':
+    case 'diff':
+    case 'restore':
+      return runHistoryCommand(adapter, normalizeToVfsPath(memoryInput.path), memoryInput);
     default:
       return {
         content: `Unknown memory command: ${(memoryInput as { command: string }).command}`,
@@ -847,6 +876,19 @@ function renderMemoryInput(input: Record<string, unknown>): string {
 }
 
 /**
+ * Anthropic's native `memory_20250818` definition is used on Anthropic unless
+ * system prompt mode is on or file history needs commands the native
+ * definition doesn't have.
+ */
+function usesNativeMemoryTool(apiType: APIType | undefined, toolOptions: ToolOptions): boolean {
+  return (
+    apiType === 'anthropic' &&
+    !toolOptions.useSystemPrompt &&
+    toolOptions[FILE_HISTORY_OPTION_ID] !== true
+  );
+}
+
+/**
  * Generate the memory system prompt for a project.
  * Returns listing of /memories and content of /memories/README.md (if exists).
  *
@@ -860,11 +902,9 @@ async function getMemorySystemPrompt(
 ): Promise<string> {
   const { apiType, namespace } = context;
 
-  // System prompt injection rules:
-  // - Anthropic with useSystemPrompt=false: NO injection (native tool handles it)
-  // - Anthropic with useSystemPrompt=true: YES injection
-  // - Non-Anthropic APIs: ALWAYS inject (they don't have native tool support)
-  if (apiType === 'anthropic' && !toolOptions.useSystemPrompt) {
+  // The native tool brings Anthropic's own memory guidance; every other
+  // setup (system prompt mode, file history on, non-Anthropic APIs) gets ours.
+  if (usesNativeMemoryTool(apiType, toolOptions)) {
     return '';
   }
 
@@ -979,9 +1019,18 @@ const MEMORY_TOOL_DESCRIPTION = `Tool for reading, writing, and managing files i
 * You cannot delete or rename /memories itself, only its contents.
 * Note: when editing your memory folder, always try to keep the content up-to-date, coherent and organized. You can rename or delete files that are no longer relevant. Do not create new files unless necessary.`;
 
+/**
+ * Spec description with the history bullets added. They go before the
+ * restriction notes so the command bullets stay together.
+ */
+const MEMORY_TOOL_DESCRIPTION_WITH_HISTORY = MEMORY_TOOL_DESCRIPTION.replace(
+  '* All operations are restricted',
+  `${FILE_HISTORY_DESCRIPTION_LINES.map(line => `* ${line}`).join('\n')}\n* All operations are restricted`
+);
+
 // Input schema per Anthropic spec
-const MEMORY_INPUT_SCHEMA = {
-  type: 'object' as const,
+const MEMORY_INPUT_SCHEMA: ToolInputSchema = {
+  type: 'object',
   properties: {
     command: {
       description:
@@ -1065,13 +1114,30 @@ const MEMORY_INPUT_SCHEMA = {
   required: ['command'],
 };
 
+const MEMORY_INPUT_SCHEMA_WITH_HISTORY: ToolInputSchema = (() => {
+  const schema = withHistorySchema(MEMORY_INPUT_SCHEMA);
+  const properties = schema.properties as Record<string, Record<string, unknown>>;
+  properties.command = {
+    ...properties.command,
+    description:
+      'The operation to perform. Choose from: view, create, str_replace, insert, delete, rename, copy, mkdir, append, append_raw, view-all, history, diff, restore.',
+  };
+  properties.path = {
+    ...properties.path,
+    description:
+      'Required for view, create, str_replace, insert, delete, history, diff and restore commands. Absolute path to file or directory.',
+  };
+  return schema;
+})();
+
 /**
  * Memory tool definition.
  * Stateless - all configuration passed via toolOptions and context.
  *
- * Two modes controlled by toolOptions.useSystemPrompt:
- * - false (default, Anthropic): Uses native memory_20250818 shorthand
- * - true (Anthropic) or any non-Anthropic API: Injects memory listing into system prompt
+ * Two modes, picked by `usesNativeMemoryTool`:
+ * - Anthropic by default: native memory_20250818 shorthand
+ * - Anthropic with useSystemPrompt or fileHistory on, or any non-Anthropic API:
+ *   standard definition plus the memory listing in the system prompt
  */
 export const memoryTool: ClientSideTool = {
   name: 'memory',
@@ -1094,31 +1160,36 @@ export const memoryTool: ClientSideTool = {
       subtitle: 'Only inject file listing and README into system prompt, skip the usage manual.',
       default: false,
     },
+    {
+      type: 'boolean',
+      id: FILE_HISTORY_OPTION_ID,
+      label: 'File history',
+      subtitle:
+        "Let the model list, read, diff and restore past versions of memory files. On Anthropic this sends the full tool definition instead of the native memory tool, whose commands can't be extended.",
+      default: false,
+    },
   ],
-  description: MEMORY_TOOL_DESCRIPTION,
+  description: options =>
+    options[FILE_HISTORY_OPTION_ID] === true
+      ? MEMORY_TOOL_DESCRIPTION_WITH_HISTORY
+      : MEMORY_TOOL_DESCRIPTION,
   iconInput: '🧠',
   renderInput: renderMemoryInput,
-  inputSchema: MEMORY_INPUT_SCHEMA,
+  inputSchema: options =>
+    options[FILE_HISTORY_OPTION_ID] === true
+      ? MEMORY_INPUT_SCHEMA_WITH_HISTORY
+      : MEMORY_INPUT_SCHEMA,
 
-  /**
-   * Dynamic API override.
-   * Returns Anthropic native tool shorthand only when:
-   * 1. API is Anthropic, AND
-   * 2. NOT using system prompt mode
-   */
-  getApiOverride: (apiType: APIType, toolOptions: ToolOptions) => {
-    if (apiType === 'anthropic' && !toolOptions.useSystemPrompt) {
-      return { type: 'memory_20250818', name: 'memory' };
-    }
-    // All other cases: return undefined (use standard definition)
-    return undefined;
-  },
+  /** Native tool shorthand when `usesNativeMemoryTool`; otherwise the standard definition. */
+  getApiOverride: (apiType: APIType, toolOptions: ToolOptions) =>
+    usesNativeMemoryTool(apiType, toolOptions)
+      ? { type: 'memory_20250818', name: 'memory' }
+      : undefined,
 
   /**
    * System prompt injection.
-   * Returns memory listing when:
-   * - Non-Anthropic API (they don't have native tool support)
-   * - Anthropic with useSystemPrompt=true
+   * Returns the memory listing whenever the native tool is not in use
+   * (see `usesNativeMemoryTool`).
    */
   systemPrompt: getMemorySystemPrompt,
 

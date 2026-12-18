@@ -6,12 +6,14 @@
  * unless the `memoriesWritable` option is on.
  *
  * This is a stateless tool - all state is passed via toolOptions and context.
- * Commands: view, create, str_replace, insert, delete, rename, copy, mkdir, append, append_raw
+ * Commands: view, create, str_replace, insert, delete, rename, copy, mkdir, append, append_raw,
+ * view-all, plus history, diff and restore when the `fileHistory` option is on.
  */
 
 import type {
   ClientSideTool,
   ToolContext,
+  ToolInputSchema,
   ToolOptions,
   ToolResult,
   ToolStreamEvent,
@@ -19,10 +21,21 @@ import type {
 import type { VfsAdapter } from '../vfs/vfsAdapter';
 import { VfsError, normalizePath, base64ToBuffer } from '../vfs';
 import {
-  formatFileWithLineNumbers,
+  formatSize,
+  formatViewContent,
   resolveNoLineNumbers,
 } from '../../engine/lib/formatFileContent';
 import { isMemoriesPath } from './memoryTool';
+import {
+  FILE_HISTORY_DESCRIPTION_LINES,
+  FILE_HISTORY_OPTION_ID,
+  isHistoryCommand,
+  runHistoryCommand,
+  validateHistoryInput,
+  withHistorySchema,
+  type HistoryCommand,
+} from './fileHistory';
+import { FILESYSTEM_TOOL_GROUP } from './toolGroups';
 
 const MAX_LINE_COUNT = 999999;
 
@@ -33,6 +46,7 @@ interface ViewInput {
   view_range?: [number, number];
   depth?: number;
   withLineNumbers?: boolean;
+  version?: number;
 }
 
 interface CreateInput {
@@ -98,6 +112,14 @@ interface ViewAllInput {
   withLineNumbers?: boolean;
 }
 
+interface HistoryCommandInput {
+  command: HistoryCommand;
+  path: string;
+  version?: number;
+  to_version?: number;
+  limit?: number;
+}
+
 type FsInput =
   | ViewInput
   | CreateInput
@@ -109,16 +131,8 @@ type FsInput =
   | MkdirInput
   | AppendInput
   | AppendRawInput
-  | ViewAllInput;
-
-/**
- * Format file size in human-readable format
- */
-function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes}`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}K`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)}M`;
-}
+  | ViewAllInput
+  | HistoryCommandInput;
 
 /** Entry with full path for directory listing */
 interface ListingEntry {
@@ -226,24 +240,9 @@ async function handleView(
       };
     }
 
-    let formattedContent: string;
-    if (noLineNumbers) {
-      if (viewRange) {
-        const [start, end] = viewRange;
-        formattedContent = lines.slice(start - 1, end).join('\n');
-      } else {
-        formattedContent = result.content;
-      }
-    } else if (viewRange) {
-      const [start, end] = viewRange;
-      formattedContent = formatFileWithLineNumbers(result.content, start, end);
-    } else {
-      formattedContent = formatFileWithLineNumbers(result.content);
-    }
-
     const label = noLineNumbers ? '' : ' with line numbers';
     return {
-      content: `Here's the content of ${vfsPath}${label}:\n${formattedContent}`,
+      content: `Here's the content of ${vfsPath}${label}:\n${formatViewContent(result.content, viewRange, noLineNumbers)}`,
     };
   } catch (error) {
     if (error instanceof VfsError) {
@@ -731,6 +730,7 @@ function checkMemoriesWrite(fsInput: FsInput): ToolResult | null {
     case 'mkdir':
     case 'append':
     case 'append_raw':
+    case 'restore':
       return blocked(fsInput.path, 'write to');
     case 'delete':
       return blocked(fsInput.path, 'delete');
@@ -740,6 +740,8 @@ function checkMemoriesWrite(fsInput: FsInput): ToolResult | null {
       return blocked(fsInput.new_path, 'write to');
     case 'view':
     case 'view-all':
+    case 'history':
+    case 'diff':
       return null;
   }
 }
@@ -772,6 +774,17 @@ async function* executeFsCommand(
     return { content: 'Error: command is required', isError: true };
   }
 
+  const historyEnabled = toolOptions?.[FILE_HISTORY_OPTION_ID] === true;
+  if (isHistoryCommand(cmd) && !historyEnabled) {
+    return { content: `Unknown filesystem command: ${cmd}`, isError: true };
+  }
+  if (cmd === 'view' && input.version !== undefined && !historyEnabled) {
+    return {
+      content: 'Error: version is not supported; file history is off for this tool.',
+      isError: true,
+    };
+  }
+
   const requirePath = [
     'view',
     'create',
@@ -781,9 +794,17 @@ async function* executeFsCommand(
     'mkdir',
     'append',
     'append_raw',
+    'history',
+    'diff',
+    'restore',
   ];
   if (requirePath.includes(cmd) && (!input.path || typeof input.path !== 'string')) {
     return { content: `Error: path is required for ${cmd} command`, isError: true };
+  }
+
+  if (historyEnabled) {
+    const historyInputError = validateHistoryInput(input);
+    if (historyInputError) return { content: historyInputError, isError: true };
   }
 
   if (cmd === 'rename' || cmd === 'copy') {
@@ -822,6 +843,9 @@ async function* executeFsCommand(
 
   switch (fsInput.command) {
     case 'view':
+      if (fsInput.version !== undefined) {
+        return runHistoryCommand(adapter, normalizePath(fsInput.path), fsInput, noLineNumbers);
+      }
       return handleView(adapter, fsInput.path, fsInput.view_range, noLineNumbers, fsInput.depth);
     case 'create':
       return handleCreate(adapter, fsInput.path, fsInput.file_text ?? '', fsInput.overwrite);
@@ -843,6 +867,10 @@ async function* executeFsCommand(
       return handleAppendRaw(adapter, fsInput.path, fsInput.file_text ?? '');
     case 'view-all':
       return handleMultiView(adapter, fsInput.paths, noLineNumbers);
+    case 'history':
+    case 'diff':
+    case 'restore':
+      return runHistoryCommand(adapter, normalizePath(fsInput.path), fsInput);
     default:
       return {
         content: `Unknown filesystem command: ${(fsInput as { command: string }).command}`,
@@ -880,14 +908,98 @@ The rename command renames a file or directory. Fails if destination exists unle
 The copy command copies a file from old_path to new_path. Source must be a file. Fails if destination exists unless overwrite is true. Errors if destination is a directory.
 The view-all command reads multiple files in one call. Takes a paths array, returns concatenated content with === path === headers. No view_range support.`;
 
+const FS_INPUT_SCHEMA: ToolInputSchema = {
+  type: 'object',
+  properties: {
+    command: {
+      type: 'string',
+      enum: [
+        'view',
+        'create',
+        'str_replace',
+        'insert',
+        'delete',
+        'rename',
+        'copy',
+        'mkdir',
+        'append',
+        'append_raw',
+        'view-all',
+      ],
+      description: 'The command to execute',
+    },
+    path: {
+      type: 'string',
+      description: 'Path to the file or directory (absolute, e.g., /data/file.txt)',
+    },
+    paths: {
+      type: 'array',
+      items: { type: 'string' },
+      description: 'Required for view-all command. Array of file paths to read.',
+    },
+    file_text: {
+      type: 'string',
+      description: 'Content for create, append, and append_raw commands',
+    },
+    overwrite: {
+      type: 'boolean',
+      description:
+        'If true, overwrite existing destination. Used with create, copy, and rename commands. Default: false.',
+    },
+    old_str: {
+      type: 'string',
+      description: 'String to find for str_replace command',
+    },
+    new_str: {
+      type: 'string',
+      description: 'Replacement string for str_replace command',
+    },
+    insert_line: {
+      type: 'number',
+      description: 'Line number to insert at for insert command (0-indexed)',
+    },
+    insert_text: {
+      type: 'string',
+      description: 'Text to insert for insert command',
+    },
+    old_path: {
+      type: 'string',
+      description: 'Source path for rename and copy commands',
+    },
+    new_path: {
+      type: 'string',
+      description: 'Destination path for rename and copy commands',
+    },
+    view_range: {
+      type: 'array',
+      items: { type: 'number' },
+      description: 'Optional line range [start, end] for view command',
+    },
+    depth: {
+      type: 'number',
+      description:
+        'Optional for view on a directory. How many directory levels deep to list. Default 1 (immediate children only). Max 5.',
+    },
+    withLineNumbers: {
+      type: 'boolean',
+      description:
+        'Optional override for view / view-all: true shows line numbers, false strips them. Omit to use the project setting.',
+    },
+  },
+  required: ['command'],
+};
+
+const FS_INPUT_SCHEMA_WITH_HISTORY = withHistorySchema(FS_INPUT_SCHEMA);
+
 /**
  * Filesystem tool definition.
  * Stateless - all configuration passed via toolOptions and context.
  */
 export const fsTool: ClientSideTool = {
   name: 'filesystem',
-  displayName: 'Filesystem Access',
+  displayName: 'Read & write',
   displaySubtitle: 'Read/write VFS files (/memories readonly by default)',
+  group: FILESYSTEM_TOOL_GROUP,
   hostBridgeable: true,
   optionDefinitions: [
     {
@@ -898,94 +1010,28 @@ export const fsTool: ClientSideTool = {
         'Let this tool create, edit, rename and delete memory files. Off keeps /memories read-only for the memory tool.',
       default: false,
     },
+    {
+      type: 'boolean',
+      id: FILE_HISTORY_OPTION_ID,
+      label: 'File history',
+      subtitle:
+        'Let the model list, read, diff and restore past versions of files (history, diff and restore commands).',
+      default: false,
+    },
   ],
   description: options =>
     `Access the project's virtual filesystem. ${
       options.memoriesWritable === true
         ? 'Read/write files anywhere, including /memories (shared with the memory tool).'
         : 'Read/write files anywhere except /memories (readonly, managed by memory tool).'
-    } Use for: storing code, data files, configuration, scripts.\n${FS_TOOL_DESCRIPTION_DETAILS}`,
+    } Use for: storing code, data files, configuration, scripts.\n${FS_TOOL_DESCRIPTION_DETAILS}${
+      options[FILE_HISTORY_OPTION_ID] === true
+        ? `\n${FILE_HISTORY_DESCRIPTION_LINES.join('\n')}`
+        : ''
+    }`,
   iconInput: '📁',
   renderInput: renderFsInput,
-  inputSchema: {
-    type: 'object',
-    properties: {
-      command: {
-        type: 'string',
-        enum: [
-          'view',
-          'create',
-          'str_replace',
-          'insert',
-          'delete',
-          'rename',
-          'copy',
-          'mkdir',
-          'append',
-          'append_raw',
-          'view-all',
-        ],
-        description: 'The command to execute',
-      },
-      path: {
-        type: 'string',
-        description: 'Path to the file or directory (absolute, e.g., /data/file.txt)',
-      },
-      paths: {
-        type: 'array',
-        items: { type: 'string' },
-        description: 'Required for view-all command. Array of file paths to read.',
-      },
-      file_text: {
-        type: 'string',
-        description: 'Content for create, append, and append_raw commands',
-      },
-      overwrite: {
-        type: 'boolean',
-        description:
-          'If true, overwrite existing destination. Used with create, copy, and rename commands. Default: false.',
-      },
-      old_str: {
-        type: 'string',
-        description: 'String to find for str_replace command',
-      },
-      new_str: {
-        type: 'string',
-        description: 'Replacement string for str_replace command',
-      },
-      insert_line: {
-        type: 'number',
-        description: 'Line number to insert at for insert command (0-indexed)',
-      },
-      insert_text: {
-        type: 'string',
-        description: 'Text to insert for insert command',
-      },
-      old_path: {
-        type: 'string',
-        description: 'Source path for rename and copy commands',
-      },
-      new_path: {
-        type: 'string',
-        description: 'Destination path for rename and copy commands',
-      },
-      view_range: {
-        type: 'array',
-        items: { type: 'number' },
-        description: 'Optional line range [start, end] for view command',
-      },
-      depth: {
-        type: 'number',
-        description:
-          'Optional for view on a directory. How many directory levels deep to list. Default 1 (immediate children only). Max 5.',
-      },
-      withLineNumbers: {
-        type: 'boolean',
-        description:
-          'Optional override for view / view-all: true shows line numbers, false strips them. Omit to use the project setting.',
-      },
-    },
-    required: ['command'],
-  },
+  inputSchema: options =>
+    options[FILE_HISTORY_OPTION_ID] === true ? FS_INPUT_SCHEMA_WITH_HISTORY : FS_INPUT_SCHEMA,
   execute: executeFsCommand,
 };

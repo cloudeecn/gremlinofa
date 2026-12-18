@@ -49,6 +49,7 @@ function vfsErrorToErrno(error: VfsError, path: string): string {
       return `ENOTEMPTY: directory not empty, '${path}'`;
     case 'INVALID_PATH':
     case 'INVALID_LINE':
+    case 'INVALID_QUERY':
       return `EINVAL: invalid argument, '${path}'`;
     case 'STRING_NOT_FOUND':
     case 'STRING_NOT_UNIQUE':

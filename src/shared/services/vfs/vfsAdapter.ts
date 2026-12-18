@@ -21,6 +21,7 @@ import type {
   FileContent,
   DeletePathResult,
 } from './vfsService';
+import type { GrepQuery, GrepScan } from './grep/grepTypes';
 
 export interface VfsAdapter {
   // Basic CRUD
@@ -61,7 +62,14 @@ export interface VfsAdapter {
   } | null>;
   getFileId(path: string): Promise<string | null>;
   listVersions(fileId: string): Promise<VersionInfo[]>;
+  /** Raw stored content: text, or base64 for a binary version. Use `readVersion` to know which. */
   getVersion(fileId: string, version: number): Promise<string | null>;
+  /**
+   * Version `version` of the file currently at `path`, typed like
+   * `readFileWithMeta`. Null when that version isn't stored; throws like
+   * `readFileWithMeta` when the path is missing or not a file.
+   */
+  readVersion(path: string, version: number): Promise<ReadFileResult | null>;
   dropOldVersions(fileId: string, keepCount: number): Promise<number>;
 
   // Bulk migration read — fetch all version contents in one call (optional, remote VFS only).
@@ -91,6 +99,13 @@ export interface VfsAdapter {
   deletePaths(paths: string[], recursive: boolean): Promise<DeletePathResult[]>;
   createFileGuarded(path: string, content: FileContent, overwrite?: boolean): Promise<void>;
   ensureDirAndWrite(dir: string, files: Array<{ name: string; content: string }>): Promise<void>;
+
+  /**
+   * Regex search over files, paths in the caller's path space. Throws
+   * VfsError INVALID_QUERY / PATH_NOT_FOUND; limits and `signal` end the scan
+   * early with `stats.stopped` set instead of throwing.
+   */
+  grep(query: GrepQuery, signal?: AbortSignal): Promise<GrepScan>;
 
   // Compact
   compactProject(

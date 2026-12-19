@@ -1,9 +1,10 @@
 import { describe, it, expect, vi } from 'vitest';
-import { LoopRegistry } from '../LoopRegistry';
+import { coalesceQueuedMessages, LoopRegistry, summarizeQueuedItem } from '../LoopRegistry';
 import type { ActiveLoop, ActiveLoopsChange, LoopEvent } from '../../protocol/protocol';
 import type {
   Chat,
   Message,
+  MessageAttachment,
   RenderingBlockGroup,
   StreamingGroupsOp,
   ToolGroupsDelta,
@@ -483,5 +484,174 @@ describe('LoopRegistry', () => {
     acquire('minion_2', 'the other hold is untouched', false);
 
     for (const [label, acquired, expected] of steps) expect.soft(acquired, label).toBe(expected);
+  });
+
+  describe('per-chat message queue', () => {
+    const mkAttachment = (id: string, filename = 'pic.png'): MessageAttachment => ({
+      id,
+      type: 'image',
+      mimeType: 'image/png',
+      data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB',
+      filename,
+      size: 128,
+    });
+
+    it('enqueues, summarizes without base64 data, updates, removes, and broadcasts queue_updated', () => {
+      const reg = new LoopRegistry();
+      const events: LoopEvent[] = [];
+      const takeEvents = () => events.splice(0);
+      reg.subscribeChatEvents('c1', e => events.push(e));
+
+      expect(reg.hasQueuedMessages('c1')).toBe(false);
+      expect(reg.getQueueSnapshot('c1')).toEqual({ items: [], paused: false });
+
+      const att = mkAttachment('att_1', 'chart.png');
+      const first = reg.enqueueMessage('c1', 'First message', [att]);
+      const second = reg.enqueueMessage('c1', 'Second message');
+
+      expect(first.id).toMatch(/^qmsg_/);
+      expect(first.content).toBe('First message');
+      expect(first.attachments).toEqual([
+        { id: 'att_1', type: 'image', mimeType: 'image/png', fileName: 'chart.png', size: 128 },
+      ]);
+      // Wire summary must never leak base64 payload.
+      expect(Object.keys(first.attachments![0])).not.toContain('data');
+      expect(reg.hasQueuedMessages('c1')).toBe(true);
+      expect(reg.peekQueue('c1')).toHaveLength(2);
+      expect(reg.peekQueue('c1')[0].attachments?.[0].data).toBe(att.data);
+
+      // Update existing and unknown items.
+      expect(reg.updateQueuedMessage('c1', second.id, 'Edited second')).toBe(true);
+      expect(reg.updateQueuedMessage('c1', 'qmsg_missing', 'nope')).toBe(false);
+      expect(reg.getQueueSnapshot('c1').items[1].content).toBe('Edited second');
+
+      // Remove one item, then the other.
+      expect(reg.removeQueuedMessage('c1', first.id)).toBe(true);
+      expect(reg.removeQueuedMessage('c1', first.id)).toBe(false);
+      expect(reg.getQueueSnapshot('c1').items).toHaveLength(1);
+      expect(reg.removeQueuedMessage('c1', second.id)).toBe(true);
+      expect(reg.hasQueuedMessages('c1')).toBe(false);
+
+      const broadcastEvents = takeEvents();
+      expect(broadcastEvents.map(e => e.type)).toEqual([
+        'queue_updated', // enqueue first
+        'queue_updated', // enqueue second
+        'queue_updated', // update second
+        'queue_updated', // remove first
+        'queue_updated', // remove second
+      ]);
+      const finalBroadcast = broadcastEvents.at(-1);
+      expect(finalBroadcast).toEqual({ type: 'queue_updated', items: [], paused: false });
+    });
+
+    it('pauses, unpauses, clears pause on last removal, and drains/requeues in FIFO order', () => {
+      const reg = new LoopRegistry();
+      const events: LoopEvent[] = [];
+      reg.subscribeChatEvents('c1', e => events.push(e));
+
+      // Pausing an empty queue is a no-op (never broadcasts an empty paused state).
+      reg.pauseQueue('c1', 'error');
+      expect(reg.isQueuePaused('c1')).toBe(false);
+      expect(events).toEqual([]);
+
+      const a = reg.enqueueMessage('c1', 'A');
+      const b = reg.enqueueMessage('c1', 'B');
+      events.length = 0;
+
+      reg.pauseQueue('c1', 'soft_stopped');
+      // Idempotent repeat does not re-broadcast.
+      reg.pauseQueue('c1', 'soft_stopped');
+      expect(reg.isQueuePaused('c1')).toBe(true);
+      expect(reg.getQueueSnapshot('c1')).toMatchObject({
+        paused: true,
+        pauseReason: 'soft_stopped',
+      });
+      expect(events).toHaveLength(1);
+
+      // Removing the last remaining item clears paused automatically.
+      reg.removeQueuedMessage('c1', a.id);
+      expect(reg.isQueuePaused('c1')).toBe(true);
+      reg.removeQueuedMessage('c1', b.id);
+      expect(reg.isQueuePaused('c1')).toBe(false);
+      expect(reg.getQueueSnapshot('c1')).toEqual({ items: [], paused: false });
+
+      // Drain and requeueFront preserve chronological order ahead of newer arrivals.
+      reg.enqueueMessage('c1', 'One');
+      reg.enqueueMessage('c1', 'Two');
+      const drained = reg.drainQueue('c1');
+      expect(drained.map(i => i.content)).toEqual(['One', 'Two']);
+      expect(reg.hasQueuedMessages('c1')).toBe(false);
+      expect(reg.drainQueue('c1')).toEqual([]);
+
+      reg.enqueueMessage('c1', 'Three');
+      reg.requeueFront('c1', drained);
+      expect(reg.peekQueue('c1').map(i => i.content)).toEqual(['One', 'Two', 'Three']);
+
+      // Unpause & clearQueue.
+      reg.pauseQueue('c1', 'aborted');
+      reg.unpauseQueue('c1');
+      expect(reg.isQueuePaused('c1')).toBe(false);
+      expect(reg.clearQueue('c1')).toBe(true);
+      expect(reg.clearQueue('c1')).toBe(false);
+      expect(reg.hasQueuedMessages('c1')).toBe(false);
+    });
+
+    it('notifies queue arrival listeners on unpaused enqueue only, and isolates listener errors', () => {
+      const reg = new LoopRegistry();
+      const throwing = vi.fn(() => {
+        throw new Error('listener boom');
+      });
+      const healthy = vi.fn();
+      const unsub1 = reg.subscribeQueueArrival('c1', throwing);
+      const unsub2 = reg.subscribeQueueArrival('c1', healthy);
+
+      reg.enqueueMessage('c1', 'First');
+      expect(throwing).toHaveBeenCalledTimes(1);
+      expect(healthy).toHaveBeenCalledTimes(1);
+
+      // Paused queue does not wake arrival listeners.
+      reg.pauseQueue('c1', 'error');
+      reg.enqueueMessage('c1', 'While paused');
+      expect(healthy).toHaveBeenCalledTimes(1);
+
+      // requeueFront does not wake arrival listeners.
+      reg.unpauseQueue('c1');
+      const drained = reg.drainQueue('c1');
+      reg.requeueFront('c1', drained);
+      expect(healthy).toHaveBeenCalledTimes(1);
+
+      // Unsubscribe stops notifications.
+      unsub1();
+      unsub2();
+      reg.enqueueMessage('c1', 'After unsub');
+      expect(healthy).toHaveBeenCalledTimes(1);
+    });
+
+    it('coalesces queued messages with double newlines and concatenates attachments', () => {
+      const att1 = mkAttachment('a1', 'one.png');
+      const att2 = mkAttachment('a2', 'two.png');
+      const coalesced = coalesceQueuedMessages([
+        { id: 'q1', content: '  First point  ', attachments: [att1], createdAt: 1 },
+        { id: 'q2', content: '   ', attachments: [att2], createdAt: 2 },
+        { id: 'q3', content: 'Second point', createdAt: 3 },
+      ]);
+      expect(coalesced.content).toBe('First point\n\nSecond point');
+      expect(coalesced.attachments).toEqual([att1, att2]);
+
+      const summary = summarizeQueuedItem({
+        id: 'q1',
+        content: 'Hi',
+        attachments: [att1],
+        createdAt: 100,
+      });
+      expect(summary).toEqual({
+        id: 'q1',
+        content: 'Hi',
+        attachments: [
+          { id: 'a1', type: 'image', mimeType: 'image/png', fileName: 'one.png', size: 128 },
+        ],
+        createdAt: 100,
+      });
+    });
   });
 });

@@ -38,6 +38,7 @@ import type {
   MinionChat,
   Model,
   Project,
+  QueuedMessageSummary,
 } from '../../shared/protocol/types';
 import type {
   CompactOptions,
@@ -1021,6 +1022,42 @@ export class GremlinClient {
    */
   async startLoop(params: RunLoopParams): Promise<{ loopId: LoopId }> {
     return this.request('startLoop', params);
+  }
+
+  // ==========================================================================
+  // Message queue
+  // ==========================================================================
+
+  async enqueueMessage(
+    chatId: string,
+    content: string,
+    attachments?: MessageAttachment[]
+  ): Promise<{ item: QueuedMessageSummary }> {
+    return this.request('enqueueMessage', {
+      chatId,
+      content,
+      ...(attachments && attachments.length > 0 ? { attachments } : {}),
+    });
+  }
+
+  async updateQueuedMessage(
+    chatId: string,
+    itemId: string,
+    content: string
+  ): Promise<{ ok: boolean }> {
+    return this.request('updateQueuedMessage', { chatId, itemId, content });
+  }
+
+  async removeQueuedMessage(chatId: string, itemId: string): Promise<{ ok: boolean }> {
+    return this.request('removeQueuedMessage', { chatId, itemId });
+  }
+
+  async clearMessageQueue(chatId: string): Promise<{ ok: boolean }> {
+    return this.request('clearMessageQueue', { chatId });
+  }
+
+  async resumeMessageQueue(chatId: string): Promise<{ loopId: LoopId }> {
+    return this.request('resumeMessageQueue', { chatId });
   }
 
   // ==========================================================================

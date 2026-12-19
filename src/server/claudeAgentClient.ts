@@ -31,6 +31,7 @@ import type {
   APIDefinition,
   Message,
   Model,
+  QueuedMessageItem,
   ReasoningSummary,
   TokenTotals,
   ToolContext,
@@ -40,6 +41,7 @@ import type {
 import { buildAnthropicAttachmentBlock } from '../shared/services/api/anthropicClient';
 import type {
   APIClient,
+  MidLoopQueueBridge,
   ProviderMessageInspection,
   StreamChunk,
   StreamResult,
@@ -50,6 +52,8 @@ import {
   mapAnthropicEventToStreamChunks,
 } from '../shared/services/api/anthropicStreamMapper';
 import { getModelMetadataFor } from '../shared/engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../shared/engine/lib/midLoopUserMessage';
+import { coalesceQueuedMessages } from '../shared/engine/LoopRegistry';
 import { supportsClaudeAgent1mContext } from '../shared/engine/lib/api/claudeAgentExtendedContext';
 import {
   mapAnthropicEffort,
@@ -226,6 +230,100 @@ export function buildUserContentBlocks(
   if (text) blocks.push({ type: 'text', text });
   pushInjectedFiles(msg.content.injectedFilesAfter);
   return blocks;
+}
+
+/**
+ * Build Anthropic content blocks for a coalesced batch of queued mid-loop
+ * user messages pushed onto the SDK's open `streamInput` pipe.
+ */
+export function buildQueuedUserContentBlocks(
+  items: readonly QueuedMessageItem[]
+): Anthropic.Messages.ContentBlockParam[] {
+  const { content, attachments } = coalesceQueuedMessages(items);
+  const blocks: Anthropic.Messages.ContentBlockParam[] = [];
+  for (const attachment of attachments) {
+    blocks.push(buildAnthropicAttachmentBlock(attachment));
+  }
+  if (content) {
+    blocks.push({ type: 'text', text: content });
+  }
+  return blocks;
+}
+
+/**
+ * Unbounded async iterable queue backing `claude-agent`'s open `streamInput`
+ * prompt pipe. `close()` resolves all pending readers cleanly so the SDK closes
+ * CLI stdin when the turn finishes or aborts.
+ */
+class AsyncMessageQueue<T> implements AsyncIterable<T> {
+  private readonly buffer: T[] = [];
+  private readonly waiters: Array<(result: IteratorResult<T>) => void> = [];
+  private closed = false;
+
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  push(item: T): boolean {
+    if (this.closed) return false;
+    const waiter = this.waiters.shift();
+    if (waiter) {
+      waiter({ value: item, done: false });
+    } else {
+      this.buffer.push(item);
+    }
+    return true;
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    while (this.waiters.length > 0) {
+      const waiter = this.waiters.shift()!;
+      waiter({ value: undefined as never, done: true });
+    }
+  }
+
+  [Symbol.asyncIterator](): AsyncIterator<T> {
+    return {
+      next: (): Promise<IteratorResult<T>> => {
+        if (this.buffer.length > 0) {
+          return Promise.resolve({ value: this.buffer.shift()!, done: false });
+        }
+        if (this.closed) {
+          return Promise.resolve({ value: undefined as never, done: true });
+        }
+        return new Promise<IteratorResult<T>>(resolve => {
+          this.waiters.push(resolve);
+        });
+      },
+      return: (): Promise<IteratorResult<T>> => {
+        this.close();
+        return Promise.resolve({ value: undefined as never, done: true });
+      },
+    };
+  }
+}
+
+/**
+ * Parse CLI `command_lifecycle` frames emitted when a uuid-stamped stdin
+ * message moves through `queued` → `started` → `completed` / `cancelled`.
+ * Handles both top-level `type: 'command_lifecycle'` and nested
+ * `{ type: 'system', subtype: 'command_lifecycle' }`.
+ */
+function asCommandLifecycle(msg: SDKMessage): { commandUuid: string; state: string } | null {
+  const raw = msg as unknown as {
+    type?: unknown;
+    subtype?: unknown;
+    command_uuid?: unknown;
+    state?: unknown;
+  };
+  const isLifecycle =
+    raw.type === 'command_lifecycle' ||
+    (raw.type === 'system' && raw.subtype === 'command_lifecycle');
+  if (!isLifecycle) return null;
+  if (typeof raw.command_uuid !== 'string' || typeof raw.state !== 'string') return null;
+  return { commandUuid: raw.command_uuid, state: raw.state };
 }
 
 /**
@@ -795,6 +893,8 @@ export class ClaudeAgentClient implements APIClient {
       systemPrompt?: string;
       enableReasoning?: boolean;
       reasoningBudgetTokens?: number;
+      thinkingKeepTurns?: number;
+      pruneThinkingKeepTurns?: number;
       reasoningEffort?: 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
       reasoningSummary?: ReasoningSummary;
       claudeAgentSessionId?: string;
@@ -813,6 +913,8 @@ export class ClaudeAgentClient implements APIClient {
       toolContext?: ToolContext;
       /** Project web-search toggle: enables the SDK's built-in WebSearch/WebFetch. */
       webSearchEnabled?: boolean;
+      /** Per-turn queue bridge for native `stream-input` mid-loop steering. */
+      midLoopQueue?: MidLoopQueueBridge;
     } & Record<string, unknown>
   ): AsyncGenerator<StreamChunk, StreamResult<Anthropic.Beta.BetaContentBlock[]>, unknown> {
     const lastUserMsg = extractLastUserMessage(messages);
@@ -889,8 +991,12 @@ export class ClaudeAgentClient implements APIClient {
       env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(options.maxTokens);
     }
 
+    let closeInputQueueOnAbort: (() => void) | null = null;
     const abortController = new AbortController();
-    const onAbort = () => abortController.abort();
+    const onAbort = () => {
+      closeInputQueueOnAbort?.();
+      abortController.abort();
+    };
     options.signal.addEventListener('abort', onAbort);
 
     // Map shared Reasoning Summary onto Claude Agent SDK's `thinking.display`.
@@ -1263,11 +1369,78 @@ export class ClaudeAgentClient implements APIClient {
       forkSession
     );
 
+    // Resolve mid-loop steering strategy. Only `'stream-input'` with a live
+    // queue bridge opens the persistent stdin queue; `'not-supported'` (or
+    // callers without a bridge) keeps the existing one-shot prompt path.
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: modelMeta,
+      enableReasoning: options.enableReasoning === true,
+      configuredThinkingKeepTurns:
+        typeof options.thinkingKeepTurns === 'number' ? options.thinkingKeepTurns : undefined,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const midLoopQueue = options.midLoopQueue;
+    const useStreamInput = midLoopMode === 'stream-input' && midLoopQueue !== undefined;
+
+    const inputQueue = useStreamInput ? new AsyncMessageQueue<SDKUserMessage>() : null;
+    const activeToolUseIds = new Set<string>();
+    const inFlightSteers = new Map<string, QueuedMessageItem[]>();
+    let unsubscribeQueueArrival: (() => void) | null = null;
+    const closeInputQueue = () => {
+      unsubscribeQueueArrival?.();
+      unsubscribeQueueArrival = null;
+      inputQueue?.close();
+    };
+    closeInputQueueOnAbort = closeInputQueue;
+
+    const tryFlushQueue = () => {
+      if (!inputQueue || !midLoopQueue || inputQueue.isClosed()) return;
+      if (activeToolUseIds.size === 0) return;
+      if (options.signal.aborted || abortController.signal.aborted) return;
+      const items = midLoopQueue.drainAll();
+      if (items.length === 0) return;
+      const blocks = buildQueuedUserContentBlocks(items);
+      if (blocks.length === 0) return;
+      const steerUuid = randomUUID();
+      inFlightSteers.set(steerUuid, items);
+      const pushed = inputQueue.push({
+        type: 'user',
+        uuid: steerUuid,
+        session_id: '',
+        parent_tool_use_id: null,
+        priority: 'next',
+        message: { role: 'user', content: blocks },
+      });
+      if (!pushed) {
+        inFlightSteers.delete(steerUuid);
+        midLoopQueue.requeueFront(items);
+        return;
+      }
+      console.debug(
+        '[claudeAgent] pushed mid-loop steer uuid=%s items=%d activeTools=%d',
+        steerUuid,
+        items.length,
+        activeToolUseIds.size
+      );
+    };
+
+    if (inputQueue) {
+      inputQueue.push({
+        type: 'user',
+        uuid: randomUUID(),
+        session_id: '',
+        parent_tool_use_id: null,
+        message: { role: 'user', content: contentBlocks },
+      });
+    }
+
     // The one-shot generator mirrors the SDK's own string-prompt wrapper
     // (`{type:'user', session_id:'', message, parent_tool_use_id:null}`); it
     // returns immediately, so streamInput can close the CLI's stdin.
-    const prompt =
-      textOnlyPrompt !== undefined
+    const prompt: string | AsyncIterable<SDKUserMessage> = inputQueue
+      ? inputQueue
+      : textOnlyPrompt !== undefined
         ? textOnlyPrompt
         : (async function* (): AsyncGenerator<SDKUserMessage> {
             yield {
@@ -1388,6 +1561,28 @@ export class ClaudeAgentClient implements APIClient {
           'uuid' in msg ? ` uuid=${msg.uuid}` : ''
         );
       }
+      const lifecycle = asCommandLifecycle(msg);
+      if (lifecycle) {
+        dbg(
+          '[claudeAgent] command_lifecycle uuid=%s state=%s',
+          lifecycle.commandUuid,
+          lifecycle.state
+        );
+        if (lifecycle.state === 'started') {
+          const items = inFlightSteers.get(lifecycle.commandUuid);
+          if (items) {
+            inFlightSteers.delete(lifecycle.commandUuid);
+            console.debug(
+              '[claudeAgent] mid-loop steer started uuid=%s items=%d',
+              lifecycle.commandUuid,
+              items.length
+            );
+            yield { type: 'mid_loop_user_consumed', items };
+          }
+        }
+        return;
+      }
+
       if (msg.type === 'stream_event') {
         // Live token-by-token stream. Any partial event means streaming is active
         // for this turn → the per-block `assistant` messages become metadata-only.
@@ -1411,6 +1606,10 @@ export class ClaudeAgentClient implements APIClient {
         // including the input_json_delta fragments that build the tool input.
         if (event.type === 'content_block_start') {
           const blockType = event.content_block.type;
+          if (blockType === 'tool_use' && typeof event.content_block.id === 'string') {
+            activeToolUseIds.add(event.content_block.id);
+            tryFlushQueue();
+          }
           if (
             blockType === 'server_tool_use' ||
             blockType === 'web_search_tool_result' ||
@@ -1689,6 +1888,8 @@ export class ClaudeAgentClient implements APIClient {
             fullContent.push(block);
           } else if (block.type === 'tool_use') {
             sawToolUse = true;
+            activeToolUseIds.add(block.id);
+            tryFlushQueue();
             // Bridged (mcp__gremlin__*) tools: the MCP side channel already
             // emits their tool_use/tool_result StreamChunks — retain for
             // fullContent only. A non-bridged tool_use (an SDK tool we didn't
@@ -1733,6 +1934,7 @@ export class ClaudeAgentClient implements APIClient {
         if (Array.isArray(content)) {
           for (const block of content) {
             if (block.type !== 'tool_result') continue;
+            activeToolUseIds.delete(block.tool_use_id);
             const toolName = nonBridgedToolUses.get(block.tool_use_id);
             if (toolName === undefined) continue;
             dbgJson('[claudeAgent] non-bridged tool_result block', block);
@@ -1747,6 +1949,8 @@ export class ClaudeAgentClient implements APIClient {
         }
       } else if (msg.type === 'result') {
         sawResult = true;
+        activeToolUseIds.clear();
+        closeInputQueue();
         stopReason = msg.stop_reason ?? msg.subtype;
         usage = mapSdkUsage(msg.usage);
         numTurns = msg.num_turns;
@@ -1859,6 +2063,11 @@ export class ClaudeAgentClient implements APIClient {
     // tool_use → tool_result ordered ahead of the assistant text that follows.
     const sdkIter = (iter as AsyncIterable<SDKMessage>)[Symbol.asyncIterator]();
     try {
+      if (inputQueue && midLoopQueue) {
+        unsubscribeQueueArrival = midLoopQueue.subscribe(() => {
+          tryFlushQueue();
+        });
+      }
       let sdkPending = sdkIter.next().then(res => ({ kind: 'sdk' as const, res }));
       let queuePending = waitForChunk();
       let done = false;
@@ -1878,6 +2087,17 @@ export class ClaudeAgentClient implements APIClient {
       }
     } finally {
       options.signal.removeEventListener('abort', onAbort);
+      activeToolUseIds.clear();
+      closeInputQueue();
+      if (inFlightSteers.size > 0 && midLoopQueue) {
+        const unconsumed = Array.from(inFlightSteers.values()).flat();
+        inFlightSteers.clear();
+        console.debug(
+          '[claudeAgent] requeuing %d unconsumed mid-loop item(s) on teardown',
+          unconsumed.length
+        );
+        midLoopQueue.requeueFront(unconsumed);
+      }
     }
     // Flush any chunks pushed during the final SDK step.
     yield* drainQueue();

@@ -27,6 +27,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 131072, // default; can be raised to the full window
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high', 'max'],
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // Kimi K3.1 Pro — flat pricing across the 1M window. Same reasoning surface
@@ -45,6 +46,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 131072, // default; can be raised to the full window
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high', 'max'],
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // Kimi K3 256k — same model and pricing as K3, capped at 256k context. Not
@@ -64,6 +66,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     contextWindow: 262144,
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high', 'max'],
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // Kimi K3 — flagship 1M-context model. Always reasons; reasoning_effort
@@ -83,6 +86,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     maxOutputTokens: 131072, // default; can be raised to the full window
     reasoningMode: 'always',
     supportedReasoningEfforts: ['low', 'high', 'max'],
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // K2 line (K2.7 Code, K2.6): closed to new users 2026-10-31, retiring by
@@ -102,6 +106,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // Kimi K2.7 Code
@@ -119,6 +124,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: -1,
     supportsTools: true,
   },
   // Kimi K2.6
@@ -137,6 +143,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
     reasoningHistoryParam: 'thinking_keep',
+    defaultThinkingKeepTurns: 1,
     supportsTools: true,
   },
   // Kimi K2.5 (retired 2026-08)
@@ -154,6 +161,7 @@ export const MOONSHOT_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
     supportsTools: true,
   },
 ];

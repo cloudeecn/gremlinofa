@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
   findCheckpointIndex,
   findThinkingBoundary,
+  findThinkingBoundaryN,
   hasNonTextContent,
+  isMidLoopUserMessage,
+  isToolResultUserMessage,
   tidyAgnosticMessage,
 } from '../contextTidy';
 import type {
@@ -24,6 +27,8 @@ function msg(
     attachmentIds?: string[];
     injectedFiles?: StoredInjectedFile[];
     injectedFilesAfter?: StoredInjectedFile[];
+    injectedMidLoop?: true;
+    fullContent?: unknown;
   }
 ): Message<unknown> {
   return {
@@ -37,6 +42,8 @@ function msg(
       attachmentIds: opts?.attachmentIds,
       injectedFiles: opts?.injectedFiles,
       injectedFilesAfter: opts?.injectedFilesAfter,
+      injectedMidLoop: opts?.injectedMidLoop,
+      fullContent: opts?.fullContent,
     },
     attachments: opts?.attachments,
     timestamp: new Date(),
@@ -77,6 +84,104 @@ describe('findThinkingBoundary', () => {
       }),
     ];
     expect(findThinkingBoundary(messages)).toBe(0);
+  });
+});
+
+describe('isToolResultUserMessage and isMidLoopUserMessage', () => {
+  it('detects provider-agnostic and legacy provider-specific tool-result user messages', () => {
+    expect(
+      isToolResultUserMessage(
+        msg('tr1', 'user', {
+          toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+        })
+      )
+    ).toBe(true);
+    expect(
+      isToolResultUserMessage(
+        msg('tr2', 'user', { fullContent: [{ type: 'tool_result', tool_use_id: 't1' }] })
+      )
+    ).toBe(true);
+    expect(
+      isToolResultUserMessage(
+        msg('tr3', 'user', { fullContent: [{ type: 'function_call_output', call_id: 'c1' }] })
+      )
+    ).toBe(true);
+    expect(
+      isToolResultUserMessage(
+        msg('tr4', 'user', { fullContent: [{ toolResult: { toolUseId: 'b1' } }] })
+      )
+    ).toBe(true);
+    expect(
+      isToolResultUserMessage(
+        msg('tr5', 'user', { fullContent: [{ functionResponse: { name: 'fn', response: {} } }] })
+      )
+    ).toBe(true);
+    expect(isToolResultUserMessage(msg('u1', 'user'))).toBe(false);
+    expect(
+      isToolResultUserMessage(
+        msg('a1', 'assistant', {
+          toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+        })
+      )
+    ).toBe(false);
+  });
+
+  it('detects mid-loop user messages by injectedMidLoop flag or tool-result predecessor run', () => {
+    const toolRes = msg('tr1', 'user', {
+      toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+    });
+    const messages = [
+      msg('u0', 'user'),
+      msg('a0', 'assistant'),
+      toolRes,
+      msg('mid_explicit', 'user', { injectedMidLoop: true }),
+      msg('mid_nudge', 'user'),
+      msg('a1', 'assistant'),
+      msg('u2', 'user'),
+      msg('u3', 'user'),
+    ];
+
+    expect(isMidLoopUserMessage(messages, 0)).toBe(false);
+    expect(isMidLoopUserMessage(messages, 2)).toBe(false);
+    expect(isMidLoopUserMessage(messages, 3)).toBe(true);
+    expect(isMidLoopUserMessage(messages, 4)).toBe(true);
+    expect(isMidLoopUserMessage(messages, 6)).toBe(false);
+    expect(isMidLoopUserMessage(messages, 7)).toBe(false);
+  });
+
+  it('skips mid-loop user messages in findThinkingBoundaryN only when skipMidLoopUserMessages is true', () => {
+    const messages = [
+      msg('u0', 'user'),
+      msg('a0', 'assistant'),
+      msg('u1', 'user'),
+      msg('a1', 'assistant'),
+      msg('tr1', 'user', {
+        toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+      }),
+      msg('mid1', 'user', { injectedMidLoop: true }),
+      msg('nudge2', 'user'),
+    ];
+
+    // Default counts mid-loop user messages as normal turn boundaries
+    expect(findThinkingBoundaryN(messages, 1)).toBe(6);
+    expect(findThinkingBoundaryN(messages, 1, { skipMidLoopUserMessages: false })).toBe(6);
+    // Skipping mid-loop keeps the boundary on u1 (index 2) so a1's active thinking survives
+    expect(findThinkingBoundaryN(messages, 1, { skipMidLoopUserMessages: true })).toBe(2);
+    expect(findThinkingBoundaryN(messages, 2, { skipMidLoopUserMessages: true })).toBe(0);
+  });
+
+  it('skips legacy/cross-session mid-loop user messages without injectedMidLoop flag', () => {
+    const messages = [
+      msg('u0', 'user'),
+      msg('a0', 'assistant'),
+      msg('tr1', 'user', {
+        toolResults: [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }],
+      }),
+      msg('legacy_mid', 'user'),
+    ];
+
+    expect(findThinkingBoundaryN(messages, 1)).toBe(3);
+    expect(findThinkingBoundaryN(messages, 1, { skipMidLoopUserMessages: true })).toBe(0);
   });
 });
 

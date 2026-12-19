@@ -304,6 +304,16 @@ describe('buildAnthropicBetas', () => {
     expect(betas).toContain('context-management-2025-06-27');
     expect(betas).toHaveLength(3);
   });
+  it('includes mid-conversation-system beta only when hasMidConversationSystem is true', () => {
+    const withoutFlag = buildAnthropicBetas({});
+    expect(withoutFlag).not.toContain('mid-conversation-system-2026-04-07');
+
+    const withFalse = buildAnthropicBetas({ hasMidConversationSystem: false });
+    expect(withFalse).not.toContain('mid-conversation-system-2026-04-07');
+
+    const withTrue = buildAnthropicBetas({ hasMidConversationSystem: true });
+    expect(withTrue).toContain('mid-conversation-system-2026-04-07');
+  });
 });
 
 describe('validateAnthropicResponse', () => {
@@ -453,6 +463,28 @@ describe('findPreviousUserMessageIdx', () => {
     // user@0 would be the previous, but startIdx excludes it. Only user@2 is left ⇒ -1.
     const messages = [userMsg('pre-anchor'), asstMsg('anchored'), userMsg('latest')];
     expect(findPreviousUserMessageIdx(messages, 1)).toBe(-1);
+  });
+
+  it('counts a merged [tool_result, text] user message as a real user message', () => {
+    const mergedMsg: Anthropic.Beta.BetaMessageParam = {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'tu_1', content: 'ok' },
+        { type: 'text', text: 'mid-loop steer' },
+      ],
+    };
+    // Turn 1 (0), tool_use (1), merged [tool_result + steer] (2), reply (3), latest user (4)
+    const messages = [
+      userMsg('first'),
+      toolUseMsg('tu_1'),
+      mergedMsg,
+      asstMsg('done'),
+      userMsg('next'),
+    ];
+    expect(findPreviousUserMessageIdx(messages)).toBe(2);
+
+    // When merged is the latest user message, previous real user is index 0
+    expect(findPreviousUserMessageIdx([userMsg('first'), toolUseMsg('tu_1'), mergedMsg])).toBe(0);
   });
 });
 

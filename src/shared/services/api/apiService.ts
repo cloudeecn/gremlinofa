@@ -17,11 +17,13 @@ import { AnthropicClient } from './anthropicClient';
 import type {
   APIClient,
   BuiltRequest,
+  MidLoopQueueBridge,
   ProviderMessageInspection,
   ProviderSessionDeleteOptions,
   StreamChunk,
   StreamResult,
 } from './baseClient';
+export type { MidLoopQueueBridge };
 import { BedrockClient } from './bedrockClient';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
 import {
@@ -301,6 +303,8 @@ export class APIService {
       agySessionId?: string;
       agyForkFromSessionId?: string;
       agyForkFromMessageId?: string | null;
+      // Managed-loop mid-turn queue bridge (`claude-agent` `stream-input` only)
+      midLoopQueue?: MidLoopQueueBridge;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown> {
     const client = this.getClient(apiDefinition.apiType);

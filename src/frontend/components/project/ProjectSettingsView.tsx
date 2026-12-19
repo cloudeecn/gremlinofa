@@ -3,6 +3,10 @@ import { useNavigate, Link } from 'react-router-dom';
 import { useApiDefinitions } from '../../hooks/useApp';
 import { useProject } from '../../hooks/useProject';
 import { getApiDefinitionIcon } from '../../lib/apiTypeUtils';
+import {
+  formatThinkingKeepTurnsPlaceholder,
+  getKnownDefaultThinkingKeepTurns,
+} from '../../lib/thinkingKeepTurnsHint';
 import { hasUsableApiDefinition } from '../../../shared/protocol/apiDefinition';
 import { getStorageConfig } from '../../lib/localStorageBoot';
 import type {
@@ -174,6 +178,11 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
     : null;
   const selectedApiType: APIType | null = apiDef?.apiType ?? null;
   const flexSupported = !!apiDef?.advancedSettings?.flexTierSupported;
+  const knownDefaultKeepTurns = getKnownDefaultThinkingKeepTurns(apiDef, form.modelId);
+  const keepTurnsPlaceholder = formatThinkingKeepTurnsPlaceholder(knownDefaultKeepTurns);
+  const keepTurnsParsed = parseInt(form.thinkingKeepTurns, 10);
+  const keepTurnsPrunable =
+    form.thinkingKeepTurns !== '' && !isNaN(keepTurnsParsed) && keepTurnsParsed >= 0;
 
   // Check if any API has credentials configured (or is marked as local)
   const hasConfiguredApis = hasUsableApiDefinition(apiDefinitions);
@@ -981,12 +990,6 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                     <AnthropicReasoningConfig
                       reasoningBudgetTokens={form.reasoningBudgetTokens}
                       setReasoningBudgetTokens={value => patch({ reasoningBudgetTokens: value })}
-                      thinkingKeepTurns={form.thinkingKeepTurns}
-                      setThinkingKeepTurns={value => patch({ thinkingKeepTurns: value })}
-                      pruneThinkingBeforeApiCall={form.pruneThinkingBeforeApiCall}
-                      setPruneThinkingBeforeApiCall={value =>
-                        patch({ pruneThinkingBeforeApiCall: value })
-                      }
                       maxOutputTokens={form.maxOutputTokens}
                     />
                   </div>
@@ -1445,6 +1448,62 @@ export default function ProjectSettingsView({ projectId, onMenuPress }: ProjectS
                       placeholder="Use model default"
                       className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
                     />
+                  </div>
+
+                  {/* Keep Thinking Turns */}
+                  <div>
+                    <label
+                      htmlFor="thinkingKeepTurns"
+                      className="mb-2 block text-sm font-medium text-gray-900"
+                    >
+                      Keep Thinking Turns
+                    </label>
+                    <p className="mb-2 text-xs text-gray-500">
+                      Leave blank for{' '}
+                      {knownDefaultKeepTurns === -1
+                        ? 'model default (all turns)'
+                        : knownDefaultKeepTurns === 1
+                          ? 'model default (1 turn)'
+                          : knownDefaultKeepTurns !== undefined
+                            ? `model default (${knownDefaultKeepTurns} turns)`
+                            : 'model default'}
+                      . Use <code className="rounded bg-gray-100 px-1">-1</code> to keep all turns,
+                      or <code className="rounded bg-gray-100 px-1">0+</code> to keep that many
+                      turns. Also governs Default mid-loop message injection fallback.
+                    </p>
+                    <input
+                      id="thinkingKeepTurns"
+                      type="number"
+                      value={form.thinkingKeepTurns}
+                      onChange={e => patch({ thinkingKeepTurns: e.target.value })}
+                      placeholder={keepTurnsPlaceholder}
+                      className="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-base focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
+                    />
+                  </div>
+
+                  {/* Prune thinking blocks before API call */}
+                  <div>
+                    <label
+                      htmlFor="pruneThinkingBeforeApiCall"
+                      className="flex items-start gap-2 text-sm font-medium text-gray-900"
+                    >
+                      <input
+                        id="pruneThinkingBeforeApiCall"
+                        type="checkbox"
+                        checked={keepTurnsPrunable && form.pruneThinkingBeforeApiCall}
+                        disabled={!keepTurnsPrunable}
+                        onChange={e => patch({ pruneThinkingBeforeApiCall: e.target.checked })}
+                        className="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-2 focus:ring-blue-500 disabled:opacity-50"
+                      />
+                      <span className={keepTurnsPrunable ? '' : 'text-gray-400'}>
+                        Prune thinking blocks before API call
+                      </span>
+                    </label>
+                    <p className="mt-1 ml-6 text-xs text-gray-500">
+                      {keepTurnsPrunable
+                        ? 'Strip thinking blocks beyond Keep Thinking Turns locally so they aren’t sent. Useful for providers that bill input tokens before any server-side context edits.'
+                        : 'Set Keep Thinking Turns to a number (0 or higher) to enable client-side pruning.'}
+                    </p>
                   </div>
 
                   {/* Disable Streaming */}

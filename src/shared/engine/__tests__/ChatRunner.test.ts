@@ -1388,4 +1388,114 @@ describe('ChatRunner on in-memory storage', () => {
     expect(finalChat?.name).toBe('Renamed');
     expect(finalChat?.totalInputTokens).toBe(10);
   });
+
+  describe('mid-loop message queue wiring', () => {
+    it('coalesces queued items on consumeMidLoopQueue, saves attachments once, and persists message once via message_created', async () => {
+      await seedChat('c1', 'chatgpt');
+      const saveMessageSpy = vi.spyOn(storage, 'saveMessage');
+      const saveAttachmentSpy = vi.spyOn(storage, 'saveAttachment');
+
+      const att = {
+        id: 'att_mid_1',
+        type: 'image' as const,
+        mimeType: 'image/png',
+        data: 'AAAA',
+        filename: 'note.png',
+        size: 3,
+      };
+      registry.enqueueMessage('c1', 'Part one', [att]);
+      registry.enqueueMessage('c1', 'Part two');
+
+      runAgenticLoopMock.mockImplementationOnce(
+        (
+          opts: Parameters<
+            typeof import('../../services/agentic/agenticLoopGenerator').runAgenticLoop
+          >[0]
+        ) =>
+          (async function* () {
+            yield { type: 'streaming_start' as const };
+            // Text-only mode must defer attachment-bearing batches without draining.
+            const deferred = await opts.consumeMidLoopQueue!({ supportsAttachments: false });
+            expect(deferred).toBeNull();
+            expect(registry.hasQueuedMessages('c1')).toBe(true);
+
+            // Attachment-capable mode drains & coalesces all items into one Message.
+            const injected = await opts.consumeMidLoopQueue!({ supportsAttachments: true });
+            expect(injected).not.toBeNull();
+            expect(injected!.content.content).toBe('Part one\n\nPart two');
+            expect(injected!.content.injectedMidLoop).toBe(true);
+            expect(injected!.content.attachmentIds).toEqual(['att_mid_1']);
+            expect(registry.hasQueuedMessages('c1')).toBe(false);
+
+            yield { type: 'message_created' as const, message: injected! };
+            return completeResult();
+          })()
+      );
+
+      await drain({ chatId: 'c1', mode: 'send', content: 'initial' });
+
+      // 1 initial user message + 1 coalesced mid-loop user message = 2 saves total (no double-save).
+      expect(saveMessageSpy).toHaveBeenCalledTimes(2);
+      expect(saveAttachmentSpy).toHaveBeenCalledTimes(1);
+      const storedMessages = await storage.getMessages('c1');
+      expect(storedMessages).toHaveLength(2);
+      expect(storedMessages[1].content.content).toBe('Part one\n\nPart two');
+      expect(storedMessages[1].content.injectedMidLoop).toBe(true);
+      expect((await storage.getChat('c1'))?.messageCount).toBe(2);
+    });
+
+    it('exposes midLoopQueue bridge only for claude-agent and respects pause and soft-stop', async () => {
+      // Non-claude-agent provider does not get midLoopQueue.
+      await seedChat('c_http', 'chatgpt');
+      let httpBridge: unknown = 'unset';
+      runAgenticLoopMock.mockImplementationOnce(
+        (
+          opts: Parameters<
+            typeof import('../../services/agentic/agenticLoopGenerator').runAgenticLoop
+          >[0]
+        ) =>
+          (async function* () {
+            httpBridge = opts.midLoopQueue;
+            return completeResult();
+          })()
+      );
+      await drain({ chatId: 'c_http', mode: 'send', content: 'hi' });
+      expect(httpBridge).toBeUndefined();
+
+      // claude-agent gets midLoopQueue, which refuses to drain when paused or soft-stopped.
+      await seedChat('c_ca', 'claude-agent');
+      let drainWhenPaused: unknown[] = [];
+      let drainWhenSoftStopped: unknown[] = [];
+      let drainNormal: unknown[] = [];
+      runAgenticLoopMock.mockImplementationOnce(
+        (
+          opts: Parameters<
+            typeof import('../../services/agentic/agenticLoopGenerator').runAgenticLoop
+          >[0]
+        ) =>
+          (async function* () {
+            const bridge = opts.midLoopQueue!;
+            expect(bridge).toBeDefined();
+
+            registry.enqueueMessage('c_ca', 'steer 1');
+            registry.pauseQueue('c_ca', 'error');
+            drainWhenPaused = bridge.drainAll();
+
+            registry.unpauseQueue('c_ca');
+            registry.softStop(opts.loopId!);
+            drainWhenSoftStopped = bridge.drainAll();
+
+            // Requeue and verify normal drain on an unpaused non-soft-stopped loop.
+            const freshReg = registry;
+            expect(freshReg.hasQueuedMessages('c_ca')).toBe(true);
+            drainNormal = freshReg.drainQueue('c_ca');
+            return completeResult();
+          })()
+      );
+      await drain({ chatId: 'c_ca', mode: 'send', content: 'hi' });
+      expect(drainWhenPaused).toEqual([]);
+      expect(drainWhenSoftStopped).toEqual([]);
+      expect(drainNormal).toHaveLength(1);
+    });
+  });
 });

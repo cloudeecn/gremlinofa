@@ -57,10 +57,17 @@ import {
 } from './contextTidy';
 import { findPreviousProviderResponseId, probePrefixDivergence } from './promptCacheDebug';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../engine/lib/midLoopUserMessage';
 import {
   populateFromOpenRouterModel,
   type OpenRouterModel,
 } from '../../engine/lib/api/model_metadatas/openRouterModelMapper';
+import {
+  extractMidLoopPlainText,
+  frameMidLoopUserText,
+  MID_LOOP_BRIDGE_TEXT,
+  shouldSkipMidLoopInThinkingBoundary,
+} from './midLoopWireHelper';
 
 /**
  * Mandated-replay placeholder (see `mandatesReasoningReplay`). DeepSeek treats an
@@ -115,13 +122,16 @@ function tidyMessages(
   pruneEmptyText: boolean,
   pruneThinkingKeepTurns: number | undefined,
   ownFamily: APIType,
-  keepToolTurnReasoning = false
+  keepToolTurnReasoning = false,
+  skipMidLoopUserMessages = false
 ): Message<unknown>[] {
   const checkpointIdx = findCheckpointIndex(messages, checkpointMessageId);
   const projectPruneActive = pruneThinkingKeepTurns !== undefined && pruneThinkingKeepTurns >= 0;
   const effectiveKeep = projectPruneActive ? (pruneThinkingKeepTurns as number) : 1;
   const anyPrune = pruneThinking || pruneEmptyText || projectPruneActive;
-  const thinkingBoundary = anyPrune ? findThinkingBoundaryN(messages, effectiveKeep) : -1;
+  const thinkingBoundary = anyPrune
+    ? findThinkingBoundaryN(messages, effectiveKeep, { skipMidLoopUserMessages })
+    : -1;
 
   if (checkpointIdx === -1 && thinkingBoundary <= 0) return messages;
 
@@ -283,9 +293,12 @@ export function placeResponsesCacheBreakpointOnItem(
     return false;
   }
 
-  // `system` / `user` messages (never `assistant` — `output_text` rejects breakpoints)
-  if ('role' in item && (item.role === 'system' || item.role === 'user')) {
-    const msgItem = item as { role: 'system' | 'user'; content: unknown };
+  // `system` / `developer` / `user` messages (never `assistant` — `output_text` rejects breakpoints)
+  if (
+    'role' in item &&
+    (item.role === 'system' || item.role === 'developer' || item.role === 'user')
+  ) {
+    const msgItem = item as { role: 'system' | 'developer' | 'user'; content: unknown };
     if (typeof msgItem.content === 'string') {
       if (!msgItem.content.trim()) return false;
       input[index] = {
@@ -529,6 +542,14 @@ export class ResponsesClient implements APIClient {
     // snapshot and predates these fields.
     const knowledge = getModelMetadataFor(apiDefinition, modelId);
     const mandatesReplay = knowledge.mandatesReasoningReplay === true;
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: knowledge,
+      enableReasoning: options.enableReasoning,
+      configuredThinkingKeepTurns: options.thinkingKeepTurns,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const skipMidLoopUserMessages = shouldSkipMidLoopInThinkingBoundary(midLoopMode);
 
     // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
     const tidiedMessages = tidyMessages(
@@ -539,7 +560,8 @@ export class ResponsesClient implements APIClient {
       apiDefinition.advancedSettings?.pruneEmptyText ?? false,
       options.pruneThinkingKeepTurns,
       this.ownFamily,
-      mandatesReplay
+      mandatesReplay,
+      skipMidLoopUserMessages
     );
 
     // Build input array using ResponseInputItem format
@@ -559,14 +581,157 @@ export class ResponsesClient implements APIClient {
       });
     }
 
+    const buildUserContentItems = (
+      msg: Message<unknown>
+    ): OpenAI.Responses.ResponseInputContent[] => {
+      const contentItems: OpenAI.Responses.ResponseInputContent[] = [];
+
+      if (msg.attachments && msg.attachments.length > 0) {
+        for (const attachment of msg.attachments) {
+          contentItems.push(buildResponsesAttachmentPart(attachment));
+        }
+      }
+
+      // Add injected file blocks based on injection mode. `injectedFiles`
+      // goes before the text item, `injectedFilesAfter` after it.
+      const pushInjectedFiles = (files?: InjectedFile[]) => {
+        if (!files?.length || !msg.content.injectionMode) return;
+        const mode = effectiveInjectionMode(msg.content.injectionMode, this.ownFamily);
+        if (mode === 'as-file') {
+          for (const file of files) {
+            contentItems.push({
+              type: 'input_file',
+              file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
+              filename: file.path,
+            } as OpenAI.Responses.ResponseInputContent);
+          }
+        } else if (mode === 'separate-block') {
+          for (const file of files) {
+            contentItems.push({
+              type: 'input_text',
+              text: buildSeparateBlockText(file),
+            });
+          }
+        }
+      };
+      pushInjectedFiles(msg.content.injectedFiles);
+
+      // Add text content (only if non-empty — an inject-only minion
+      // message has files but no text)
+      if (msg.content.content.trim()) {
+        contentItems.push({
+          type: 'input_text',
+          text: msg.content.content,
+        });
+      }
+
+      pushInjectedFiles(msg.content.injectedFilesAfter);
+
+      // A message with nothing at all still goes out as one empty text
+      // item rather than an empty content array.
+      if (contentItems.length === 0) {
+        contentItems.push({ type: 'input_text', text: msg.content.content });
+      }
+
+      return contentItems;
+    };
+
+    const appendToLastToolOutput = (
+      lastToolOutputIdx: number,
+      msg: Message<unknown>
+    ): { audioFallbackParts: OpenAI.Responses.ResponseInputContent[] } => {
+      const fco = input[lastToolOutputIdx] as OpenAI.Responses.ResponseInputItem.FunctionCallOutput;
+      const attachmentOutputItems: OpenAI.Responses.ResponseFunctionCallOutputItemList = [];
+      const audioFallbackParts: OpenAI.Responses.ResponseInputContent[] = [];
+
+      const pushInjectedIntoOutput = (
+        target: OpenAI.Responses.ResponseFunctionCallOutputItemList,
+        files?: InjectedFile[]
+      ) => {
+        if (!files?.length || !msg.content.injectionMode) return;
+        const mode = effectiveInjectionMode(msg.content.injectionMode, this.ownFamily);
+        if (mode === 'as-file') {
+          for (const file of files) {
+            target.push({
+              type: 'input_file',
+              file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
+              filename: file.path,
+            });
+          }
+        } else if (mode === 'separate-block') {
+          for (const file of files) {
+            target.push({
+              type: 'input_text',
+              text: buildSeparateBlockText(file),
+            });
+          }
+        }
+      };
+
+      const hasInjected =
+        Boolean(msg.content.injectionMode) &&
+        ((msg.content.injectedFiles?.length ?? 0) > 0 ||
+          (msg.content.injectedFilesAfter?.length ?? 0) > 0);
+
+      if (msg.attachments?.length) {
+        for (const attachment of msg.attachments) {
+          const part = buildResponsesAttachmentPart(attachment);
+          if (attachment.type === 'audio') {
+            audioFallbackParts.push(part);
+          } else {
+            attachmentOutputItems.push(part as OpenAI.Responses.ResponseFunctionCallOutputItem);
+          }
+        }
+      }
+
+      // Fast path: keep `output` as a plain string when no array/binary parts are needed.
+      if (typeof fco.output === 'string' && !hasInjected && attachmentOutputItems.length === 0) {
+        if (msg.content.content.trim()) {
+          input[lastToolOutputIdx] = {
+            ...fco,
+            output: fco.output + frameMidLoopUserText(msg.content.content),
+          };
+        }
+        return { audioFallbackParts };
+      }
+
+      const structuredAdditions: OpenAI.Responses.ResponseFunctionCallOutputItemList = [];
+      pushInjectedIntoOutput(structuredAdditions, msg.content.injectedFiles);
+      if (msg.content.content.trim()) {
+        structuredAdditions.push({
+          type: 'input_text',
+          text: frameMidLoopUserText(msg.content.content),
+        });
+      }
+      pushInjectedIntoOutput(structuredAdditions, msg.content.injectedFilesAfter);
+      structuredAdditions.push(...attachmentOutputItems);
+
+      if (structuredAdditions.length > 0) {
+        const existingOutput: OpenAI.Responses.ResponseFunctionCallOutputItemList =
+          typeof fco.output === 'string'
+            ? fco.output.length > 0
+              ? [{ type: 'input_text', text: fco.output }]
+              : []
+            : [...fco.output];
+        input[lastToolOutputIdx] = {
+          ...fco,
+          output: [...existingOutput, ...structuredAdditions],
+        };
+      }
+
+      return { audioFallbackParts };
+    };
+
     // Track the slice of `input` produced by each tidied message so explicit
     // GPT prompt-cache breakpoints mirror Anthropic's 4-slot layout accurately.
     const messageRanges: Array<{ start: number; end: number; isRealUser: boolean }> = [];
+    let afterToolResultRun = false;
+    let bridgeEmittedForRun = false;
+    let lastToolOutputIdx = -1;
 
     // Add conversation messages
     tidiedMessages.forEach(msg => {
       const start = input.length;
-      let isRealUser = false;
       if (msg.role === 'user') {
         // Legacy stored messages: fullContent has function_call_output items
         if (
@@ -584,6 +749,9 @@ export class ResponsesClient implements APIClient {
                 input.push(item);
               }
             }
+            afterToolResultRun = true;
+            bridgeEmittedForRun = false;
+            lastToolOutputIdx = input.length - 1;
             messageRanges.push({ start, end: input.length, isRealUser: false });
             return;
           }
@@ -598,65 +766,81 @@ export class ResponsesClient implements APIClient {
               output: tr.content,
             } as OpenAI.Responses.ResponseInputItem);
           }
+          afterToolResultRun = true;
+          bridgeEmittedForRun = false;
+          lastToolOutputIdx = input.length - 1;
           messageRanges.push({ start, end: input.length, isRealUser: false });
           return;
         }
 
-        isRealUser = true;
-        const contentItems: OpenAI.Responses.ResponseInputContent[] = [];
-
-        if (msg.attachments && msg.attachments.length > 0) {
-          for (const attachment of msg.attachments) {
-            contentItems.push(buildResponsesAttachmentPart(attachment));
-          }
-        }
-
-        // Add injected file blocks based on injection mode. `injectedFiles`
-        // goes before the text item, `injectedFilesAfter` after it.
-        const pushInjectedFiles = (files?: InjectedFile[]) => {
-          if (!files?.length || !msg.content.injectionMode) return;
-          const mode = effectiveInjectionMode(msg.content.injectionMode, this.ownFamily);
-          if (mode === 'as-file') {
-            for (const file of files) {
-              contentItems.push({
-                type: 'input_file',
-                file_data: `data:text/plain;base64,${btoa(unescape(encodeURIComponent(wrapInjectedFile(file))))}`,
-                filename: file.path,
-              } as OpenAI.Responses.ResponseInputContent);
-            }
-          } else if (mode === 'separate-block') {
-            for (const file of files) {
-              contentItems.push({
-                type: 'input_text',
-                text: buildSeparateBlockText(file),
+        if (afterToolResultRun) {
+          if (midLoopMode === 'append-to-tool-result' && lastToolOutputIdx >= 0) {
+            const { audioFallbackParts } = appendToLastToolOutput(lastToolOutputIdx, msg);
+            if (audioFallbackParts.length > 0) {
+              input.push({
+                role: 'user',
+                content: audioFallbackParts,
+              });
+              messageRanges.push({ start: lastToolOutputIdx, end: input.length, isRealUser: true });
+            } else {
+              messageRanges.push({
+                start: lastToolOutputIdx,
+                end: lastToolOutputIdx + 1,
+                isRealUser: false,
               });
             }
+            return;
           }
-        };
-        pushInjectedFiles(msg.content.injectedFiles);
 
-        // Add text content (only if non-empty — an inject-only minion
-        // message has files but no text)
-        if (msg.content.content.trim()) {
-          contentItems.push({
-            type: 'input_text',
-            text: msg.content.content,
-          });
+          if (midLoopMode === 'mid-system-message') {
+            if (msg.attachments?.length) {
+              // Developer messages are text-only; fall back to a user message so
+              // historical attachments are never dropped.
+              input.push({
+                role: 'user',
+                content: buildUserContentItems(msg),
+              });
+              messageRanges.push({ start, end: input.length, isRealUser: true });
+              return;
+            }
+            const plainText = extractMidLoopPlainText(msg, this.ownFamily);
+            input.push({
+              role: 'developer',
+              content: plainText,
+            });
+            messageRanges.push({ start, end: input.length, isRealUser: false });
+            return;
+          }
+
+          if (midLoopMode === 'synthetic-assistant-bridge') {
+            if (!bridgeEmittedForRun) {
+              input.push({
+                role: 'assistant',
+                content: MID_LOOP_BRIDGE_TEXT,
+              });
+              bridgeEmittedForRun = true;
+            }
+            const userStart = input.length;
+            input.push({
+              role: 'user',
+              content: buildUserContentItems(msg),
+            });
+            messageRanges.push({ start: userStart, end: input.length, isRealUser: true });
+            return;
+          }
         }
 
-        pushInjectedFiles(msg.content.injectedFilesAfter);
-
-        // A message with nothing at all still goes out as one empty text
-        // item rather than an empty content array.
-        if (contentItems.length === 0) {
-          contentItems.push({ type: 'input_text', text: msg.content.content });
-        }
-
+        // Default (`beside-tool-result`, `not-supported` fallback, or normal user turn)
         input.push({
           role: 'user',
-          content: contentItems,
+          content: buildUserContentItems(msg),
         });
+        messageRanges.push({ start, end: input.length, isRealUser: true });
+        return;
       } else if (msg.role === 'assistant') {
+        afterToolResultRun = false;
+        bridgeEmittedForRun = false;
+        lastToolOutputIdx = -1;
         if (
           msg.content.modelFamily === this.ownFamily &&
           msg.content.fullContent &&
@@ -711,7 +895,7 @@ export class ResponsesClient implements APIClient {
           });
         }
       }
-      messageRanges.push({ start, end: input.length, isRealUser });
+      messageRanges.push({ start, end: input.length, isRealUser: false });
     });
 
     // Optional explicit 4-slot prompt-cache breakpoints (gpt-5.6+), mirroring

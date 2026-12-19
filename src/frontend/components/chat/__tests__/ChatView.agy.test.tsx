@@ -141,6 +141,10 @@ function makeChatState(chatOverrides: Partial<Chat>, messages: Message<unknown>[
     dummyHookStatus: null,
     isLockedByIncompleteTail: false,
     snapshotLoading: false,
+    queuedMessages: [],
+    queuePaused: false,
+    queuePauseReason: undefined,
+    resolvedMidLoopMode: 'not-supported' as const,
     sendMessage: handedOff,
     sendEditedMessage: async () => 'sent' as const,
     editMessage: vi.fn(noop),
@@ -156,6 +160,11 @@ function makeChatState(chatOverrides: Partial<Chat>, messages: Message<unknown>[
     rollbackToMessage: vi.fn(noop),
     requestSoftStop: () => {},
     continueAfterToolStop: vi.fn(noop),
+    enqueueMessage: vi.fn(handedOff),
+    updateQueuedMessage: vi.fn(handedOff),
+    removeQueuedMessage: vi.fn(handedOff),
+    clearMessageQueue: vi.fn(handedOff),
+    resumeMessageQueue: vi.fn(handedOff),
   };
 }
 

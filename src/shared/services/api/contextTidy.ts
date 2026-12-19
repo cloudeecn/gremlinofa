@@ -22,6 +22,45 @@ export function findCheckpointIndex(
   return -1;
 }
 
+/**
+ * True when a user message carries tool results — either in the provider-agnostic
+ * `toolResults` array or in legacy provider-specific `fullContent` blocks.
+ */
+export function isToolResultUserMessage(msg: Message<unknown>): boolean {
+  if (msg.role !== 'user') return false;
+  if (msg.content.toolResults && msg.content.toolResults.length > 0) return true;
+  if (Array.isArray(msg.content.fullContent)) {
+    return (msg.content.fullContent as Array<Record<string, unknown>>).some(
+      item =>
+        item != null &&
+        typeof item === 'object' &&
+        (item.type === 'tool_result' ||
+          item.type === 'function_call_output' ||
+          ('toolResult' in item && item.toolResult != null) ||
+          ('functionResponse' in item && item.functionResponse != null))
+    );
+  }
+  return false;
+}
+
+/**
+ * True when `messages[index]` is a non-tool-result user message injected
+ * mid-loop: either explicitly tagged with `content.injectedMidLoop === true`,
+ * or part of a contiguous user-message run that immediately follows a
+ * tool-result user message (legacy/cross-session history, pendingTrailingContext,
+ * and deferredReturn nudges).
+ */
+export function isMidLoopUserMessage(messages: Message<unknown>[], index: number): boolean {
+  const msg = messages[index];
+  if (!msg || msg.role !== 'user' || isToolResultUserMessage(msg)) return false;
+  if (msg.content.injectedMidLoop === true) return true;
+  for (let j = index - 1; j >= 0; j--) {
+    if (messages[j].role !== 'user') return false;
+    if (isToolResultUserMessage(messages[j])) return true;
+  }
+  return false;
+}
+
 /** Find the last user message that is plain text (not tool results). Returns -1 if none. */
 export function findThinkingBoundary(messages: Message<unknown>[]): number {
   return findThinkingBoundaryN(messages, 1);
@@ -38,12 +77,21 @@ export function findThinkingBoundary(messages: Message<unknown>[]): number {
  * - `n = k` → index of the k-th-from-last user text message.
  * - fewer than `n` user text messages exist → returns -1 (no boundary,
  *   pruning becomes a no-op; we never strip thinking when we can't honor N).
+ * - `options.skipMidLoopUserMessages` → skips mid-loop user messages so wire
+ *   modes that don't open a new user turn (`append-to-tool-result`,
+ *   `mid-system-message`) do not strip the active tool loop's thinking block.
  */
-export function findThinkingBoundaryN(messages: Message<unknown>[], n: number): number {
+export function findThinkingBoundaryN(
+  messages: Message<unknown>[],
+  n: number,
+  options?: { skipMidLoopUserMessages?: boolean }
+): number {
   if (n <= 0) return messages.length;
+  const skipMidLoop = options?.skipMidLoopUserMessages === true;
   let count = 0;
   for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'user' && !messages[i].content.toolResults?.length) {
+    if (messages[i].role === 'user' && !isToolResultUserMessage(messages[i])) {
+      if (skipMidLoop && isMidLoopUserMessage(messages, i)) continue;
       count++;
       if (count === n) return i;
     }

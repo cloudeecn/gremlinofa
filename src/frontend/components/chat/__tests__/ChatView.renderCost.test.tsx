@@ -168,6 +168,10 @@ function useChatReturn(messages: Message<unknown>[]) {
     dummyHookStatus: null,
     isLockedByIncompleteTail: false,
     snapshotLoading: false,
+    queuedMessages: [],
+    queuePaused: false,
+    queuePauseReason: undefined,
+    resolvedMidLoopMode: 'not-supported' as const,
     sendMessage: handedOff,
     sendEditedMessage: async () => 'sent' as const,
     editMessage: noop,
@@ -183,6 +187,11 @@ function useChatReturn(messages: Message<unknown>[]) {
     rollbackToMessage: noop,
     requestSoftStop: () => {},
     continueAfterToolStop: noop,
+    enqueueMessage: handedOff,
+    updateQueuedMessage: handedOff,
+    removeQueuedMessage: handedOff,
+    clearMessageQueue: handedOff,
+    resumeMessageQueue: handedOff,
   };
 }
 

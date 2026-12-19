@@ -134,9 +134,59 @@ export interface APIDefinition {
     // no-op for this provider so we don't send unknown fields to compatible APIs
     // (Doubao, DeepSeek, aihubmix, etc.) that may error or silently drop them.
     flexTierSupported?: boolean;
+    /** Strategy for injecting queued user messages during an active agentic loop. */
+    midLoopUserMessageMode?: MidLoopUserMessageMode;
   };
   createdAt: Date;
   updatedAt: Date;
+}
+
+export type MidLoopUserMessageMode =
+  | 'default'
+  | 'beside-tool-result'
+  | 'append-to-tool-result'
+  | 'mid-system-message'
+  | 'synthetic-assistant-bridge'
+  | 'stream-input'
+  | 'not-supported';
+
+/** Resolved concrete strategy (never `'default'`). */
+export type ResolvedMidLoopUserMessageMode = Exclude<MidLoopUserMessageMode, 'default'>;
+
+export type ChatQueuePauseReason = 'error' | 'aborted' | 'soft_stopped' | 'max_iterations';
+
+export interface QueuedMessageItem {
+  id: string;
+  content: string;
+  attachments?: MessageAttachment[];
+  createdAt: number; // epoch ms
+}
+
+export interface QueuedAttachmentSummary {
+  id: string;
+  type: MessageAttachment['type'];
+  mimeType: string;
+  fileName?: string;
+  size?: number;
+}
+
+/** Lightweight wire view broadcast via LoopEvent (omits heavy attachment base64 data). */
+export interface QueuedMessageSummary {
+  id: string;
+  content: string;
+  attachments?: QueuedAttachmentSummary[];
+  createdAt: number;
+}
+
+export interface ChatQueueState {
+  items: QueuedMessageItem[];
+  /**
+   * True when a loop terminated with error / aborted / soft_stopped / max_iterations
+   * while items remained in the queue. Prevents auto-drain until the user explicitly
+   * clicks "Send all" or sends/resumes a loop.
+   */
+  paused: boolean;
+  pauseReason?: ChatQueuePauseReason;
 }
 
 /**
@@ -327,6 +377,24 @@ export interface ModelMetadata {
    * every turn before the last user message, replayed or not.
    */
   reasoningHistoryParam?: ReasoningHistoryParam;
+
+  /**
+   * Model's native server-side thinking retention across user turns when no
+   * keep-turns override is sent.
+   * - `-1`: keeps all previous turns' CoT by default.
+   * - `1`: keeps only the current turn (clears/ignores earlier turns by default).
+   * - `undefined`: non-thinking model, or unknown (falls back to `1` for safety
+   *   when reasoning is active).
+   */
+  defaultThinkingKeepTurns?: number;
+
+  /**
+   * Compatibility override for Rule 1.1 on official endpoints.
+   * When `false`, the model does not safely support the official endpoint's
+   * newest-model default mid-loop method unconditionally, so Default resolution
+   * falls through to Rule 1.2 (CoT-history check) -> Rule 1.3 (`not-supported`).
+   */
+  supportsOfficialMidLoopUserMessage?: boolean;
 
   /**
    * @deprecated Superseded by `reasoningDialect`. Still read: `true` resolves to
@@ -758,6 +826,13 @@ export interface MessageContent<T> {
   injectedFiles?: StoredInjectedFile[]; // Files for API-client-level block construction, placed before the text
   injectedFilesAfter?: StoredInjectedFile[]; // Same, but placed after the text block
   injectionMode?: InjectionMode; // How API client should render both injected-file arrays
+  /**
+   * True when this user message was drained from the message queue and injected
+   * mid-loop (between tool results and the next model step). Informational for UI
+   * badges, inspector, and `contextTidy`; wire serialization detects any user
+   * turn immediately following a tool-results message.
+   */
+  injectedMidLoop?: boolean;
 }
 
 export type InjectionMode = 'inline' | 'separate-block' | 'as-file' | 'mock-tool-call';

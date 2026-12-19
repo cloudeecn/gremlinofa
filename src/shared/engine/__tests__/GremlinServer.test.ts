@@ -1052,6 +1052,8 @@ describe('GremlinServer', () => {
       expect(second.value).toMatchObject({ type: 'message_created', message: { id: 'msg_1' } });
       const lockEvent = await gen.next();
       expect(lockEvent.value).toMatchObject({ type: 'lock_state_changed', locked: false });
+      const queueEvent = await gen.next();
+      expect(queueEvent.value).toMatchObject({ type: 'queue_updated', items: [], paused: false });
       const third = await gen.next();
       expect(third.value).toMatchObject({ type: 'snapshot_complete' });
       // attachChat is long-lived and stays open for live events. Cancel via
@@ -1067,6 +1069,7 @@ describe('GremlinServer', () => {
       // Drain the snapshot phase.
       await gen.next(); // chat_updated
       await gen.next(); // lock_state_changed
+      await gen.next(); // queue_updated
       await gen.next(); // snapshot_complete
 
       // Broadcast a live event via the registry pubsub. The next iteration
@@ -1120,6 +1123,8 @@ describe('GremlinServer', () => {
       });
       const lockEvent = await gen.next();
       expect(lockEvent.value).toMatchObject({ type: 'lock_state_changed', locked: false });
+      const queueEvent = await gen.next();
+      expect(queueEvent.value).toMatchObject({ type: 'queue_updated', items: [], paused: false });
       const marker = await gen.next();
       expect(marker.value).toMatchObject({ type: 'snapshot_complete' });
 
@@ -1187,6 +1192,8 @@ describe('GremlinServer', () => {
       });
       const lockEvent = await gen.next();
       expect(lockEvent.value).toMatchObject({ type: 'lock_state_changed', locked: false });
+      const queueEvent = await gen.next();
+      expect(queueEvent.value).toMatchObject({ type: 'queue_updated', items: [], paused: false });
       const marker = await gen.next();
       expect(marker.value).toMatchObject({ type: 'snapshot_complete' });
 
@@ -1223,6 +1230,8 @@ describe('GremlinServer', () => {
       expect(first.value).toMatchObject({ type: 'chat_updated', chat: { id: 'c_stream' } });
       const lockEvent = await gen.next();
       expect(lockEvent.value).toMatchObject({ type: 'lock_state_changed', locked: false });
+      const queueEvent = await gen.next();
+      expect(queueEvent.value).toMatchObject({ type: 'queue_updated', items: [], paused: false });
       const marker = await gen.next();
       expect(marker.value).toMatchObject({ type: 'snapshot_complete' });
       const snapshot = await gen.next();
@@ -1613,6 +1622,7 @@ describe('GremlinServer', () => {
       const gen = server.handleStream('attachChat', { chatId: 'c_nostream' });
       await gen.next(); // chat_updated
       await gen.next(); // lock_state_changed
+      await gen.next(); // queue_updated
       const marker = await gen.next();
       expect(marker.value).toMatchObject({ type: 'snapshot_complete' });
       // No cached streaming groups → the next event is the first live one.
@@ -1661,19 +1671,20 @@ describe('GremlinServer', () => {
 
       const gen = server.handleStream('attachChat', { chatId: 'c_parallel' });
       const events: unknown[] = [];
-      for (let i = 0; i < 6; i++) {
+      for (let i = 0; i < 7; i++) {
         const r = await gen.next();
         events.push(r.value);
       }
       const types = (events as { type: string }[]).map(e => e.type);
       // chat_updated, pending_tool_result, tool_block_update, tool_block_update,
-      // lock_state_changed, snapshot_complete
+      // lock_state_changed, queue_updated, snapshot_complete
       expect(types).toEqual([
         'chat_updated',
         'pending_tool_result',
         'tool_block_update',
         'tool_block_update',
         'lock_state_changed',
+        'queue_updated',
         'snapshot_complete',
       ]);
       // Only ONE pending_tool_result, not two — the message id de-duped.
@@ -1707,6 +1718,8 @@ describe('GremlinServer', () => {
       expect(first.value).toMatchObject({ type: 'chat_updated', chat: { id: 'c4' } });
       const lockEvent = await gen.next();
       expect(lockEvent.value).toMatchObject({ type: 'lock_state_changed', locked: false });
+      const queueEvent = await gen.next();
+      expect(queueEvent.value).toMatchObject({ type: 'queue_updated', items: [], paused: false });
       const second = await gen.next();
       expect(second.value).toMatchObject({ type: 'snapshot_complete' });
 
@@ -1737,8 +1750,8 @@ describe('GremlinServer', () => {
       });
 
       const events: unknown[] = [];
-      // chat_updated + partial_reconsolidate + 0 remaining messages + lock_state + snapshot_complete = 4 events
-      for (let i = 0; i < 4; i++) {
+      // chat_updated + partial_reconsolidate + 0 remaining messages + lock_state + queue_updated + snapshot_complete = 5 events
+      for (let i = 0; i < 5; i++) {
         const r = await gen.next();
         events.push(r.value);
       }
@@ -1750,7 +1763,8 @@ describe('GremlinServer', () => {
       });
       // No message_created events — all 3 known IDs matched, and there are no messages after m4
       expect(events[2]).toMatchObject({ type: 'lock_state_changed' });
-      expect(events[3]).toMatchObject({ type: 'snapshot_complete' });
+      expect(events[3]).toMatchObject({ type: 'queue_updated', items: [], paused: false });
+      expect(events[4]).toMatchObject({ type: 'snapshot_complete' });
       await gen.return(undefined);
     });
 
@@ -1772,8 +1786,8 @@ describe('GremlinServer', () => {
       });
 
       const events: unknown[] = [];
-      // chat_updated + partial_reconsolidate + 3 new messages (m3,m4,m5) + lock_state + snapshot_complete = 7
-      for (let i = 0; i < 7; i++) {
+      // chat_updated + partial_reconsolidate + 3 new messages (m3,m4,m5) + lock_state + queue_updated + snapshot_complete = 8
+      for (let i = 0; i < 8; i++) {
         const r = await gen.next();
         events.push(r.value);
       }
@@ -1787,7 +1801,8 @@ describe('GremlinServer', () => {
       expect(events[3]).toMatchObject({ type: 'message_created', message: { id: 'm4' } });
       expect(events[4]).toMatchObject({ type: 'message_created', message: { id: 'm5' } });
       expect(events[5]).toMatchObject({ type: 'lock_state_changed' });
-      expect(events[6]).toMatchObject({ type: 'snapshot_complete' });
+      expect(events[6]).toMatchObject({ type: 'queue_updated', items: [], paused: false });
+      expect(events[7]).toMatchObject({ type: 'snapshot_complete' });
       await gen.return(undefined);
     });
 
@@ -1816,8 +1831,8 @@ describe('GremlinServer', () => {
       });
 
       const events: unknown[] = [];
-      // chat_updated + 2 messages (full) + lock_state + snapshot_complete = 5
-      for (let i = 0; i < 5; i++) {
+      // chat_updated + 2 messages (full) + lock_state + queue_updated + snapshot_complete = 6
+      for (let i = 0; i < 6; i++) {
         const r = await gen.next();
         events.push(r.value);
       }
@@ -1827,7 +1842,8 @@ describe('GremlinServer', () => {
       expect(events[1]).toMatchObject({ type: 'message_created', message: { id: 'm0' } });
       expect(events[2]).toMatchObject({ type: 'message_created', message: { id: 'm1' } });
       expect(events[3]).toMatchObject({ type: 'lock_state_changed' });
-      expect(events[4]).toMatchObject({ type: 'snapshot_complete' });
+      expect(events[4]).toMatchObject({ type: 'queue_updated', items: [], paused: false });
+      expect(events[5]).toMatchObject({ type: 'snapshot_complete' });
       await gen.return(undefined);
     });
 
@@ -1849,8 +1865,8 @@ describe('GremlinServer', () => {
       });
 
       const events: unknown[] = [];
-      // chat_updated + partial_reconsolidate(m1) + m2,m3,m4 + lock_state + snapshot_complete = 7
-      for (let i = 0; i < 7; i++) {
+      // chat_updated + partial_reconsolidate(m1) + m2,m3,m4 + lock_state + queue_updated + snapshot_complete = 8
+      for (let i = 0; i < 8; i++) {
         const r = await gen.next();
         events.push(r.value);
       }
@@ -1865,7 +1881,8 @@ describe('GremlinServer', () => {
       expect(events[3]).toMatchObject({ type: 'message_created', message: { id: 'm3' } });
       expect(events[4]).toMatchObject({ type: 'message_created', message: { id: 'm4' } });
       expect(events[5]).toMatchObject({ type: 'lock_state_changed' });
-      expect(events[6]).toMatchObject({ type: 'snapshot_complete' });
+      expect(events[6]).toMatchObject({ type: 'queue_updated', items: [], paused: false });
+      expect(events[7]).toMatchObject({ type: 'snapshot_complete' });
       await gen.return(undefined);
     });
 
@@ -2805,6 +2822,345 @@ describe('GremlinServer', () => {
         agySessionId: 'agy-live',
       });
       expect(holdIsFree(), 'hold released').toBe(true);
+    });
+  });
+
+  describe('message queue RPCs, attachChat snapshot, auto-drain, and pause', () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 10));
+
+    it('handles enqueueMessage, updateQueuedMessage, removeQueuedMessage, and clearMessageQueue RPCs', async () => {
+      vi.mocked(storage.getChat).mockImplementation(async id =>
+        id === 'c_q' ? mkChat('c_q', 'p1') : null
+      );
+
+      // Missing chat and empty payload are rejected.
+      await expect(
+        server.handleRequest('enqueueMessage', { chatId: 'missing', content: 'hi' })
+      ).rejects.toMatchObject({ code: 'CHAT_NOT_FOUND' });
+      await expect(
+        server.handleRequest('enqueueMessage', { chatId: 'c_q', content: '   ' })
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+
+      const att = {
+        id: 'att_q1',
+        type: 'image' as const,
+        mimeType: 'image/png',
+        data: 'BASE64SECRET',
+        filename: 'shot.png',
+        size: 42,
+      };
+      const enq1 = await server.handleRequest('enqueueMessage', {
+        chatId: 'c_q',
+        content: '  first note  ',
+        attachments: [att],
+      });
+      expect(enq1.item.content).toBe('first note');
+      expect(enq1.item.attachments).toEqual([
+        { id: 'att_q1', type: 'image', mimeType: 'image/png', fileName: 'shot.png', size: 42 },
+      ]);
+      expect(Object.keys(enq1.item.attachments![0])).not.toContain('data');
+
+      const enq2 = await server.handleRequest('enqueueMessage', {
+        chatId: 'c_q',
+        content: 'second note',
+      });
+
+      // Updating text works; blank text rejected when no attachments, allowed when attachments exist.
+      await expect(
+        server.handleRequest('updateQueuedMessage', {
+          chatId: 'c_q',
+          itemId: enq2.item.id,
+          content: '   ',
+        })
+      ).rejects.toMatchObject({ code: 'INVALID_PARAMS' });
+      expect(
+        await server.handleRequest('updateQueuedMessage', {
+          chatId: 'c_q',
+          itemId: enq1.item.id,
+          content: '',
+        })
+      ).toEqual({ ok: true });
+      expect(
+        await server.handleRequest('updateQueuedMessage', {
+          chatId: 'c_q',
+          itemId: enq2.item.id,
+          content: 'edited second',
+        })
+      ).toEqual({ ok: true });
+      expect(
+        await server.handleRequest('updateQueuedMessage', {
+          chatId: 'c_q',
+          itemId: 'already_drained',
+          content: 'nope',
+        })
+      ).toEqual({ ok: false });
+
+      // Remove & clear.
+      expect(
+        await server.handleRequest('removeQueuedMessage', {
+          chatId: 'c_q',
+          itemId: enq1.item.id,
+        })
+      ).toEqual({ ok: true });
+      expect(server.registry.getQueueSnapshot('c_q').items.map(i => i.content)).toEqual([
+        'edited second',
+      ]);
+      expect(await server.handleRequest('clearMessageQueue', { chatId: 'c_q' })).toEqual({
+        ok: true,
+      });
+      expect(await server.handleRequest('clearMessageQueue', { chatId: 'c_q' })).toEqual({
+        ok: false,
+      });
+    });
+
+    it('replays queue snapshot on attachChat before snapshot_complete and skips stale pre-read queue_updated events', async () => {
+      const chat = mkChat('c_q_attach', 'p1');
+      vi.mocked(storage.getChat).mockResolvedValue(chat);
+      vi.mocked(storage.getMessages).mockImplementation(async () => {
+        // Mutate queue mid-storage-read so queue_updated lands in queuedBeforeRead.
+        server.registry.enqueueMessage('c_q_attach', 'queued during read');
+        server.registry.pauseQueue('c_q_attach', 'soft_stopped');
+        return [];
+      });
+
+      const gen = server.handleStream('attachChat', { chatId: 'c_q_attach' });
+      const snapshotEvents: LoopEvent[] = [];
+      for (;;) {
+        const ev = (await gen.next()).value as LoopEvent;
+        snapshotEvents.push(ev);
+        if (ev.type === 'snapshot_complete') break;
+      }
+
+      expect(snapshotEvents.map(e => e.type)).toEqual([
+        'chat_updated',
+        'lock_state_changed',
+        'queue_updated',
+        'snapshot_complete',
+      ]);
+      const queueSnapshotEv = snapshotEvents[2] as Extract<LoopEvent, { type: 'queue_updated' }>;
+      expect(queueSnapshotEv.paused).toBe(true);
+      expect(queueSnapshotEv.pauseReason).toBe('soft_stopped');
+      expect(queueSnapshotEv.items.map(i => i.content)).toEqual(['queued during read']);
+
+      // Stale queue_updated from queuedBeforeRead must NOT replay after snapshot_complete;
+      // the next event yielded must be the newly broadcast live event.
+      server.registry.enqueueMessage('c_q_attach', 'live arrival');
+      const liveEv = (await gen.next()).value as LoopEvent;
+      expect(liveEv.type).toBe('queue_updated');
+      expect(
+        (liveEv as Extract<LoopEvent, { type: 'queue_updated' }>).items.map(i => i.content)
+      ).toEqual(['queued during read', 'live arrival']);
+
+      await gen.return(undefined);
+    });
+
+    it('auto-drains coalesced queued items into a follow-up send loop after a root loop completes', async () => {
+      const runCalls: Array<{ content?: string; attachments?: unknown[] }> = [];
+      const spy = vi
+        .spyOn(ChatRunner.prototype, 'run')
+        .mockImplementation(async function* (params, abortController, loopId) {
+          runCalls.push({ content: params.content, attachments: params.attachments });
+          server.registry.register(
+            {
+              loopId,
+              chatId: params.chatId,
+              startedAt: Date.now(),
+              status: 'running',
+              apiDefinitionId: 'api_1',
+              modelId: 'm1',
+            },
+            abortController
+          );
+          yield { type: 'loop_started', loopId };
+          if (runCalls.length === 1) {
+            server.registry.enqueueMessage(params.chatId, 'Follow-up A');
+            server.registry.enqueueMessage(params.chatId, 'Follow-up B');
+          }
+          yield { type: 'loop_ended', loopId, status: 'complete' };
+          server.registry.end(loopId, 'complete');
+          return { loopId, status: 'complete' };
+        });
+
+      try {
+        await server.handleRequest('startLoop', {
+          chatId: 'c_autodrain',
+          mode: 'send',
+          content: 'Initial prompt',
+        });
+        await settle();
+
+        expect(runCalls).toEqual([
+          { content: 'Initial prompt', attachments: undefined },
+          { content: 'Follow-up A\n\nFollow-up B', attachments: undefined },
+        ]);
+        expect(server.registry.hasQueuedMessages('c_autodrain')).toBe(false);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('requeues and pauses when auto-drain follow-up startLoop rejects', async () => {
+      let calls = 0;
+      const spy = vi
+        .spyOn(ChatRunner.prototype, 'run')
+        .mockImplementation(async function* (params, abortController, loopId) {
+          calls++;
+          if (calls === 2) {
+            throw new ProtocolError('CHAT_INCOMPLETE_TAIL', 'locked');
+          }
+          server.registry.register(
+            {
+              loopId,
+              chatId: params.chatId,
+              startedAt: Date.now(),
+              status: 'running',
+              apiDefinitionId: 'api_1',
+              modelId: 'm1',
+            },
+            abortController
+          );
+          yield { type: 'loop_started', loopId };
+          server.registry.enqueueMessage(params.chatId, 'Preserved follow-up');
+          yield { type: 'loop_ended', loopId, status: 'complete' };
+          server.registry.end(loopId, 'complete');
+          return { loopId, status: 'complete' };
+        });
+
+      try {
+        await server.handleRequest('startLoop', {
+          chatId: 'c_fail_drain',
+          mode: 'send',
+          content: 'First',
+        });
+        await settle();
+
+        expect(calls).toBe(2);
+        const snap = server.registry.getQueueSnapshot('c_fail_drain');
+        expect(snap.paused).toBe(true);
+        expect(snap.pauseReason).toBe('error');
+        expect(snap.items.map(i => i.content)).toEqual(['Preserved follow-up']);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it.each(['error', 'aborted', 'soft_stopped', 'max_iterations'] as const)(
+      'pauses remaining queued items with pauseReason=%s on non-complete loop exit',
+      async terminalStatus => {
+        const chatId = `c_pause_${terminalStatus}`;
+        const spy = vi
+          .spyOn(ChatRunner.prototype, 'run')
+          .mockImplementation(async function* (params, abortController, loopId) {
+            server.registry.register(
+              {
+                loopId,
+                chatId: params.chatId,
+                startedAt: Date.now(),
+                status: 'running',
+                apiDefinitionId: 'api_1',
+                modelId: 'm1',
+              },
+              abortController
+            );
+            yield { type: 'loop_started', loopId };
+            server.registry.enqueueMessage(params.chatId, 'Still waiting');
+            yield { type: 'loop_ended', loopId, status: terminalStatus };
+            server.registry.end(loopId, terminalStatus);
+            return { loopId, status: terminalStatus };
+          });
+
+        try {
+          await server.handleRequest('startLoop', {
+            chatId,
+            mode: 'send',
+            content: 'Go',
+          });
+          await settle();
+
+          const snap = server.registry.getQueueSnapshot(chatId);
+          expect(snap.paused).toBe(true);
+          expect(snap.pauseReason).toBe(terminalStatus);
+          expect(snap.items.map(i => i.content)).toEqual(['Still waiting']);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    );
+
+    it('resumeMessageQueue unpauses, coalesces, and starts a send loop, or restores+repauses on error', async () => {
+      const chatId = 'c_resume';
+      await expect(server.handleRequest('resumeMessageQueue', { chatId })).rejects.toMatchObject({
+        code: 'INVALID_PARAMS',
+      });
+
+      server.registry.enqueueMessage(chatId, 'Item 1');
+      server.registry.enqueueMessage(chatId, 'Item 2');
+      server.registry.pauseQueue(chatId, 'soft_stopped');
+
+      // Refuses when loop already running.
+      startLoop(server.registry, chatId, 'loop_busy');
+      await expect(server.handleRequest('resumeMessageQueue', { chatId })).rejects.toMatchObject({
+        code: 'CHAT_BUSY',
+      });
+      server.registry.end('loop_busy', 'complete');
+
+      // When startLoop rejects (e.g. incomplete tail), restores items and preserves pause reason.
+      const failingSpy = vi
+        .spyOn(ChatRunner.prototype, 'run')
+        .mockImplementationOnce(async function* () {
+          throw new ProtocolError('CHAT_INCOMPLETE_TAIL', 'chat locked');
+        });
+      await expect(server.handleRequest('resumeMessageQueue', { chatId })).rejects.toMatchObject({
+        code: 'CHAT_INCOMPLETE_TAIL',
+      });
+      failingSpy.mockRestore();
+
+      const afterFailure = server.registry.getQueueSnapshot(chatId);
+      expect(afterFailure.paused).toBe(true);
+      expect(afterFailure.pauseReason).toBe('soft_stopped');
+      expect(afterFailure.items.map(i => i.content)).toEqual(['Item 1', 'Item 2']);
+
+      // When startLoop succeeds, coalesces and starts a send loop.
+      let receivedContent: string | undefined;
+      const okSpy = vi
+        .spyOn(ChatRunner.prototype, 'run')
+        .mockImplementationOnce(async function* (params, abortController, loopId) {
+          receivedContent = params.content;
+          server.registry.register(
+            {
+              loopId,
+              chatId: params.chatId,
+              startedAt: Date.now(),
+              status: 'running',
+              apiDefinitionId: 'api_1',
+              modelId: 'm1',
+            },
+            abortController
+          );
+          yield { type: 'loop_started', loopId };
+          yield { type: 'loop_ended', loopId, status: 'complete' };
+          server.registry.end(loopId, 'complete');
+          return { loopId, status: 'complete' };
+        });
+
+      try {
+        const res = await server.handleRequest('resumeMessageQueue', { chatId });
+        expect(res.loopId).toMatch(/^loop_/);
+        await settle();
+        expect(receivedContent).toBe('Item 1\n\nItem 2');
+        expect(server.registry.hasQueuedMessages(chatId)).toBe(false);
+      } finally {
+        okSpy.mockRestore();
+      }
+    });
+
+    it('deleteChat clears queued messages so deleted chats never leak items', async () => {
+      vi.mocked(storage.getChat).mockResolvedValue(mkChat('c_del_q', 'p1'));
+      server.registry.enqueueMessage('c_del_q', 'Orphan message');
+      expect(server.registry.hasQueuedMessages('c_del_q')).toBe(true);
+
+      await server.handleRequest('deleteChat', { chatId: 'c_del_q' });
+      expect(server.registry.hasQueuedMessages('c_del_q')).toBe(false);
     });
   });
 });

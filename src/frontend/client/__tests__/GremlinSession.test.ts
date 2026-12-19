@@ -114,6 +114,13 @@ function makeMockClient(
       startLoop: vi.fn(async () => ({ loopId: 'loop_test' })),
       abortLoop: vi.fn(async () => {}),
       softStopLoop: vi.fn(async () => {}),
+      enqueueMessage: vi.fn(async () => ({
+        item: { id: 'qmsg_1', content: 'queued', createdAt: 1000 },
+      })),
+      updateQueuedMessage: vi.fn(async () => ({ ok: true })),
+      removeQueuedMessage: vi.fn(async () => ({ ok: true })),
+      clearMessageQueue: vi.fn(async () => ({ ok: true })),
+      resumeMessageQueue: vi.fn(async () => ({ loopId: 'loop_resumed' })),
       onReconnect: reconnect.onReconnect,
     } as unknown as GremlinClient,
     reconnect,
@@ -331,6 +338,50 @@ describe('GremlinSession', () => {
         true
       );
       expect(endStatuses).toEqual(details.map(detail => ({ status: 'error', detail })));
+      expect(session.isRunning).toBe(false);
+
+      session.dispose();
+    });
+
+    it('forwards message queue commands with chatId and tracks loopId on resumeMessageQueue', async () => {
+      const { client } = makeMockClient(makeAttachController());
+      const session = new GremlinSession(client, 'chat_1');
+
+      const queuedItem = await session.enqueueMessage('follow up', attachments);
+      expect(queuedItem).toEqual({ id: 'qmsg_1', content: 'queued', createdAt: 1000 });
+      expect(client.enqueueMessage).toHaveBeenCalledWith('chat_1', 'follow up', attachments);
+
+      expect(await session.updateQueuedMessage('qmsg_1', 'edited')).toBe(true);
+      expect(client.updateQueuedMessage).toHaveBeenCalledWith('chat_1', 'qmsg_1', 'edited');
+
+      expect(await session.removeQueuedMessage('qmsg_1')).toBe(true);
+      expect(client.removeQueuedMessage).toHaveBeenCalledWith('chat_1', 'qmsg_1');
+
+      expect(await session.clearMessageQueue()).toBe(true);
+      expect(client.clearMessageQueue).toHaveBeenCalledWith('chat_1');
+
+      await session.resumeMessageQueue();
+      expect(client.resumeMessageQueue).toHaveBeenCalledWith('chat_1');
+      expect(session.loopId).toBe('loop_resumed');
+      expect(session.isRunning).toBe(true);
+
+      session.dispose();
+    });
+
+    it('routes resumeMessageQueue failures through onError and onEnd', async () => {
+      const { client } = makeMockClient(makeAttachController());
+      vi.mocked(client.resumeMessageQueue).mockRejectedValueOnce(
+        new ProtocolError('CHAT_INCOMPLETE_TAIL', 'tail locked')
+      );
+      const session = new GremlinSession(client, 'chat_1');
+      const errors: Error[] = [];
+      session.onError(err => errors.push(err));
+      session.onEnd((status, detail) => endStatuses.push({ status, detail }));
+
+      await expect(session.resumeMessageQueue()).rejects.toThrow('tail locked');
+      expect(errors).toHaveLength(1);
+      expect((errors[0] as ProtocolError).code).toBe('CHAT_INCOMPLETE_TAIL');
+      expect(endStatuses).toEqual([{ status: 'error', detail: 'tail locked' }]);
       expect(session.isRunning).toBe(false);
 
       session.dispose();

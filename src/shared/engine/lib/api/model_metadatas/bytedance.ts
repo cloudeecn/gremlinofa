@@ -42,6 +42,7 @@ function seed(
     reasoningMode: 'optional',
     supportedReasoningEfforts: ['low', 'medium', 'high'],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
     supportsTools: true,
     ...extra,
   };

@@ -492,4 +492,35 @@ describe('SettingsPage pricing notices and agy quota', () => {
     expect(document.querySelector('[role="alert"]')).toHaveTextContent(/requires server mode/);
     expect(buttonByName('Check Quota')).toBeInTheDocument();
   });
+
+  it('renders Mid-Loop User Message dropdown in Advanced settings with provider-specific options', async () => {
+    mockApiDefinitions = [claudeAgentDef];
+    mockSaveAPIDefinition.mockResolvedValueOnce(undefined);
+    renderSettings();
+
+    fireEvent.click(buttonByName('Advanced'));
+
+    const select = screen.getByLabelText('Mid-Loop User Message') as HTMLSelectElement;
+    const optionValues = Array.from(select.options).map(o => o.value);
+    const optionLabels = Array.from(select.options).map(o => o.textContent);
+    expect(optionValues).toEqual(['default', 'stream-input', 'not-supported']);
+    expect(optionLabels).toEqual([
+      'Default',
+      'Native stream input (between tools)',
+      'Not supported (send after loop)',
+    ]);
+
+    fireEvent.change(select, { target: { value: 'stream-input' } });
+    expect(screen.getByText(/priority: next/)).toBeInTheDocument();
+
+    await clickAsync(buttonByName('Save'));
+    expect(mockSaveAPIDefinition).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: 'api_claude_agent',
+        advancedSettings: expect.objectContaining({
+          midLoopUserMessageMode: 'stream-input',
+        }),
+      })
+    );
+  });
 });

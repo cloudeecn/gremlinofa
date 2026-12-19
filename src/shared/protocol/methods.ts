@@ -25,6 +25,7 @@ import type {
   MinionChat,
   Model,
   Project,
+  QueuedMessageSummary,
   ToolGroupInfo,
   ToolOptionDefinition,
   ToolUseBlock,
@@ -901,6 +902,33 @@ export interface GremlinMethods {
   };
   abortLoop: { params: { loopId: LoopId }; result: { ok: true }; streams: never };
   softStopLoop: { params: { loopId: LoopId }; result: { ok: true }; streams: never };
+
+  // ---- message queue ----
+  enqueueMessage: {
+    params: { chatId: string; content: string; attachments?: MessageAttachment[] };
+    result: { item: QueuedMessageSummary };
+    streams: never;
+  };
+  updateQueuedMessage: {
+    params: { chatId: string; itemId: string; content: string };
+    result: { ok: boolean };
+    streams: never;
+  };
+  removeQueuedMessage: {
+    params: { chatId: string; itemId: string };
+    result: { ok: boolean };
+    streams: never;
+  };
+  clearMessageQueue: {
+    params: { chatId: string };
+    result: { ok: boolean };
+    streams: never;
+  };
+  resumeMessageQueue: {
+    params: { chatId: string };
+    result: { loopId: LoopId };
+    streams: never;
+  };
 
   // ---- streaming methods ----
 

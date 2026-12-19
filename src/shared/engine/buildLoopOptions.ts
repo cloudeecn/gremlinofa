@@ -22,6 +22,7 @@ import type { APIDefinition, Chat, Model, Project, VfsAdapterFactory } from '../
 import type { BackendDeps } from './backendDeps';
 import { ProtocolError } from './GremlinServer';
 import { canUseAgy } from '../protocol/apiDefinition';
+import { getModelMetadataFor } from './lib/api/modelMetadata';
 import { shouldForkSession } from './lib/claudeAgentSessionSharing';
 import { resolveChatAgentSettings } from './lib/resolveChatAgentConfig';
 
@@ -91,13 +92,27 @@ export async function loadChatLoopContext(
   if (!effectiveModelId) {
     throw new ProtocolError('INVALID_PARAMS', `chat ${chatId} has no modelId configured`);
   }
-  const model = await storage.getModel(apiDef.id, effectiveModelId);
-  if (!model) {
+  const cachedModel = await storage.getModel(apiDef.id, effectiveModelId);
+  if (!cachedModel) {
     throw new ProtocolError(
       'INVALID_PARAMS',
       `model ${effectiveModelId} not found in API definition ${apiDef.id}`
     );
   }
+  // Overlay fresh hardcoded metadata so cached model lists pick up newly added
+  // fields (`defaultThinkingKeepTurns`, `supportsOfficialMidLoopUserMessage`,
+  // `reasoningHistoryParam`, `reasoningMode`) without requiring a model refresh.
+  const freshMeta = getModelMetadataFor(apiDef, effectiveModelId);
+  const model: Model = {
+    ...cachedModel,
+    reasoningMode: freshMeta.reasoningMode ?? cachedModel.reasoningMode,
+    defaultThinkingKeepTurns:
+      freshMeta.defaultThinkingKeepTurns ?? cachedModel.defaultThinkingKeepTurns,
+    reasoningHistoryParam: freshMeta.reasoningHistoryParam ?? cachedModel.reasoningHistoryParam,
+    supportsOfficialMidLoopUserMessage:
+      freshMeta.supportsOfficialMidLoopUserMessage ??
+      cachedModel.supportsOfficialMidLoopUserMessage,
+  };
 
   return { chat, project, apiDef, model, modelId: effectiveModelId };
 }
@@ -186,6 +201,8 @@ export async function buildAgenticLoopOptionsForContext(
     reasoningBudgetTokens: settings.reasoningBudgetTokens,
     thinkingKeepTurns: settings.thinkingKeepTurns,
     pruneThinkingKeepTurns: settings.pruneThinkingKeepTurns,
+    pruneThinkingBeforeApiCall:
+      chat.agentConfig?.pruneThinkingBeforeApiCall ?? project.pruneThinkingBeforeApiCall,
     reasoningEffort: settings.reasoningEffort,
     reasoningSummary: project.reasoningSummary,
     verbosity: settings.verbosity,

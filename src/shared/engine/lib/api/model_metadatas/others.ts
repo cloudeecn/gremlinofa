@@ -23,6 +23,7 @@ export const OTHER_MODELS: ModelKnowledge[] = [
     reasoningMode: 'always',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     // ERNIE-Light-DT 1.0. `reasoning_effort` takes low / high / max,
@@ -41,6 +42,7 @@ export const OTHER_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: ['low', 'high', 'max'],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
   {
     // ERNIE 5.1 (2026-05). Prompts over 32K bill at the higher tier.
@@ -55,6 +57,7 @@ export const OTHER_MODELS: ModelKnowledge[] = [
     contextPricingTiers: [{ thresholdTokens: 32000, inputPrice: cny(6), outputPrice: cny(22) }],
     contextWindow: 128000,
     maxOutputTokens: 64000,
+    defaultThinkingKeepTurns: 1,
   },
   {
     // No longer on Baidu's price list (checked 2026-11-09); last known price.
@@ -69,5 +72,6 @@ export const OTHER_MODELS: ModelKnowledge[] = [
     reasoningMode: 'optional',
     supportedReasoningEfforts: [],
     reasoningDialect: 'thinking-object',
+    defaultThinkingKeepTurns: 1,
   },
 ];

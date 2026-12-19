@@ -5,6 +5,7 @@ import type {
   GptCacheTtl,
   Message,
   Model,
+  QueuedMessageItem,
   ReasoningSummary,
   RenderingBlockGroup,
   TokenTotals,
@@ -12,6 +13,19 @@ import type {
   ToolOptions,
   ToolUseBlock,
 } from '../../protocol/types';
+
+/**
+ * Per-turn bridge connecting a managed-loop provider (`claude-agent`) to
+ * `LoopRegistry`'s chat message queue.
+ */
+export interface MidLoopQueueBridge {
+  /** Atomically drain all queued items (returns `[]` when empty, paused, or soft-stopping). */
+  drainAll(): QueuedMessageItem[];
+  /** Restore unconsumed items to the front of the queue in original order. */
+  requeueFront(items: QueuedMessageItem[]): void;
+  /** Subscribe to new queue arrivals; returns an unsubscribe callback. */
+  subscribe(listener: () => void): () => void;
+}
 
 /**
  * `force`: delete even while a turn holds the session, killing that turn. For
@@ -85,6 +99,8 @@ export interface APIClient {
       // messageId (per-turn `session/fork`, agy >= 1.5.28), a fresh
       // `session/new` (null), or the whole source session (undefined).
       agyForkFromMessageId?: string | null;
+      // Managed-loop mid-turn queue bridge (`claude-agent` `stream-input` only).
+      midLoopQueue?: MidLoopQueueBridge;
     }
   ): AsyncGenerator<StreamChunk, StreamResult<unknown>, unknown>;
 
@@ -176,6 +192,11 @@ export type StreamChunk =
   // agy: the session this turn runs in, emitted before any model output so the
   // loop can persist it even when the turn is aborted. Not rendered.
   | { type: 'agy_session'; sessionId: string }
+  // claude-agent: a queued batch pushed over `streamInput` was accepted by the
+  // CLI (`command_lifecycle: started`) and folded into the active turn. Not
+  // rendered directly — `agenticLoopGenerator` splits the assistant bubble and
+  // persists the coalesced user message between the two segments.
+  | { type: 'mid_loop_user_consumed'; items: QueuedMessageItem[] }
   | {
       // claude-agent: loop-side SDK notification (compaction error, quota/credit
       // warning, stop-hook error, …). Rendered inline, never folded into the

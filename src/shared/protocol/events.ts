@@ -7,8 +7,10 @@
 
 import type {
   Chat,
+  ChatQueuePauseReason,
   Message,
   Project,
+  QueuedMessageSummary,
   RenderingBlockGroup,
   StreamingGroupsOp,
   TokenTotals,
@@ -141,7 +143,18 @@ export type LoopEvent =
    * `isChatLockedByIncompleteTail` (and therefore `Message`) just to derive
    * a boolean.
    */
-  | { type: 'lock_state_changed'; locked: boolean };
+  | { type: 'lock_state_changed'; locked: boolean }
+  /**
+   * Authoritative per-chat message queue snapshot. Emitted on `attachChat`
+   * replay and whenever an item is enqueued, edited, removed, cleared, drained,
+   * or paused/unpaused.
+   */
+  | {
+      type: 'queue_updated';
+      items: QueuedMessageSummary[];
+      paused: boolean;
+      pauseReason?: ChatQueuePauseReason;
+    };
 
 // ============================================================================
 // ActiveLoop / ActiveLoopsChange — sidebar Running Loops panel

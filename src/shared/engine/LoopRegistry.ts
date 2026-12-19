@@ -19,10 +19,65 @@
  */
 
 import type { ToolResultRenderBlock } from '../protocol/types/content';
-import type { Message, RenderingBlockGroup, ToolResultBlock } from '../protocol/types';
+import type {
+  ChatQueuePauseReason,
+  ChatQueueState,
+  Message,
+  MessageAttachment,
+  QueuedAttachmentSummary,
+  QueuedMessageItem,
+  QueuedMessageSummary,
+  RenderingBlockGroup,
+  ToolResultBlock,
+} from '../protocol/types';
 import type { ActiveLoop, ActiveLoopsChange, LoopEvent, LoopId } from '../protocol/protocol';
+import { generateUniqueId } from '../protocol/idGenerator';
 import { applyGroupsDelta, type ToolGroupsState } from '../services/tools/toolGroupsDelta';
 import { applyStreamingGroupsOps } from '../services/streaming/streamingGroupsOps';
+
+/** Lightweight snapshot broadcast via `queue_updated` and replayed by `attachChat`. */
+export interface ChatQueueSnapshot {
+  items: QueuedMessageSummary[];
+  paused: boolean;
+  pauseReason?: ChatQueuePauseReason;
+}
+
+/** Project a queued item to its wire-safe summary (strips attachment base64 payloads). */
+export function summarizeQueuedItem(item: QueuedMessageItem): QueuedMessageSummary {
+  const attachments: QueuedAttachmentSummary[] | undefined =
+    item.attachments && item.attachments.length > 0
+      ? item.attachments.map(att => ({
+          id: att.id,
+          type: att.type,
+          mimeType: att.mimeType,
+          ...(att.filename !== undefined ? { fileName: att.filename } : {}),
+          ...(att.size !== undefined ? { size: att.size } : {}),
+        }))
+      : undefined;
+
+  return {
+    id: item.id,
+    content: item.content,
+    ...(attachments ? { attachments } : {}),
+    createdAt: item.createdAt,
+  };
+}
+
+/**
+ * Coalesce a drained batch of queued items into one outgoing message payload:
+ * trimmed non-empty texts joined with `\n\n`, attachments concatenated in order.
+ */
+export function coalesceQueuedMessages(items: readonly QueuedMessageItem[]): {
+  content: string;
+  attachments: MessageAttachment[];
+} {
+  const content = items
+    .map(item => item.content.trim())
+    .filter(Boolean)
+    .join('\n\n');
+  const attachments = items.flatMap(item => item.attachments ?? []);
+  return { content, attachments };
+}
 
 /** Internal record — adds the controller and a soft-stop flag. */
 interface RegistryEntry {
@@ -136,6 +191,16 @@ export class LoopRegistry {
 
   /** Resolvers for `whenEnded`, settled by `end()`. */
   private readonly endWaiters = new Map<LoopId, Array<() => void>>();
+
+  /** Per-chat message queues (pending user turns / mid-loop steers). */
+  private readonly chatQueues = new Map<string, ChatQueueState>();
+
+  /**
+   * Per-chat queue-arrival listeners. Used by managed-loop providers
+   * (`claude-agent` `stream-input`) to wake immediately when a user queues a
+   * message while a tool call is running.
+   */
+  private readonly queueArrivalListeners = new Map<string, Set<() => void>>();
 
   /**
    * Register a new running loop. The caller owns the `AbortController`; the
@@ -524,6 +589,205 @@ export class LoopRegistry {
       this.pendingToolResults.delete(chatId);
       this.streamingGroupsByChat.delete(chatId);
       return;
+    }
+  }
+
+  // ==========================================================================
+  // Per-chat message queue lifecycle
+  // ==========================================================================
+
+  /**
+   * Subscribe to notifications when new items arrive in `chatId`'s queue.
+   * Returns an unsubscribe callback.
+   */
+  subscribeQueueArrival(chatId: string, listener: () => void): () => void {
+    let set = this.queueArrivalListeners.get(chatId);
+    if (!set) {
+      set = new Set();
+      this.queueArrivalListeners.set(chatId, set);
+    }
+    set.add(listener);
+    return () => {
+      const s = this.queueArrivalListeners.get(chatId);
+      if (!s) return;
+      s.delete(listener);
+      if (s.size === 0) {
+        this.queueArrivalListeners.delete(chatId);
+      }
+    };
+  }
+
+  /** Append a message to `chatId`'s queue and broadcast `queue_updated`. */
+  enqueueMessage(
+    chatId: string,
+    content: string,
+    attachments?: MessageAttachment[]
+  ): QueuedMessageSummary {
+    const item: QueuedMessageItem = {
+      id: generateUniqueId('qmsg'),
+      content,
+      ...(attachments && attachments.length > 0 ? { attachments: attachments.slice() } : {}),
+      createdAt: Date.now(),
+    };
+    let state = this.chatQueues.get(chatId);
+    if (!state) {
+      state = { items: [], paused: false };
+      this.chatQueues.set(chatId, state);
+    }
+    state.items.push(item);
+    this.broadcastQueueUpdate(chatId);
+    if (!state.paused) {
+      this.notifyQueueArrival(chatId);
+    }
+    return summarizeQueuedItem(item);
+  }
+
+  /** Edit the text of a still-queued item. Returns `false` if already drained or absent. */
+  updateQueuedMessage(chatId: string, itemId: string, content: string): boolean {
+    const state = this.chatQueues.get(chatId);
+    if (!state) return false;
+    const item = state.items.find(entry => entry.id === itemId);
+    if (!item) return false;
+    item.content = content;
+    this.broadcastQueueUpdate(chatId);
+    return true;
+  }
+
+  /**
+   * Remove a single queued item. Clears the paused state if the queue becomes
+   * empty. Returns `false` if the item was not present.
+   */
+  removeQueuedMessage(chatId: string, itemId: string): boolean {
+    const state = this.chatQueues.get(chatId);
+    if (!state) return false;
+    const idx = state.items.findIndex(entry => entry.id === itemId);
+    if (idx === -1) return false;
+    state.items.splice(idx, 1);
+    if (state.items.length === 0) {
+      this.chatQueues.delete(chatId);
+    }
+    this.broadcastQueueUpdate(chatId);
+    return true;
+  }
+
+  /** Empty `chatId`'s queue and clear any paused state. Returns `true` if anything changed. */
+  clearQueue(chatId: string): boolean {
+    const state = this.chatQueues.get(chatId);
+    if (!state || (state.items.length === 0 && !state.paused)) {
+      return false;
+    }
+    this.chatQueues.delete(chatId);
+    this.broadcastQueueUpdate(chatId);
+    return true;
+  }
+
+  /** Clear every chat's queue without broadcasting (used on full storage purge). */
+  clearAllQueues(): void {
+    this.chatQueues.clear();
+  }
+
+  /**
+   * Atomically drain every queued item for `chatId` (clearing items and pause
+   * state) and broadcast `queue_updated`. Returns `[]` without broadcasting
+   * when nothing is queued.
+   */
+  drainQueue(chatId: string): QueuedMessageItem[] {
+    const state = this.chatQueues.get(chatId);
+    if (!state || state.items.length === 0) return [];
+    const drained = state.items.slice();
+    this.chatQueues.delete(chatId);
+    this.broadcastQueueUpdate(chatId);
+    return drained;
+  }
+
+  /** Read-only copy of currently queued items for `chatId`. */
+  peekQueue(chatId: string): readonly QueuedMessageItem[] {
+    const state = this.chatQueues.get(chatId);
+    return state ? state.items.slice() : [];
+  }
+
+  /**
+   * Restore previously drained items to the front of `chatId`'s queue (in the
+   * order passed) and broadcast `queue_updated`. Does not fire arrival
+   * listeners — callers use this for rollback/recovery on teardown or failure.
+   */
+  requeueFront(chatId: string, items: QueuedMessageItem[]): void {
+    if (items.length === 0) return;
+    let state = this.chatQueues.get(chatId);
+    if (!state) {
+      state = { items: [], paused: false };
+      this.chatQueues.set(chatId, state);
+    }
+    state.items.unshift(...items);
+    this.broadcastQueueUpdate(chatId);
+  }
+
+  /**
+   * Mark `chatId`'s queue paused with `reason` (e.g. after a loop error,
+   * abort, soft-stop, or max-iterations). No-op if the queue is empty or
+   * already paused with the same reason.
+   */
+  pauseQueue(chatId: string, reason: ChatQueuePauseReason): void {
+    const state = this.chatQueues.get(chatId);
+    if (!state || state.items.length === 0) return;
+    if (state.paused && state.pauseReason === reason) return;
+    state.paused = true;
+    state.pauseReason = reason;
+    this.broadcastQueueUpdate(chatId);
+  }
+
+  /** Clear `paused` on `chatId`'s queue and broadcast `queue_updated`. */
+  unpauseQueue(chatId: string): void {
+    const state = this.chatQueues.get(chatId);
+    if (!state || !state.paused) return;
+    state.paused = false;
+    state.pauseReason = undefined;
+    if (state.items.length === 0) {
+      this.chatQueues.delete(chatId);
+    }
+    this.broadcastQueueUpdate(chatId);
+  }
+
+  /** True iff `chatId`'s queue is currently paused. */
+  isQueuePaused(chatId: string): boolean {
+    return this.chatQueues.get(chatId)?.paused ?? false;
+  }
+
+  /** Wire-safe snapshot of `chatId`'s queue (strips attachment base64 payloads). */
+  getQueueSnapshot(chatId: string): ChatQueueSnapshot {
+    const state = this.chatQueues.get(chatId);
+    if (!state) {
+      return { items: [], paused: false };
+    }
+    return {
+      items: state.items.map(summarizeQueuedItem),
+      paused: state.paused,
+      ...(state.pauseReason ? { pauseReason: state.pauseReason } : {}),
+    };
+  }
+
+  /** True iff `chatId` has at least one queued message. */
+  hasQueuedMessages(chatId: string): boolean {
+    return (this.chatQueues.get(chatId)?.items.length ?? 0) > 0;
+  }
+
+  private broadcastQueueUpdate(chatId: string): void {
+    const snapshot = this.getQueueSnapshot(chatId);
+    this.broadcastChatEvent(chatId, {
+      type: 'queue_updated',
+      ...snapshot,
+    });
+  }
+
+  private notifyQueueArrival(chatId: string): void {
+    const set = this.queueArrivalListeners.get(chatId);
+    if (!set) return;
+    for (const listener of Array.from(set)) {
+      try {
+        listener();
+      } catch (err) {
+        console.error('[LoopRegistry] queue arrival listener threw:', err);
+      }
     }
   }
 }

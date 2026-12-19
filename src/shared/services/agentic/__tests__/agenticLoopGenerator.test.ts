@@ -4219,4 +4219,316 @@ describe('agenticLoopGenerator', () => {
       });
     });
   });
+
+  describe('mid-loop user message injection', () => {
+    const toolUseBlock: ToolUseBlock = {
+      type: 'tool_use',
+      id: 'toolu_mid_1',
+      name: 'memory',
+      input: { command: 'view', path: '/' },
+    };
+
+    function setupTwoIterationToolRun() {
+      const iter1FullContent = [
+        { type: 'text', text: 'Checking files...' },
+        {
+          type: 'tool_use',
+          id: toolUseBlock.id,
+          name: toolUseBlock.name,
+          input: toolUseBlock.input,
+        },
+      ];
+      const iter2FullContent = [{ type: 'text', text: 'Got your steering!' }];
+
+      setupMultiIterationMock(
+        [
+          createMockStream(
+            [
+              { type: 'content.start' },
+              { type: 'content', content: 'Checking files...' },
+              { type: 'content.end' },
+            ],
+            {
+              textContent: 'Checking files...',
+              fullContent: iter1FullContent,
+              stopReason: 'tool_use',
+              inputTokens: 50,
+              outputTokens: 20,
+            }
+          ),
+          createMockStream(
+            [
+              { type: 'content.start' },
+              { type: 'content', content: 'Got your steering!' },
+              { type: 'content.end' },
+            ],
+            {
+              textContent: 'Got your steering!',
+              fullContent: iter2FullContent,
+              stopReason: 'end_turn',
+              inputTokens: 80,
+              outputTokens: 30,
+            }
+          ),
+        ],
+        [[toolUseBlock], []]
+      );
+
+      vi.mocked(executeClientSideTool).mockReturnValue(
+        mockToolGenerator({ content: 'dir listing', isError: false })
+      );
+    }
+
+    it('drains mid-loop user message after tool execution and forwards it to the next API call', async () => {
+      setupTwoIterationToolRun();
+      const injectedMsg: Message<unknown> = {
+        id: 'msg_user_mid',
+        role: 'user',
+        content: {
+          type: 'text',
+          content: 'Focus on tests',
+          injectedMidLoop: true,
+          renderingContent: [
+            { category: 'text', blocks: [{ type: 'text', text: 'Focus on tests' }] },
+          ],
+        },
+        timestamp: new Date(),
+      };
+      const consumeMidLoopQueue = vi.fn(async () => injectedMsg);
+
+      const options = createMockOptions({
+        apiDef: { ...createMockApiDef(), apiType: 'anthropic', baseUrl: '' },
+        model: { ...createMockModel(), id: 'claude-opus-4-6', defaultThinkingKeepTurns: -1 },
+        enableReasoning: true,
+        consumeMidLoopQueue,
+      });
+
+      const events: AgenticLoopEvent[] = [];
+      const gen = runAgenticLoop(options, [createMockUserMessage('Start')]);
+      let step = await gen.next();
+      while (!step.done) {
+        events.push(step.value);
+        step = await gen.next();
+      }
+      const result = step.value;
+
+      expect(result.status).toBe('complete');
+      expect(consumeMidLoopQueue).toHaveBeenCalledTimes(1);
+      expect(consumeMidLoopQueue).toHaveBeenCalledWith({ supportsAttachments: true });
+
+      const createdIds = events
+        .filter(
+          (e): e is Extract<AgenticLoopEvent, { type: 'message_created' }> =>
+            e.type === 'message_created'
+        )
+        .map(e => ({
+          role: e.message.role,
+          injected: e.message.content.injectedMidLoop,
+          text: e.message.content.content,
+        }));
+      expect(createdIds).toEqual([
+        { role: 'assistant', injected: undefined, text: 'Checking files...' },
+        { role: 'user', injected: undefined, text: '' }, // tool_result
+        { role: 'user', injected: true, text: 'Focus on tests' },
+        { role: 'assistant', injected: undefined, text: 'Got your steering!' },
+      ]);
+
+      // Second API call received the injected message right after tool_result.
+      const secondCallMessages = vi.mocked(apiService.sendMessageStream).mock.calls[1][0];
+      expect(secondCallMessages.at(-1)?.content.content).toBe('Focus on tests');
+      expect(secondCallMessages.at(-1)?.content.injectedMidLoop).toBe(true);
+    });
+
+    it('does not drain mid-loop queue when resolved mode is not-supported (explicit or thinkingKeepTurns=1)', async () => {
+      setupTwoIterationToolRun();
+      const consumeMidLoopQueue = vi.fn(async () => createMockUserMessage('Should not drain'));
+
+      const options = createMockOptions({
+        apiDef: {
+          ...createMockApiDef(),
+          apiType: 'anthropic',
+          baseUrl: '',
+          advancedSettings: { midLoopUserMessageMode: 'default' },
+        },
+        model: { ...createMockModel(), id: 'claude-opus-4-6', defaultThinkingKeepTurns: -1 },
+        enableReasoning: true,
+        thinkingKeepTurns: 1, // Decision #2: explicit 0/1 drops back to not-supported
+        consumeMidLoopQueue,
+      });
+
+      const result = await collectAgenticLoop(
+        runAgenticLoop(options, [createMockUserMessage('Start')])
+      );
+      expect(result.status).toBe('complete');
+      expect(consumeMidLoopQueue).not.toHaveBeenCalled();
+    });
+
+    it('gives soft stop precedence over mid-loop drain after tool execution', async () => {
+      setupTwoIterationToolRun();
+      const consumeMidLoopQueue = vi.fn(async () => createMockUserMessage('Should not drain'));
+      let toolRan = false;
+      vi.mocked(executeClientSideTool).mockImplementation(() => {
+        toolRan = true;
+        return mockToolGenerator({ content: 'ok', isError: false });
+      });
+
+      const options = createMockOptions({
+        apiDef: { ...createMockApiDef(), apiType: 'anthropic', baseUrl: '' },
+        model: { ...createMockModel(), id: 'claude-opus-4-6', defaultThinkingKeepTurns: -1 },
+        shouldStop: () => toolRan,
+        consumeMidLoopQueue,
+      });
+
+      const result = await collectAgenticLoop(
+        runAgenticLoop(options, [createMockUserMessage('Start')])
+      );
+      expect(result.status).toBe('soft_stopped');
+      expect(consumeMidLoopQueue).not.toHaveBeenCalled();
+    });
+
+    it('passes supportsAttachments: false for text-only mid-loop modes so attachment batches defer', async () => {
+      setupTwoIterationToolRun();
+      const consumeMidLoopQueue = vi.fn(async () => null);
+
+      const options = createMockOptions({
+        apiDef: {
+          ...createMockApiDef(),
+          apiType: 'anthropic',
+          baseUrl: '',
+          advancedSettings: { midLoopUserMessageMode: 'mid-system-message' },
+        },
+        model: createMockModel(),
+        consumeMidLoopQueue,
+      });
+
+      const result = await collectAgenticLoop(
+        runAgenticLoop(options, [createMockUserMessage('Start')])
+      );
+      expect(result.status).toBe('complete');
+      expect(consumeMidLoopQueue).toHaveBeenCalledWith({ supportsAttachments: false });
+    });
+
+    it('splits claude-agent assistant bubble cleanly on mid_loop_user_consumed without stamping rewind anchor on segment #1', async () => {
+      async function* mockStream() {
+        yield { type: 'thinking.start' as const };
+        yield { type: 'thinking' as const, content: 'Checking file' };
+        yield { type: 'thinking.end' as const };
+        yield { type: 'content.start' as const };
+        yield { type: 'content' as const, content: 'Pre-steer text' };
+        yield { type: 'content.end' as const };
+        yield { type: 'tool_use' as const, id: 'syn_1', name: 'memory', input: { path: '/a' } };
+        yield {
+          type: 'tool_result' as const,
+          tool_use_id: 'syn_1',
+          name: 'memory',
+          content: 'file body',
+        };
+        yield {
+          type: 'mid_loop_user_consumed' as const,
+          items: [
+            { id: 'q1', content: 'First steer', createdAt: 1 },
+            { id: 'q2', content: 'Second steer', createdAt: 2 },
+          ],
+        };
+        yield { type: 'content.start' as const };
+        yield { type: 'content' as const, content: 'Post-steer reply' };
+        yield { type: 'content.end' as const };
+        return {
+          textContent: 'Pre-steer textPost-steer reply',
+          fullContent: [],
+          stopReason: 'end_turn',
+          inputTokens: 100,
+          outputTokens: 40,
+          providerExtra: {
+            claudeAgentSessionId: 'sess-xyz',
+            claudeAgentMessageUuid: 'asst-uuid-final',
+          },
+        };
+      }
+
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(mockStream() as never);
+      vi.mocked(mockExtractToolUseBlocks).mockReturnValue([]);
+
+      const events: AgenticLoopEvent[] = [];
+      const options = createMockOptions({
+        apiDef: apiDefOfType('claude-agent'),
+        model: { ...createMockModel(), apiType: 'claude-agent', id: 'claude-opus-4-6' },
+      });
+      const gen = runAgenticLoop(options, [createMockUserMessage('Start')]);
+      let step = await gen.next();
+      while (!step.done) {
+        events.push(step.value);
+        step = await gen.next();
+      }
+      const result = step.value;
+
+      expect(result.status).toBe('complete');
+
+      const created = events
+        .filter(
+          (e): e is Extract<AgenticLoopEvent, { type: 'message_created' }> =>
+            e.type === 'message_created'
+        )
+        .map(e => e.message);
+      expect(created).toHaveLength(3);
+
+      // Segment #1 assistant: holds pre-steer content & tool blocks, NO claude-agent rewind anchor.
+      expect(created[0].role).toBe('assistant');
+      expect(created[0].content.content).toBe('Pre-steer text');
+      expect(created[0].content.stopReason).toBe('tool_use');
+      expect(created[0].metadata?.claudeAgentMessageUuid).toBeUndefined();
+      expect(created[0].metadata?.claudeAgentSessionId).toBeUndefined();
+
+      // Coalesced injected user message sits chronologically between the two assistant segments.
+      expect(created[1].role).toBe('user');
+      expect(created[1].content.content).toBe('First steer\n\nSecond steer');
+      expect(created[1].content.injectedMidLoop).toBe(true);
+
+      // Segment #2 assistant: ONLY post-split text, plus final rewind anchor & session id.
+      expect(created[2].role).toBe('assistant');
+      expect(created[2].content.content).toBe('Post-steer reply');
+      expect(created[2].metadata?.claudeAgentMessageUuid).toBe('asst-uuid-final');
+      expect(created[2].metadata?.claudeAgentSessionId).toBe('sess-xyz');
+
+      // streaming_start was emitted twice (initial + post-split fresh bubble).
+      expect(events.filter(e => e.type === 'streaming_start')).toHaveLength(2);
+    });
+
+    it('on hard-abort after mid_loop_user_consumed, finalizes only segment #2 as incomplete while keeping segment #1 and injected user intact', async () => {
+      const abortCtrl = new AbortController();
+      async function* abortingStream() {
+        yield { type: 'content.start' as const };
+        yield { type: 'content' as const, content: 'Segment one' };
+        yield { type: 'content.end' as const };
+        yield {
+          type: 'mid_loop_user_consumed' as const,
+          items: [{ id: 'q1', content: 'Steer now', createdAt: 1 }],
+        };
+        yield { type: 'content.start' as const };
+        yield { type: 'content' as const, content: 'Partial seg two' };
+        abortCtrl.abort();
+        throw Object.assign(new Error('aborted'), { name: 'AbortError' });
+      }
+      vi.mocked(apiService.sendMessageStream).mockReturnValue(abortingStream() as never);
+
+      const options = createMockOptions({
+        apiDef: apiDefOfType('claude-agent'),
+        model: { ...createMockModel(), apiType: 'claude-agent', id: 'claude-opus-4-6' },
+        signal: abortCtrl.signal,
+      });
+      const result = await collectAgenticLoop(
+        runAgenticLoop(options, [createMockUserMessage('Start')])
+      );
+
+      expect(result.status).toBe('aborted');
+      // Initial user + segment #1 assistant + injected user + incomplete segment #2 assistant
+      expect(result.messages).toHaveLength(4);
+      expect(result.messages[1].content.content).toBe('Segment one');
+      expect(result.messages[1].incomplete).toBeUndefined();
+      expect(result.messages[2].content.content).toBe('Steer now');
+      expect(result.messages[2].content.injectedMidLoop).toBe(true);
+      expect(result.messages[3].content.content).toBe('Partial seg two');
+      expect(result.messages[3].incomplete).toBe(true);
+    });
+  });
 });

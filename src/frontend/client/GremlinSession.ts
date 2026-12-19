@@ -41,7 +41,11 @@ import type {
   StreamEndStatus,
   StreamEventEnvelope,
 } from '../../shared/protocol/protocol';
-import type { CarriedInjection, MessageAttachment } from '../../shared/protocol/types';
+import type {
+  CarriedInjection,
+  MessageAttachment,
+  QueuedMessageSummary,
+} from '../../shared/protocol/types';
 import type { GremlinClient } from './GremlinClient';
 
 /**
@@ -251,6 +255,54 @@ export class GremlinSession {
   async abort(): Promise<void> {
     if (!this.currentLoopId) return;
     await this.client.abortLoop(this.currentLoopId);
+  }
+
+  /**
+   * Append a message to this chat's backend queue. Works while a loop is
+   * running (for mid-loop injection or end-of-loop auto-drain) and while the
+   * queue is paused.
+   */
+  async enqueueMessage(
+    content: string,
+    attachments?: MessageAttachment[]
+  ): Promise<QueuedMessageSummary> {
+    const { item } = await this.client.enqueueMessage(this.chatId, content, attachments);
+    return item;
+  }
+
+  /** Edit the text of a queued message. Returns false if it already drained. */
+  async updateQueuedMessage(itemId: string, content: string): Promise<boolean> {
+    const { ok } = await this.client.updateQueuedMessage(this.chatId, itemId, content);
+    return ok;
+  }
+
+  /** Remove one queued message. Returns false if it already drained. */
+  async removeQueuedMessage(itemId: string): Promise<boolean> {
+    const { ok } = await this.client.removeQueuedMessage(this.chatId, itemId);
+    return ok;
+  }
+
+  /** Empty this chat's message queue and clear any paused state. */
+  async clearMessageQueue(): Promise<boolean> {
+    const { ok } = await this.client.clearMessageQueue(this.chatId);
+    return ok;
+  }
+
+  /**
+   * Unpause and drain all queued messages into a new background loop. Mirrors
+   * `startLoop` so the minted `loopId` is captured immediately and start-time
+   * rejections flow through the session error handler.
+   */
+  async resumeMessageQueue(): Promise<void> {
+    try {
+      const { loopId } = await this.client.resumeMessageQueue(this.chatId);
+      this.currentLoopId = loopId;
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      this.errorHandler?.(error);
+      this.endHandler?.('error', error.message);
+      throw error;
+    }
   }
 
   /**

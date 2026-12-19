@@ -2,7 +2,12 @@ import { useReducer, useState, type ReactNode } from 'react';
 import Spinner from '../ui/Spinner';
 import { useAppActions } from '../../hooks/useApp';
 import { useAlert } from '../../hooks/useAlert';
-import type { APIDefinition, APIType, ReasoningDialect } from '../../../shared/protocol/types';
+import type {
+  APIDefinition,
+  APIType,
+  MidLoopUserMessageMode,
+  ReasoningDialect,
+} from '../../../shared/protocol/types';
 import { generateUniqueId } from '../../../shared/protocol/idGenerator';
 import { apiKeyOptional } from '../../../shared/protocol/apiDefinition';
 import {
@@ -15,6 +20,7 @@ import {
   EMPTY_API_DEFINITION_FORM,
   apiDefinitionToForm,
   buildAdvancedSettings,
+  effectiveMidLoopUserMessageMode,
   effectiveReasoningDialect,
   formToApiDefinition,
   hidesProviderFields,
@@ -56,6 +62,44 @@ const REASONING_DIALECT_OPTIONS: { value: ReasoningDialect; label: string; hint:
     value: 'openrouter',
     label: 'OpenRouter — reasoning: {…}',
     hint: "Sends OpenRouter's unified reasoning object and feeds signed reasoning_details back on later turns, so Claude behind OpenRouter survives a tool loop.",
+  },
+];
+
+const MID_LOOP_MODE_OPTIONS: { value: MidLoopUserMessageMode; label: string; hint: string }[] = [
+  {
+    value: 'default',
+    label: 'Default',
+    hint: 'Official method for newest models on official endpoints; beside tool results when CoT history is kept; otherwise after loop ends.',
+  },
+  {
+    value: 'beside-tool-result',
+    label: 'Beside tool result',
+    hint: 'Place queued user message right after tool outputs (merged into the same user turn on Anthropic/Bedrock/Gemini).',
+  },
+  {
+    value: 'append-to-tool-result',
+    label: 'Append to tool result',
+    hint: 'Embed framed <user-message> inside the last tool output. Preserves CoT on CoT-clearing models, but lower instruction priority and limited attachment support.',
+  },
+  {
+    value: 'mid-system-message',
+    label: 'Mid-conversation system / developer message',
+    hint: 'Send queued text as a developer (OpenAI) or mid-conversation system (Anthropic) message. Text-only; carries system authority.',
+  },
+  {
+    value: 'synthetic-assistant-bridge',
+    label: 'Synthetic assistant bridge',
+    hint: 'Insert a short placeholder assistant reply between tool output and user message. Legacy non-thinking gateway fallback only.',
+  },
+  {
+    value: 'stream-input',
+    label: 'Native stream input (between tools)',
+    hint: 'Stream queued messages to Claude Code CLI (priority: next) to fold between tool calls.',
+  },
+  {
+    value: 'not-supported',
+    label: 'Not supported (send after loop)',
+    hint: 'Wait until the running agentic loop finishes, then send queued messages as a normal new turn.',
   },
 ];
 
@@ -115,6 +159,38 @@ function ReasoningDialectField(props: {
           ? 'Always on for OpenRouter — it normalizes every model it serves, so a model’s own dialect never applies.'
           : 'Off: a known model’s own dialect wins and this is only the fallback for unrecognized ones. On: this dialect wins everywhere — for a gateway that re-shapes what it fronts.'}
       </p>
+    </>
+  );
+}
+
+function MidLoopUserMessageField(props: {
+  modes: readonly MidLoopUserMessageMode[];
+  mode: MidLoopUserMessageMode;
+  onChange: (value: MidLoopUserMessageMode) => void;
+}) {
+  if (props.modes.length === 0) return null;
+
+  const options = MID_LOOP_MODE_OPTIONS.filter(o => props.modes.includes(o.value));
+  const selected = MID_LOOP_MODE_OPTIONS.find(o => o.value === props.mode);
+
+  return (
+    <>
+      <label htmlFor="mid-loop-user-message-mode" className={LABEL_CLASS}>
+        Mid-Loop User Message
+      </label>
+      <select
+        id="mid-loop-user-message-mode"
+        value={props.mode}
+        onChange={e => props.onChange(e.target.value as MidLoopUserMessageMode)}
+        className="mb-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-transparent focus:ring-2 focus:ring-blue-500 focus:outline-none"
+      >
+        {options.map(option => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+      <p className="mb-3 text-xs text-gray-500">{selected?.hint}</p>
     </>
   );
 }
@@ -434,6 +510,12 @@ function AdvancedFields({
           — most OpenAI-compatible endpoints don't.
         </FlagField>
       )}
+
+      <MidLoopUserMessageField
+        modes={shown.midLoopUserMessageModes}
+        mode={effectiveMidLoopUserMessageMode(form)}
+        onChange={value => patch({ midLoopUserMessageMode: value })}
+      />
     </>
   );
 }

@@ -23,6 +23,7 @@ import type {
   Model,
   ReasoningEffort,
   ReasoningSummary,
+  ResolvedMidLoopUserMessageMode,
   ToolUseBlock,
   ToolOptions,
 } from '../../protocol/types';
@@ -42,8 +43,15 @@ import {
   tidyAgnosticMessage,
 } from './contextTidy';
 import { getModelMetadataFor } from '../../engine/lib/api/modelMetadata';
+import { resolveMidLoopUserMessageMode } from '../../engine/lib/midLoopUserMessage';
 import { effortWhenOff, mapReasoningEffort } from '../../engine/lib/reasoningEffort';
 import type { APIServiceDeps } from './apiService';
+import {
+  extractGoogleMidLoopPlainText,
+  frameMidLoopUserText,
+  MID_LOOP_BRIDGE_TEXT,
+  shouldSkipMidLoopInThinkingBoundary,
+} from './midLoopWireHelper';
 import {
   createMapperState,
   mapGoogleChunkToStreamChunks,
@@ -67,13 +75,16 @@ function tidyMessages(
   tidyToolNames: Set<string> | undefined,
   pruneThinking: boolean,
   pruneEmptyText: boolean,
-  pruneThinkingKeepTurns: number | undefined
+  pruneThinkingKeepTurns: number | undefined,
+  skipMidLoopUserMessages = false
 ): Message<unknown>[] {
   const checkpointIdx = findCheckpointIndex(messages, checkpointMessageId);
   const projectPruneActive = pruneThinkingKeepTurns !== undefined && pruneThinkingKeepTurns >= 0;
   const effectiveKeep = projectPruneActive ? (pruneThinkingKeepTurns as number) : 1;
   const anyPrune = pruneThinking || pruneEmptyText || projectPruneActive;
-  const thinkingBoundary = anyPrune ? findThinkingBoundaryN(messages, effectiveKeep) : -1;
+  const thinkingBoundary = anyPrune
+    ? findThinkingBoundaryN(messages, effectiveKeep, { skipMidLoopUserMessages })
+    : -1;
 
   if (checkpointIdx === -1 && thinkingBoundary <= 0) return messages;
 
@@ -258,6 +269,94 @@ export function resolveThinkingOff(
   };
 }
 
+function isGoogleFunctionResponsePart(part: Part): boolean {
+  return part.functionResponse !== undefined;
+}
+
+function mergeGoogleUserParts(existing: Part[], incoming: Part[]): Part[] {
+  const fnResponses: Part[] = [];
+  const other: Part[] = [];
+  for (const part of existing) {
+    if (isGoogleFunctionResponsePart(part)) fnResponses.push(part);
+    else other.push(part);
+  }
+  for (const part of incoming) {
+    if (isGoogleFunctionResponsePart(part)) fnResponses.push(part);
+    else other.push(part);
+  }
+  return [...fnResponses, ...other];
+}
+
+/**
+ * Append a mid-loop user message's framed text into the last `functionResponse.response`
+ * without losing existing fields or mutating stored history. Any historical binary
+ * attachments fall back to `inlineData` parts in the same `user` Content.
+ */
+function appendUserMessageToLastGoogleFunctionResponse(
+  wireUserContent: Content,
+  msg: Message<GoogleFullContent>
+): boolean {
+  if (wireUserContent.role !== 'user' || !wireUserContent.parts?.length) return false;
+
+  let lastFrIdx = -1;
+  for (let j = wireUserContent.parts.length - 1; j >= 0; j--) {
+    if (isGoogleFunctionResponsePart(wireUserContent.parts[j])) {
+      lastFrIdx = j;
+      break;
+    }
+  }
+  if (lastFrIdx === -1) return false;
+
+  const nextParts = wireUserContent.parts.slice();
+  const plainText = extractGoogleMidLoopPlainText(msg);
+
+  if (plainText.trim().length > 0) {
+    const lastPart = nextParts[lastFrIdx];
+    const fr = lastPart.functionResponse!;
+    const existingResp = (
+      fr.response && typeof fr.response === 'object' ? fr.response : {}
+    ) as Record<string, unknown>;
+    const framed = frameMidLoopUserText(plainText);
+
+    let updatedResp: Record<string, unknown>;
+    if (typeof existingResp.content === 'string') {
+      updatedResp = { ...existingResp, content: existingResp.content + framed };
+    } else if (typeof existingResp.output === 'string') {
+      updatedResp = { ...existingResp, output: existingResp.output + framed };
+    } else if (typeof existingResp.result === 'string') {
+      updatedResp = { ...existingResp, result: existingResp.result + framed };
+    } else {
+      const prevUserMsg =
+        typeof existingResp.user_message === 'string' && existingResp.user_message.length > 0
+          ? `${existingResp.user_message}\n\n${plainText}`
+          : plainText;
+      updatedResp = { ...existingResp, user_message: prevUserMsg };
+    }
+
+    nextParts[lastFrIdx] = {
+      ...lastPart,
+      functionResponse: {
+        ...fr,
+        response: updatedResp,
+      },
+    };
+  }
+
+  if (msg.attachments?.length) {
+    const attachmentParts: Part[] = msg.attachments.map(attachment => ({
+      inlineData: {
+        mimeType: normalizeGeminiMimeType(attachment),
+        data: attachment.data,
+      },
+    }));
+    wireUserContent.parts = mergeGoogleUserParts(nextParts, attachmentParts);
+  } else {
+    wireUserContent.parts = nextParts;
+  }
+
+  return true;
+}
+
 interface GoogleSendOptions {
   temperature?: number;
   maxTokens: number;
@@ -369,6 +468,16 @@ export class GoogleClient implements APIClient {
     apiDefinition: APIDefinition,
     options: GoogleSendOptions
   ): Promise<GoogleBuiltRequest> {
+    const modelMeta = getModelMetadataFor(apiDefinition, modelId);
+    const midLoopMode = resolveMidLoopUserMessageMode({
+      apiDef: apiDefinition,
+      model: modelMeta,
+      enableReasoning: options.enableReasoning,
+      configuredThinkingKeepTurns: options.thinkingKeepTurns,
+      pruneThinkingBeforeApiCall: options.pruneThinkingKeepTurns !== undefined,
+    });
+    const skipMidLoopUserMessages = shouldSkipMidLoopInThinkingBoundary(midLoopMode);
+
     // Tidy messages: checkpoint filtering, thinking pruning, empty text removal
     const tidiedMessages = tidyMessages(
       messages,
@@ -376,11 +485,12 @@ export class GoogleClient implements APIClient {
       options.tidyToolNames,
       apiDefinition.advancedSettings?.pruneThinking ?? false,
       apiDefinition.advancedSettings?.pruneEmptyText ?? false,
-      options.pruneThinkingKeepTurns
+      options.pruneThinkingKeepTurns,
+      skipMidLoopUserMessages
     ) as typeof messages;
 
     // Convert messages to Google Content[] format
-    const contents = this.convertMessages(tidiedMessages);
+    const contents = this.convertMessages(tidiedMessages, midLoopMode);
 
     // Build config
     const config: GenerateContentConfig = {
@@ -403,7 +513,7 @@ export class GoogleClient implements APIClient {
       if (usesThinkingLevel(modelId)) {
         const level = resolveThinkingLevel(
           options.reasoningEffort,
-          getModelMetadataFor(apiDefinition, modelId).supportedReasoningEfforts
+          modelMeta.supportedReasoningEfforts
         );
         config.thinkingConfig = {
           ...(level ? { thinkingLevel: level } : null),
@@ -416,7 +526,7 @@ export class GoogleClient implements APIClient {
         };
       }
     } else {
-      const offConfig = resolveThinkingOff(modelId, getModelMetadataFor(apiDefinition, modelId));
+      const offConfig = resolveThinkingOff(modelId, modelMeta);
       if (offConfig) config.thinkingConfig = offConfig;
     }
 
@@ -626,16 +736,24 @@ export class GoogleClient implements APIClient {
   }
 
   /**
-   * Convert internal messages to Google Content[] format.
+   * Convert internal messages to Google Content[] format, applying mid-loop
+   * user message serialization and merging consecutive user turns.
    */
-  private convertMessages(messages: Message<GoogleFullContent>[]): Content[] {
-    return messages.map(msg => {
+  private convertMessages(
+    messages: Message<GoogleFullContent>[],
+    midLoopMode: ResolvedMidLoopUserMessageMode
+  ): Content[] {
+    const toGoogleParts = (
+      msg: Message<GoogleFullContent>
+    ): { role: 'user' | 'model'; parts: Part[]; isToolResult: boolean } => {
       // Use fullContent if available and from Google
       if (msg.content.modelFamily === 'google' && msg.content.fullContent) {
-        return {
-          role: msg.role === 'user' ? 'user' : 'model',
-          parts: (msg.content.fullContent as Part[]).filter(p => Object.keys(p).length > 0),
-        };
+        const parts = (msg.content.fullContent as Part[]).filter(p => Object.keys(p).length > 0);
+        const role = msg.role === 'user' ? ('user' as const) : ('model' as const);
+        const isToolResult =
+          role === 'user' &&
+          (Boolean(msg.content.toolResults?.length) || parts.some(isGoogleFunctionResponsePart));
+        return { role, parts, isToolResult };
       }
 
       // Cross-model reconstruction: assistant with tool calls
@@ -649,7 +767,7 @@ export class GoogleClient implements APIClient {
             functionCall: { name: tc.name, args: tc.input },
           } as Part);
         }
-        return { role: 'model' as const, parts };
+        return { role: 'model' as const, parts, isToolResult: false };
       }
 
       // Cross-model reconstruction: user with tool results
@@ -664,7 +782,7 @@ export class GoogleClient implements APIClient {
               },
             }) as Part
         );
-        return { role: 'user' as const, parts };
+        return { role: 'user' as const, parts, isToolResult: true };
       }
 
       // Fall back to text + attachments
@@ -706,9 +824,74 @@ export class GoogleClient implements APIClient {
       pushInjectedFiles(msg.content.injectedFilesAfter, true);
 
       return {
-        role: msg.role === 'user' ? 'user' : 'model',
+        role: msg.role === 'user' ? ('user' as const) : ('model' as const),
         parts,
+        isToolResult: false,
       };
-    });
+    };
+
+    const contents: Content[] = [];
+    const mergeOrPushUser = (parts: Part[]) => {
+      const prevWire = contents[contents.length - 1];
+      if (prevWire && prevWire.role === 'user') {
+        prevWire.parts = mergeGoogleUserParts(prevWire.parts ?? [], parts);
+      } else {
+        contents.push({ role: 'user', parts });
+      }
+    };
+
+    let afterToolResultRun = false;
+    let bridgeEmittedForRun = false;
+
+    for (const msg of messages) {
+      const converted = toGoogleParts(msg);
+
+      if (converted.role === 'model') {
+        afterToolResultRun = false;
+        bridgeEmittedForRun = false;
+        contents.push({ role: 'model', parts: converted.parts });
+        continue;
+      }
+
+      if (converted.isToolResult) {
+        afterToolResultRun = true;
+        bridgeEmittedForRun = false;
+        mergeOrPushUser(converted.parts);
+        continue;
+      }
+
+      if (afterToolResultRun) {
+        if (midLoopMode === 'append-to-tool-result') {
+          const prevWire = contents[contents.length - 1];
+          if (!prevWire || !appendUserMessageToLastGoogleFunctionResponse(prevWire, msg)) {
+            mergeOrPushUser(converted.parts);
+          }
+          continue;
+        }
+
+        if (midLoopMode === 'synthetic-assistant-bridge') {
+          if (!bridgeEmittedForRun) {
+            contents.push({
+              role: 'model',
+              parts: [{ text: MID_LOOP_BRIDGE_TEXT }],
+            });
+            bridgeEmittedForRun = true;
+            contents.push({ role: 'user', parts: converted.parts });
+          } else {
+            mergeOrPushUser(converted.parts);
+          }
+          continue;
+        }
+
+        // 'beside-tool-result' and safe fallback for 'not-supported'
+        mergeOrPushUser(converted.parts);
+        continue;
+      }
+
+      // General consecutive-user merge so Gemini never receives adjacent role:'user' turns
+      mergeOrPushUser(converted.parts);
+    }
+
+    return contents;
   }
 }
